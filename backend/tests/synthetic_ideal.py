@@ -306,3 +306,76 @@ def brake_sweep_raw(car, rng, noise: bool = True, lap_no: int = 99, repeats: int
                 abs=z.copy(), tc=z.copy(), steer=steer, yaw=z.copy(), yawacc=z.copy(), posy=None, lapdist=s,
                 load=None, susp=None, fy=None, fx=None, gf=None, slip=np.zeros((4, n)), grade=z.copy(),
                 grade_source="pos_y")
+
+
+THR_SWEEP_PEDALS = tuple(float(p) for p in PEDAL_BINS)   # 5, 15, ..., 95 %: one run per table bin
+THR_SWEEP_STARTS = (20.0, 40.0, 60.0, 75.0)              # m/s
+THR_SWEEP_GY = (0.0, 0.8, -1.5)                          # g: straight and cornering (coast has gy^2)
+THR_SWEEP_RUN_S, THR_SWEEP_GAP_S = 1.5, 1.0
+THR_SWEEP_V = (15.0, 80.0)                               # a run stops outside this speed band
+THR_SWEEP_REPEATS = 1
+
+
+def throttle_sweep_raw(car, rng, noise: bool = True, lap_no: int = 98,
+                       repeats: int = THR_SWEEP_REPEATS) -> dict:
+    """A lap_raw-shaped "lap" of drive runs on the TRUE throttle law (controller
+    ruling R11): every pedal of THR_SWEEP_PEDALS from every speed of
+    THR_SWEEP_STARTS at every lateral g of THR_SWEEP_GY, THR_SWEEP_RUN_S each
+    (or until the speed leaves THR_SWEEP_V), separated by THR_SWEEP_GAP_S of
+    coast (pedal 0, gxa = true_coast). gxa = coast + F(pedal) (power - coast)
+    over the TRUE engine curve car.power(v, gy); grade 0, brake 0, TC off.
+    WHY: the perfect driver is flat on the power- and traction-bound samples and
+    off elsewhere; part throttle fills 3-4 of the ten 10 % bins (measured,
+    seed 2026), and the coast samples sit at few (v, gy) pairs.
+    The gaps ARE the true coast law (unlike brake_sweep_raw's), so they also
+    make the coast fit identifiable over v and gy. Speed and gy step to the next
+    run's values in the middle of a gap (pedal 0 on both sides). Noise:
+    pedal_noise on the held pedal applied as the driver's input (the car
+    responds to the noisy pedal, see brake_sweep_raw), N(0, 0.02) on steer."""
+    dt = 1.0 / GRID_HZ
+    accel = lambda p, v, gy: G * (true_coast(v, gy) + true_throttle_frac(p) * (car.power(v, gy) - true_coast(v, gy)))  # noqa: E731
+
+    def coast(v0, gy, n, back=False):
+        """n samples at pedal 0 from v0 (back=True: n samples ENDING just before v0)."""
+        v = np.empty(n)
+        for i in range(n):
+            if back:
+                v0 -= accel(0.0, v0, gy) * dt
+            v[i] = v0
+            if not back:
+                v0 += accel(0.0, v0, gy) * dt
+        return v[::-1] if back else v
+
+    ng, nrun = int(THR_SWEEP_GAP_S * GRID_HZ), int(THR_SWEEP_RUN_S * GRID_HZ)
+    v_l, thr_l, gy_l = [], [], []
+    runs = [(gy, v0, p) for _ in range(repeats) for gy in THR_SWEEP_GY for v0 in THR_SWEEP_STARTS
+            for p in THR_SWEEP_PEDALS]
+    for gy, v_start, p in runs:
+        v_l.append(coast(v_start, gy, ng // 2, back=True))
+        thr_l.append(np.zeros(ng // 2))
+        pr = np.full(nrun, p)
+        pr = pedal_noise(pr, rng) if noise else pr
+        v, vs = v_start, []
+        for pi in pr:
+            if not THR_SWEEP_V[0] <= v <= THR_SWEEP_V[1]:
+                break
+            vs.append(v)
+            v += accel(pi, v, gy) * dt
+        v_l.append(np.array(vs))
+        thr_l.append(pr[:len(vs)])
+        v_l.append(coast(v, gy, ng - ng // 2))
+        thr_l.append(np.zeros(ng - ng // 2))
+        gy_l.append(np.full(ng + len(vs), gy))
+    v, thr, gy = np.concatenate(v_l), np.concatenate(thr_l), np.concatenate(gy_l)
+    n = len(v)
+    gx = true_coast(v, gy) + true_throttle_frac(thr) * (car.power(v, gy) - true_coast(v, gy))   # = gxa, grade 0
+    t = np.arange(n) * dt
+    s = np.concatenate([[0.0], np.cumsum(0.5 * (v[1:] + v[:-1]) * dt)])
+    steer = np.full(n, TRUE_INPUTS["steer"]["c0"])
+    if noise:
+        steer = steer + rng.normal(0, STEER_NOISE, n)
+    z = np.zeros(n)
+    return dict(n=lap_no, time=float(n * dt), t=t, v=v, s=s, gx=gx, gy=gy, gz=z.copy(), thr=thr, brk=z.copy(),
+                abs=z.copy(), tc=z.copy(), steer=steer, yaw=z.copy(), yawacc=z.copy(), posy=None, lapdist=s,
+                load=None, susp=None, fy=None, fx=None, gf=None, slip=np.zeros((4, n)), grade=z.copy(),
+                grade_source="pos_y")

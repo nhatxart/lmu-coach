@@ -16,7 +16,7 @@ import pytest
 from app import ideal_inputs as I
 from app.ideal_state import State, lap_state
 from synthetic_ideal import (TRUE_INPUTS, brake_sweep_raw, lap_code, line, perfect_laps, true_car,
-                             with_inputs)
+                             throttle_sweep_raw, true_coast, with_inputs)
 
 SEEDS = (2026, 7, 99)
 N_PERFECT = 6
@@ -134,3 +134,58 @@ def test_brake_map_one_lap_has_no_heldout_score(file2026):
     bm = I.fit_brake_map([one], car)
     assert not isinstance(bm, str) and bm.r2 is None and bm.rms_pct is None
     assert bm.a == pytest.approx(TRUE_INPUTS["brake"]["a"], rel=0.05)
+
+
+# ---------------------------------------------------------------------------
+# Throttle map (design §1.2 / §2.2, T12 throttle)
+
+@lru_cache(maxsize=None)
+def throttle_states(seed: int) -> tuple:
+    """(car, states) for the throttle fit: the perfect laps plus one throttle
+    sweep lap (ruling R11: the perfect laps fill only 3-4 of the ten pedal
+    bins). The brake sweep lap is left out: its coast gaps are not the true
+    coast law. The sweep has its own rng, so the brake fixture is unchanged."""
+    car, _, states = synthetic_file(seed)
+    sweep = throttle_sweep_raw(car, np.random.default_rng(seed + 1), noise=True, lap_no=N_PERFECT + 1)
+    return car, states[:N_PERFECT] + [lap_state(sweep)]
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+def test_T12_throttle_table_recovers_the_truth(seed):
+    car, states = throttle_states(seed)
+    tm = I.fit_throttle_map(states, car)
+    assert not isinstance(tm, str), tm
+    err = np.abs(np.array(tm.table) - TRUE_INPUTS["table"])
+    print(f"\nseed {seed}: table {np.round(tm.table, 3).tolist()} max|err| {err.max():.4f} "
+          f"coast {np.round(tm.coast, 6).tolist()} lag {tm.lag_s:.2f} r2 {tm.r2} "
+          f"rms part {tm.rms_pct_part} bins {tm.n_bins}")
+    assert np.allclose(tm.table, TRUE_INPUTS["table"], atol=0.03)
+    assert all(np.diff(tm.table) > 0)                    # strictly increasing: the inverse is defined
+    assert 0.0 <= tm.lag_s <= 0.10
+    v, gy = np.array([20.0, 50.0, 70.0]), np.array([0.0, 1.0, 1.5])
+    assert np.allclose(tm.coast_g(v, gy), true_coast(v, gy), atol=0.02)
+
+
+def test_throttle_inverse_round_trips(file2026):
+    car, states = throttle_states(SEEDS[0])
+    tm = I.fit_throttle_map(states, car)
+    assert not isinstance(tm, str), tm
+    p = np.linspace(5.0, 94.9, 60)           # 95 itself maps to table[-1], which pedal() reads as flat (100)
+    assert np.allclose(tm.pedal(tm.fraction_of(p)), p, atol=1e-6)
+    assert float(tm.pedal(tm.table[-1])) == 100.0 and float(tm.pedal(tm.table[-1] + 0.2)) == 100.0
+    back = I.ThrottleMap.from_dict(json.loads(json.dumps(tm.to_dict())))
+    assert back == tm
+    # fraction() is the drive fraction of the engine curve: gxa at full power reads 1
+    v, gy = np.array([30.0]), np.array([0.5])
+    pw = car.power(v, gy)
+    assert np.allclose(tm.fraction(pw, v, gy, pw), 1.0) and np.allclose(tm.fraction(tm.coast_g(v, gy), v, gy, pw), 0.0)
+
+
+def test_throttle_map_refuses_with_too_few_bins(file2026):
+    car, states = throttle_states(SEEDS[0])
+    raws = synthetic_file(SEEDS[0])[1][:N_PERFECT]
+    # thr only 0 / 100: whole laps at one stop (an on/off pedal inside a lap
+    # would populate every bin through the 0.2 s smoothing ramps)
+    bang = [lap_state(dict(r, thr=np.full(len(r["thr"]), 100.0 * (i % 2)))) for i, r in enumerate(raws)]
+    got = I.fit_throttle_map(bang, car)
+    assert isinstance(got, str) and "populated bins" in got
