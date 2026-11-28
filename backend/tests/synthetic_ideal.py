@@ -125,3 +125,90 @@ def _telemetry(car, ln, sol, scale, lap_no, gf_usage="combined"):
                 gx=gx, gy=gy, gz=gz, thr=thr, brk=brk, abs=abs_, tc=tc, steer=None, yaw=None,
                 yawacc=np.zeros(len(t)), posy=None, lapdist=s, load=None, susp=susp, fy=None, fx=None,
                 gf=np.vstack(gf), slip=np.vstack(slip), grade=grade, grade_source="pos_y")
+
+
+# ---------------------------------------------------------------------------
+# Ideal inputs (design 2026-11-24-ideal-inputs-1lite §3.2, T12-T14): known
+# input maps. brake: -gxt = a brk/100 + e1 v + e0; coast: gxa over
+# [1, v, v^2, gy^2]; table: drive fraction f at pedal 5, 15, ..., 95 %;
+# steer = a k + b US(gy) + c0 with k = yaw / v; US(gy) = u1 gy + u2 gy|gy|
+# (= alpha_f - alpha_r, rad).
+TRUE_INPUTS = {"brake": {"a": 1.80, "e1": 0.0015, "e0": 0.10},
+               "coast": [-0.05, 0.0, -4.0e-5, -0.02],
+               "table": [0.05, 0.15, 0.26, 0.37, 0.48, 0.58, 0.68, 0.77, 0.86, 1.0],
+               "steer": {"a": 9.0, "b": -2.8, "c0": 0.0},
+               "us": [0.012, 0.004]}
+PEDAL_BINS = np.arange(5.0, 100.0, 10.0)        # centres of the 10 % pedal bins
+
+
+def true_coast(v, gy):
+    c = TRUE_INPUTS["coast"]
+    return c[0] + c[1] * v + c[2] * v * v + c[3] * gy * gy
+
+
+def true_us(gy):
+    u1, u2 = TRUE_INPUTS["us"]
+    return u1 * gy + u2 * gy * np.abs(gy)
+
+
+def true_throttle_frac(thr):
+    """F(pedal %): the table, linear between bin centres, 0 at 0 % and 1 at >= 95 %."""
+    return np.interp(thr, np.r_[0.0, PEDAL_BINS], np.r_[0.0, TRUE_INPUTS["table"]])
+
+
+def true_throttle_pedal(frac):
+    """F^-1: pedal % for a drive fraction; a fraction >= 1 (the engine curve) is 100 %."""
+    f = np.asarray(frac, float)
+    p = np.interp(f, np.r_[0.0, TRUE_INPUTS["table"]], np.r_[0.0, PEDAL_BINS])
+    return np.where(f >= 1.0, 100.0, p)
+
+
+def lap_code(raw: dict, sol: dict, ds: float = DS) -> np.ndarray:
+    """The solve's binding code at each 50 Hz sample of `raw` (as _telemetry)."""
+    n = len(sol["binding"])
+    return sol["binding"][np.minimum((np.asarray(raw["lapdist"]) / ds).astype(int), n - 1)]
+
+
+def with_inputs(raw: dict, car, rng, noise: bool = True, code=None) -> dict:
+    """A copy of a perfect_laps raw with brk, thr, steer, yaw and signed slip
+    from TRUE_INPUTS. Mode per sample as design §2.4 (on the unsmoothed state):
+    brake if -gxt > e1 v + e0 + 0.05 g, drive if gxa > coast + 0.03 g, else
+    coast (both pedals 0). Brake: the true map, clipped 0..100; `abs` = 1 only
+    where the map would need more than 100 % (replaces _telemetry's abs). Drive: F^-1 of
+    (gxa - coast) / (power - coast), and 100 where `code` (the solve's binding
+    code per sample, see lap_code) is power or traction; code=None: no such rule.
+    noise: N(0, 3 % pts) on both pedals (clipped 0..100), N(0, 0.02) on steer.
+
+    These laps are for the INPUT MAPS only. Their slip (+-US/2 per axle) is not
+    the knee model's, so they are not for axle fits."""
+    out = dict(raw)
+    v, gy = np.asarray(raw["v"], float), np.asarray(raw["gy"], float)
+    gxa = np.asarray(raw["gx"], float) + np.asarray(raw["grade"], float)
+    gxt = gxa + car.drag(v)
+    b = TRUE_INPUTS["brake"]
+    coast = true_coast(v, gy)
+    braking = -gxt > b["e1"] * v + b["e0"] + 0.05
+    driving = ~braking & (gxa > coast + 0.03)
+    need = 100 * (-gxt - b["e1"] * v - b["e0"]) / b["a"]
+    brk = np.where(braking, np.clip(need, 0, 100), 0.0)
+    # ABS: _telemetry marks every brake-bound sample, but this driver modulates
+    # the pedal to the limit through the map, so ABS works only where the map at
+    # 100 % cannot give the decel (design §2.1). Kept as _telemetry, every brake
+    # sample would be ABS and no brake map could be fitted.
+    abs_ = (braking & (need > 100)).astype(float)
+    span = np.maximum(car.power(v, gy) - coast, 1e-6)
+    thr = np.where(driving, true_throttle_pedal((gxa - coast) / span), 0.0)
+    if code is not None:
+        thr = np.where(driving & np.isin(code, ("power", "traction")), 100.0, thr)
+    vs = np.maximum(v, 1.0)                         # yaw / v and gy / v: no blow-up at a standstill
+    yaw = G * gy / vs
+    us = true_us(gy)
+    s = TRUE_INPUTS["steer"]
+    steer = s["a"] * yaw / vs + s["b"] * us + s["c0"]
+    if noise:
+        brk = np.clip(brk + rng.normal(0, 3.0, len(v)), 0, 100)
+        thr = np.clip(thr + rng.normal(0, 3.0, len(v)), 0, 100)
+        steer = steer + rng.normal(0, 0.02, len(v))
+    out.update(brk=brk, thr=thr, abs=abs_, steer=steer, yaw=yaw,
+               slip=np.vstack([us / 2, us / 2, -us / 2, -us / 2]))
+    return out
