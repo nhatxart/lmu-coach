@@ -163,6 +163,21 @@ def true_throttle_pedal(frac):
     return np.where(f >= 1.0, 100.0, p)
 
 
+PEDAL_NOISE, STEER_NOISE = 3.0, 0.02                # % pts, steering units (design §3.2)
+
+
+def pedal_noise(p, rng) -> np.ndarray:
+    """N(0, PEDAL_NOISE) on a pedal trace where the foot holds it between the
+    stops (0 < p < 100), clipped to 0..100; a pedal at a stop (released, or
+    flat) reads exactly 0 / 100, as in the recordings.
+    PREVIOUSLY the noise was on every sample and clipped: a released pedal read
+    a half-normal floor of ~1.2 % (and flat ~98.8 %), which biased the brake
+    map's e0 by about -8 % (task-2 report, fix round)."""
+    p = np.asarray(p, float)
+    held = (p > 0) & (p < 100)
+    return np.where(held, np.clip(p + rng.normal(0, PEDAL_NOISE, len(p)), 0, 100), p)
+
+
 def lap_code(raw: dict, sol: dict, ds: float = DS) -> np.ndarray:
     """The solve's binding code at each 50 Hz sample of `raw` (as _telemetry)."""
     n = len(sol["binding"])
@@ -177,7 +192,7 @@ def with_inputs(raw: dict, car, rng, noise: bool = True, code=None) -> dict:
     where the map would need more than 100 % (replaces _telemetry's abs). Drive: F^-1 of
     (gxa - coast) / (power - coast), and 100 where `code` (the solve's binding
     code per sample, see lap_code) is power or traction; code=None: no such rule.
-    noise: N(0, 3 % pts) on both pedals (clipped 0..100), N(0, 0.02) on steer.
+    noise: pedal_noise on both pedals, N(0, 0.02) on steer.
 
     These laps are for the INPUT MAPS only. Their slip (+-US/2 per axle) is not
     the knee model's, so they are not for axle fits."""
@@ -206,9 +221,88 @@ def with_inputs(raw: dict, car, rng, noise: bool = True, code=None) -> dict:
     s = TRUE_INPUTS["steer"]
     steer = s["a"] * yaw / vs + s["b"] * us + s["c0"]
     if noise:
-        brk = np.clip(brk + rng.normal(0, 3.0, len(v)), 0, 100)
-        thr = np.clip(thr + rng.normal(0, 3.0, len(v)), 0, 100)
-        steer = steer + rng.normal(0, 0.02, len(v))
+        brk, thr = pedal_noise(brk, rng), pedal_noise(thr, rng)
+        steer = steer + rng.normal(0, STEER_NOISE, len(v))
     out.update(brk=brk, thr=thr, abs=abs_, steer=steer, yaw=yaw,
                slip=np.vstack([us / 2, us / 2, -us / 2, -us / 2]))
     return out
+
+
+SWEEP_PEDALS = (15.0, 25.0, 35.0, 45.0, 55.0, 65.0, 75.0, 85.0, 95.0)
+SWEEP_STARTS = (80.0, 60.0, 40.0, 25.0)            # m/s
+SWEEP_RUN_S, SWEEP_GAP_S, SWEEP_V_MIN = 1.5, 1.0, 12.0
+# 4 passes (~11 400 samples, ~3.8 min of "lap"): the sweep alone fits the map
+# exactly; what is left comes from the perfect laps' at-limit samples (errors
+# in the pedal the car did not feel), diluted by the sweep. Measured, 6 perfect
+# laps + sweep, 8 seeds, worst |error| a / e0 / e1: 1 pass 0.19 / 2.44 / 2.47 %,
+# 2 passes 0.13 / 1.66 / 1.55 %, 4 passes 0.09 / 1.02 / 0.91 %.
+SWEEP_REPEATS = 4
+
+
+def brake_sweep_raw(car, rng, noise: bool = True, lap_no: int = 99, repeats: int = SWEEP_REPEATS) -> dict:
+    """A lap_raw-shaped "lap" of straight-line braking runs on the TRUE brake
+    map (controller ruling R9): every pedal of SWEEP_PEDALS from every speed of
+    SWEEP_STARTS, `repeats` times over (each with its own noise; see
+    SWEEP_REPEATS), SWEEP_RUN_S each (or until SWEEP_V_MIN), gy = 0, grade 0,
+    thr 0, ABS off (95 % needs < 100 %, so the map never runs out).
+    WHY: the perfect driver brakes straight only at the limit (pedal 80-98 %,
+    v 44-70 m/s), where e0 and e1 cannot be told apart from a.
+    Runs are separated by SWEEP_GAP_S at pedal 0, where the decel is the brake
+    map at 0 % (-gxt = e1 v + e0), so the signal is linear in the pedal across
+    the edges and the 0.2 s smoothing adds no bias. The speed steps to the next
+    run's start in the middle of a gap (far from any brk > 3 % window).
+    The gaps are NOT the TRUE coast law: leave this lap out of coast/throttle
+    fits. Noise: pedal_noise on the held pedal (3 % pts), applied as the
+    driver's input (see the loop), N(0, 0.02) on steer."""
+    b, dt = TRUE_INPUTS["brake"], 1.0 / GRID_HZ
+    v_l, brk_l = [], []
+
+    decel = lambda p, v: G * (b["a"] * p / 100 + b["e1"] * v + b["e0"] + car.drag(v))  # noqa: E731  -G gx, m/s^2
+
+    def coast(v0, n, back=False):
+        """n samples at pedal 0 from v0 (back=True: n samples ENDING just before v0)."""
+        v = np.empty(n)
+        for i in range(n):
+            if back:
+                v0 += decel(0.0, v0) * dt
+            v[i] = v0
+            if not back:
+                v0 -= decel(0.0, v0) * dt
+        return v[::-1] if back else v
+
+    ng, nrun = int(SWEEP_GAP_S * GRID_HZ), int(SWEEP_RUN_S * GRID_HZ)
+    for v_start, p in [(v0, p) for _ in range(repeats) for v0 in SWEEP_STARTS for p in SWEEP_PEDALS]:
+        v_l.append(coast(v_start, ng // 2, back=True))      # second half of the gap before the run
+        brk_l.append(np.zeros(ng // 2))
+        # Noise is the driver's foot: it goes on the pedal BEFORE the car
+        # responds, so the decel follows the noisy pedal through the true map.
+        # PREVIOUSLY (noise added after the decel, as with_inputs must: there the
+        # pedal is derived from the solver's decel) the pedal carried noise the
+        # car never felt, and least squares attenuated a by var(noise)/var(pedal)
+        # and pushed e0 up ~0.8 % (errors in variables).
+        pr = np.full(nrun, p)
+        pr = pedal_noise(pr, rng) if noise else pr
+        v, vs = v_start, []
+        for pi in pr:
+            if v < SWEEP_V_MIN:
+                break
+            vs.append(v)
+            v -= decel(pi, v) * dt
+        v_l.append(np.array(vs))
+        brk_l.append(pr[:len(vs)])
+        v_l.append(coast(v, ng - ng // 2))                  # first half of the next gap
+        brk_l.append(np.zeros(ng - ng // 2))
+    v, brk = np.concatenate(v_l), np.concatenate(brk_l)
+    n = len(v)
+    gxt = -(b["a"] * brk / 100 + b["e1"] * v + b["e0"])
+    gx = gxt - car.drag(v)                                       # grade 0
+    t = np.arange(n) * dt
+    s = np.concatenate([[0.0], np.cumsum(0.5 * (v[1:] + v[:-1]) * dt)])
+    thr, steer = np.zeros(n), np.full(n, TRUE_INPUTS["steer"]["c0"])  # thr released: at its stop, no noise
+    if noise:
+        steer = steer + rng.normal(0, STEER_NOISE, n)
+    z = np.zeros(n)
+    return dict(n=lap_no, time=float(n * dt), t=t, v=v, s=s, gx=gx, gy=z, gz=z.copy(), thr=thr, brk=brk,
+                abs=z.copy(), tc=z.copy(), steer=steer, yaw=z.copy(), yawacc=z.copy(), posy=None, lapdist=s,
+                load=None, susp=None, fy=None, fx=None, gf=None, slip=np.zeros((4, n)), grade=z.copy(),
+                grade_source="pos_y")
