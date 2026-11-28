@@ -2,8 +2,8 @@
 inverse input maps fitted per recording, which turn the ideal lap's speed
 profile into ideal pedals. Pure numpy, no FastAPI.
 
-This module so far: the brake map and the throttle map (§1.2 / §2.2, see
-the throttle section below). The brake map (§1.1 measured, §2.1 the app's map):
+This module so far: the brake map, the throttle map (§1.2 / §2.2) and the
+steering map (§1.3 / §2.3), see their sections below. The brake map (§1.1 measured, §2.1 the app's map):
     -gxt = a * brk/100 + e1 * v + e0
 gxt = gx + grade + drag(v), the tyre-side longitudinal g the solver uses.
 Fitted by least squares on the 0.2 s smoothed pedal, on samples with
@@ -331,3 +331,154 @@ def fit_throttle_map(states: list[State], car, scope: str = "file") -> ThrottleM
         if not isinstance(half, str):
             tm.r2, tm.rms_pct_part = score_throttle(half, od, car, min_n=THROTTLE_MIN_N // 2)
     return tm
+
+# ---------------------------------------------------------------------------
+# Steering (§1.3 measured, §2.3 the app's map; a REFERENCE trace, no advice):
+#     steer = a k + b US(gy) + c0,   US(gy) = u1 gy + u2 gy|gy|  (~ alpha_f - alpha_r)
+# k = yaw / max(v, 5) (path curvature). The ideal lap has no slip angles, so the
+# served a, b, c0 are refitted with the understeer map in place of the measured
+# slip difference (inp_p2 line 109). Gate: held-out R2 of the measured-slip
+# form >= STEER_R2_MIN. Samples: v > 12 m/s, |gy| > 0.05 g (no curvature on a
+# straight: steer there is only c0 plus noise). Unit-free: the recorded unit
+# (-1..1 or %) scales a, b, c0 and lock alike, so steer / lock is the same.
+
+STEER_R2_MIN = 0.95
+STEER_V_MIN, STEER_GY_MIN = 12.0, 0.05
+STEER_LAG_MAX = 15                  # samples (0.30 s at 50 Hz) of steering lead searched
+STEER_MIN_N = 200                   # steering samples (4 s); a held-out half needs half of it
+
+
+@dataclass
+class SteerMap:
+    """One file's steering map. a, b, c0, us fitted on all laps at the lag found
+    on the even laps. r2_measured (a k + b (alpha_f - alpha_r) + c0) and r2_us
+    (the served form, US map in place of the slips) are HELD OUT: fit even laps,
+    score odd ones. No held-out score is a refusal (the gate cannot pass), so
+    r2_measured is always a number here; r2_us is None only if its refit fails.
+    lock_p995 = p99.5 of |steer| (raw, all samples): "full lock" for % of lock."""
+    a: float
+    b: float
+    c0: float
+    us: list
+    lock_p995: float
+    lag_s: float
+    r2_measured: float
+    r2_us: float | None
+    n: int
+    scope: str
+
+    def us_rad(self, gy) -> np.ndarray:
+        """alpha_f - alpha_r (rad) the understeer map gives at lateral g gy."""
+        gy = np.asarray(gy, float)
+        return self.us[0] * gy + self.us[1] * gy * np.abs(gy)
+
+    def steer(self, k, gy) -> np.ndarray:
+        """Steering (recorded unit) at curvature k (1/m) and lateral g gy."""
+        return self.a * np.asarray(k, float) + self.b * self.us_rad(gy) + self.c0
+
+    def to_dict(self) -> dict:
+        d = asdict(self)
+        d["us"] = [float(x) for x in self.us]
+        return d
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "SteerMap":
+        return cls(**{k: d[k] for k in cls.__dataclass_fields__})
+
+
+def _steer_arrays(states: list[State], lag: int = 0) -> dict:
+    """Concatenated arrays; steer 0.2 s smoothed and delayed by `lag` samples per
+    lap (the wheel at t - lag against the car at t). m = the sample mask, with
+    non-finite samples dropped (a NaN in lstsq is not a map)."""
+    cat = lambda f: _cat(states, f)  # noqa: E731
+    v, gy = cat(lambda s: s.v), cat(lambda s: s.gy)
+    d = dict(v=v, gy=gy, k=cat(lambda s: s.yaw / np.maximum(s.v, 5.0)), da=cat(lambda s: s.alpha[0] - s.alpha[1]),
+             s=cat(lambda s: _shift(smooth(s.steer, SMOOTH_N), lag)))
+    fin = np.isfinite(d["k"]) & np.isfinite(d["da"]) & np.isfinite(d["s"]) & np.isfinite(gy)
+    d["m"] = fin & (v > STEER_V_MIN) & (np.abs(gy) > STEER_GY_MIN)
+    return d
+
+
+def _lstsq(X: np.ndarray, y: np.ndarray) -> np.ndarray | None:
+    """Least squares, or None when rank deficient or not finite."""
+    if len(y) < X.shape[1]:
+        return None
+    co, _, rank, _ = np.linalg.lstsq(X, y, rcond=None)
+    return co if rank == X.shape[1] and np.all(np.isfinite(co)) else None
+
+
+def _X_meas(d: dict) -> np.ndarray:
+    return np.c_[d["k"], d["da"], np.ones(len(d["k"]))]
+
+
+def _X_us(d: dict, uco) -> np.ndarray:
+    U = np.c_[d["gy"], d["gy"] * np.abs(d["gy"])]
+    return np.c_[d["k"], U @ uco, np.ones(len(d["k"]))]
+
+
+def _fit_steer_core(d: dict, min_n: int):
+    """(measured-form coefs, US coefs, served coefs) on the masked samples of d,
+    or the refusal reason."""
+    m = d["m"]
+    if m.sum() < min_n:
+        return f"fewer than {min_n} steering samples (v > 12 m/s, |gy| > 0.05): {int(m.sum())}"
+    co = _lstsq(_X_meas(d)[m], d["s"][m])
+    if co is None:
+        return "steering map is degenerate: curvature and slip difference do not separate a, b, c0"
+    gy = d["gy"][m]
+    uco = _lstsq(np.c_[gy, gy * np.abs(gy)], d["da"][m])
+    if uco is None:
+        return "understeer map is degenerate: lateral g has no spread to separate u1, u2"
+    cob = _lstsq(_X_us(d, uco)[m], d["s"][m])
+    if cob is None:
+        return "steering map is degenerate: curvature and the understeer map do not separate a, b, c0"
+    return co, uco, cob
+
+
+def fit_steer_map(states: list[State], scope: str = "file") -> SteerMap | str:
+    """The file's steering map (§2.3), or the refusal reason. The lag (0-0.30 s)
+    is the one with the best R2 (measured-slip form) on the even laps."""
+    for f, name in (("yaw", "Yaw Rate"), ("alpha", "Slip Angle"), ("steer", "Steering Pos")):
+        if not states or any(getattr(s, f) is None for s in states):
+            return f"no {name} in the recording (the steering map needs Steering Pos, Yaw Rate and Slip Angle)"
+    if len(states) < 2:
+        return "no held-out steering R2 with one lap (the R2 >= 0.95 gate needs two)"
+    ev, od = _halves(states)
+    best, first_refusal = None, None
+    for k in range(STEER_LAG_MAX + 1):
+        de = _steer_arrays(ev, k)
+        core = _fit_steer_core(de, STEER_MIN_N // 2)
+        if isinstance(core, str):
+            first_refusal = first_refusal or core
+            continue
+        m = de["m"]
+        r2 = _heldout_r2(de["s"][m], (_X_meas(de) @ core[0])[m], 1)
+        if r2 is not None and (best is None or r2 > best[0]):
+            best = (r2, k)
+    if best is None:
+        return first_refusal or "steering map: no steering samples with spread"
+    lag = best[1]
+    d = _steer_arrays(states, lag)
+    core = _fit_steer_core(d, STEER_MIN_N)
+    if isinstance(core, str):
+        return core
+    _, uco, cob = core
+    # Held out (as the brake map's thin-half rule): the even half fits on its
+    # own, the odd half has enough samples; else no score, and so no map.
+    r2m = r2u = None
+    half = _fit_steer_core(_steer_arrays(ev, lag), STEER_MIN_N // 2)
+    do = _steer_arrays(od, lag)
+    if not isinstance(half, str):
+        mo, y = do["m"], do["s"][do["m"]]
+        r2m = _heldout_r2(y, (_X_meas(do) @ half[0])[mo], STEER_MIN_N // 2)
+        r2u = _heldout_r2(y, (_X_us(do, half[1]) @ half[2])[mo], STEER_MIN_N // 2)
+    if r2m is None:
+        return (f"no held-out steering R2: the odd laps have fewer than {STEER_MIN_N // 2} steering "
+                f"samples or the even laps do not fit ({int(do['m'].sum())} odd samples)")
+    if r2m < STEER_R2_MIN:
+        return "steering map R2 %.3f < 0.95" % r2m
+    raw = np.abs(_cat(states, lambda s: s.steer))
+    lock = float(np.percentile(raw[np.isfinite(raw)], 99.5))
+    return SteerMap(a=float(cob[0]), b=float(cob[1]), c0=float(cob[2]), us=[float(x) for x in uco],
+                    lock_p995=lock, lag_s=lag / GRID_HZ, r2_measured=r2m, r2_us=r2u, n=int(d["m"].sum()),
+                    scope=scope)

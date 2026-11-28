@@ -16,7 +16,7 @@ import pytest
 from app import ideal_inputs as I
 from app.ideal_state import State, lap_state
 from synthetic_ideal import (TRUE_INPUTS, brake_sweep_raw, lap_code, line, perfect_laps, true_car,
-                             throttle_sweep_raw, true_coast, with_inputs)
+                             throttle_sweep_raw, true_coast, true_us, with_inputs)
 
 SEEDS = (2026, 7, 99)
 N_PERFECT = 6
@@ -261,3 +261,165 @@ def test_throttle_map_refuses_with_too_few_bins(file2026):
     bang = [lap_state(dict(r, thr=np.full(len(r["thr"]), 100.0 * (i % 2)))) for i, r in enumerate(raws)]
     got = I.fit_throttle_map(bang, car)
     assert isinstance(got, str) and "populated bins" in got
+
+
+# ---------------------------------------------------------------------------
+# Steering map (design §1.3 / §2.3, T12 steering)
+
+def steer_states(seed: int) -> tuple:
+    """(raws, states) of the perfect laps only: the sweep laps carry gy = 0 and
+    a constant steer, which is not the steering law."""
+    _, raws, states = synthetic_file(seed)
+    return raws[:N_PERFECT], states[:N_PERFECT]
+
+
+def _steer_fit(states):
+    sm = I.fit_steer_map(states)
+    assert not isinstance(sm, str), sm
+    return sm
+
+
+def _sco(sm) -> np.ndarray:
+    return np.array([sm.a, sm.b, sm.c0, *sm.us])
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+def test_T12_steer_map_recovers_the_truth(seed):
+    _, states = steer_states(seed)
+    sm = _steer_fit(states)
+    print(f"\nseed {seed}: a {sm.a:.4f} b {sm.b:.4f} c0 {sm.c0:.5f} us {np.round(sm.us, 5).tolist()} "
+          f"lock {sm.lock_p995:.4f} lag {sm.lag_s:.2f} r2 meas {sm.r2_measured:.4f} us {sm.r2_us} n {sm.n}")
+    t = TRUE_INPUTS["steer"]
+    assert sm.a == pytest.approx(t["a"], rel=0.03) and sm.b == pytest.approx(t["b"], rel=0.03)
+    assert abs(sm.c0 - t["c0"]) < 0.01
+    assert sm.us == pytest.approx(TRUE_INPUTS["us"], rel=0.05)
+    assert sm.r2_measured >= I.STEER_R2_MIN and sm.r2_us is not None and sm.r2_us >= 0.9
+    assert sm.lag_s == 0.0                       # the synthetic steering has no lag
+    gy = np.array([-1.5, -0.3, 0.4, 1.8])
+    assert np.allclose(sm.us_rad(gy), true_us(gy), atol=5e-4)
+
+
+@pytest.mark.parametrize("missing,word", [("yaw", "Yaw Rate"), ("slip", "Slip Angle"), ("steer", "Steering Pos")])
+def test_steer_map_refuses_without_yaw_or_slip(missing, word):
+    raws, _ = steer_states(SEEDS[0])
+    got = I.fit_steer_map([lap_state(dict(r, **{missing: None})) for r in raws])
+    assert isinstance(got, str) and word in got
+
+
+def test_steer_map_refuses_below_r2_095():
+    raws, _ = steer_states(SEEDS[0])
+    rng = np.random.default_rng(5)
+    got = I.fit_steer_map([lap_state(dict(r, steer=rng.normal(0, 0.1, len(r["v"])))) for r in raws])
+    assert isinstance(got, str) and "R2" in got and "< 0.95" in got
+
+
+def test_steering_in_percent_units_gives_the_same_percent_of_lock():
+    """Review Focus 2: the recorded unit does not matter. Steering x 100 scales
+    a, b, c0 and lock by 100; steer(k, gy) / lock is unchanged."""
+    raws, states = steer_states(SEEDS[0])
+    sm = _steer_fit(states)
+    pc = _steer_fit([lap_state(dict(r, steer=100 * np.asarray(r["steer"], float))) for r in raws])
+    for f in ("a", "b", "c0", "lock_p995"):
+        assert getattr(pc, f) == pytest.approx(100 * getattr(sm, f), rel=1e-9, abs=1e-12)
+    assert pc.us == pytest.approx(sm.us, rel=1e-9) and pc.lag_s == sm.lag_s
+    assert pc.r2_measured == pytest.approx(sm.r2_measured, rel=1e-9)
+    k, gy = np.linspace(-0.02, 0.02, 9), np.linspace(-2.0, 2.0, 9)
+    assert np.allclose(pc.steer(k, gy) / pc.lock_p995, sm.steer(k, gy) / sm.lock_p995, rtol=0, atol=1e-9)
+
+
+def test_steer_map_round_trips_to_dict():
+    _, states = steer_states(SEEDS[0])
+    sm = _steer_fit(states)
+    back = I.SteerMap.from_dict(json.loads(json.dumps(sm.to_dict())))
+    assert back == sm
+    k, gy = np.array([0.01, -0.005]), np.array([1.2, -0.6])
+    assert np.allclose(back.steer(k, gy), sm.a * k + sm.b * (sm.us[0] * gy + sm.us[1] * gy * np.abs(gy)) + sm.c0)
+
+
+@pytest.mark.parametrize("bad", ["v", "gy"])
+def test_steer_map_mask_excludes_slow_and_straight_samples(bad):
+    """Samples the mask must drop, each 0.3 steering units off the law: v <= 12
+    m/s, or |gy| <= 0.05. Added as a 7th lap (an even one: it is in the lag
+    search and the held-out fit too) they must not move the map; the same lap
+    unmarked (its own v and gy) must move it, so a dropped mask term is seen."""
+    raws, states = steer_states(SEEDS[0])
+    base = _steer_fit(states)
+    r = raws[1]
+    wrong = dict(r, steer=np.asarray(r["steer"], float) + 0.3, n=50)
+    n = len(r["v"])
+    marked = dict(wrong, **{"v": dict(v=np.minimum(np.asarray(r["v"], float), 11.0)),
+                            "gy": dict(gy=np.full(n, 0.03))}[bad])
+    with_bad = _steer_fit(states + [lap_state(marked)])
+    assert _sco(with_bad) == pytest.approx(_sco(base), rel=1e-9, abs=1e-12)
+    assert with_bad.lag_s == base.lag_s and with_bad.n == base.n
+    assert with_bad.r2_measured == pytest.approx(base.r2_measured, rel=1e-9)
+    # Unmarked, the samples get in: the all-laps fit moves c0 by ~0.3 / 7, and
+    # the held-out R2 then fails the gate (the public fit refuses).
+    unmarked = states + [lap_state(wrong)]
+    core = I._fit_steer_core(I._steer_arrays(unmarked, 0), I.STEER_MIN_N)
+    assert abs(core[2][2] - base.c0) > 0.02
+    got = I.fit_steer_map(unmarked)
+    assert isinstance(got, str) and "R2" in got
+
+
+@pytest.mark.parametrize("lead", [5, 12])
+def test_steer_lag_is_found(lead):
+    """The steering leads the yaw / slip response by `lead` samples on every lap
+    (steer moved `lead` samples earlier): the fit finds lag = lead / 50 Hz and
+    still recovers a and b."""
+    raws, _ = steer_states(SEEDS[0])
+    early = lambda a: np.r_[a[lead:], np.full(lead, a[-1])]  # noqa: E731
+    sm = _steer_fit([lap_state(dict(r, steer=early(np.asarray(r["steer"], float)))) for r in raws])
+    print(f"\nlead {lead}: lag {sm.lag_s:.2f} a {sm.a:.4f} b {sm.b:.4f}")
+    assert sm.lag_s == pytest.approx(lead / 50.0)
+    t = TRUE_INPUTS["steer"]
+    assert sm.a == pytest.approx(t["a"], rel=0.03) and sm.b == pytest.approx(t["b"], rel=0.03)
+
+
+def test_steer_map_refuses_when_gy_has_no_spread():
+    """The US map over [gy, gy|gy|] with one gy value is rank deficient: refusal, not numbers."""
+    raws, _ = steer_states(SEEDS[0])
+    got = I.fit_steer_map([lap_state(dict(r, gy=np.full(len(r["v"]), 0.8))) for r in raws])
+    assert isinstance(got, str) and "degenerate" in got
+
+
+def test_steer_map_refuses_without_slip_difference():
+    """alpha_f - alpha_r = 0 everywhere: b cannot be separated from c0 -> refusal."""
+    raws, _ = steer_states(SEEDS[0])
+    got = I.fit_steer_map([lap_state(dict(r, slip=np.zeros((4, len(r["v"]))))) for r in raws])
+    assert isinstance(got, str) and "degenerate" in got
+
+
+def test_steer_map_refuses_non_finite_coefficients(monkeypatch):
+    """Never a number from a failed map: a full-rank solve with a NaN coefficient is a refusal."""
+    _, states = steer_states(SEEDS[0])
+    real = np.linalg.lstsq
+
+    def nan_lstsq(X, y, rcond=None):
+        co, res, rank, sv = real(X, y, rcond=rcond)
+        return np.full_like(co, np.nan), res, rank, sv
+    monkeypatch.setattr(I.np.linalg, "lstsq", nan_lstsq)
+    got = I.fit_steer_map(states)
+    assert isinstance(got, str) and "degenerate" in got
+
+
+def test_steer_map_drops_non_finite_samples():
+    raws, states = steer_states(SEEDS[0])
+    base = _steer_fit(states)
+    bad = np.asarray(raws[0]["steer"], float).copy()
+    bad[300:310] = np.nan
+    sm = _steer_fit([lap_state(dict(raws[0], steer=bad))] + states[1:])
+    assert np.all(np.isfinite(_sco(sm))) and sm.a == pytest.approx(base.a, rel=0.01)
+
+
+def test_steer_map_refuses_without_a_heldout_score():
+    """One lap, or an odd half with too few steering samples: no held-out R2,
+    so the R2 >= 0.95 gate cannot pass -> refusal."""
+    raws, states = steer_states(SEEDS[0])
+    got = I.fit_steer_map(states[:1])
+    assert isinstance(got, str) and "held-out" in got
+    r = raws[1]
+    thin = {key: (val[..., :40] if isinstance(val, np.ndarray) and val.shape[-1] == len(r["v"]) else val)
+            for key, val in r.items()}
+    got = I.fit_steer_map([states[0], lap_state(thin)])
+    assert isinstance(got, str) and "held-out" in got
