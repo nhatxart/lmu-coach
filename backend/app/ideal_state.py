@@ -28,7 +28,8 @@ SMOOTH_N = 10           # 0.2 s at 50 Hz: every signal used in a fit
 GRADE_N = 25            # 0.5 s: height and speed before the grade is taken
 QUALIFY_WITHIN = 1.05   # qualifying lap: lap time <= 1.05 x the file's best
 MAX_GROUP_LAPS = 40     # per fit group, the most recent (cost)
-REDUCTION_VERSION = 2                # 2: + measured setup (design §14 R6)
+REDUCTION_VERSION = 3                # 2: + measured setup (design §14 R6)
+# 3: + steer, yaw, signed axle slip, Lap Dist (ideal inputs)
 WHEELS = ("FL", "FR", "RL", "RR")
 
 # Per-wheel arrays a State may carry (4 x n each, None when the file lacks them).
@@ -91,6 +92,11 @@ class State:
     fx: np.ndarray | None = None        # Tire Longitudinal Force (N)
     fy: np.ndarray | None = None        # Tire Lateral Force (N)
     gf: np.ndarray | None = None        # Grip Fraction (LOW = saturated)
+    # Ideal inputs (design 2026-11-24-ideal-inputs-1lite): None when the file lacks them.
+    steer: np.ndarray | None = None     # Steering Pos, unsmoothed, the recorded unit
+    yaw: np.ndarray | None = None       # Yaw Rate (rad/s), smoothed 0.2 s
+    alpha: np.ndarray | None = None     # (2, n) signed mean slip angle front, rear (rad), 0.2 s
+    ld: np.ndarray | None = None        # game Lap Dist, unwrapped (ideal_solver.unwrap_lap_dist)
 
     def L(self, source: str) -> np.ndarray:
         """The load source of the file's load model ('load' or 'susp')."""
@@ -130,6 +136,7 @@ def lap_raw(lap, topo_layout: dict | None = None) -> dict:
     d = dict(n=int(lap.lap_number), time=float(lap.lap_time_s), t=t, v=v, s=s,
              gx=-_one(lap, "G Force Long"), gy=_one(lap, "G Force Lat"), gz=_one(lap, "G Force Vert"),
              thr=thr, brk=brk, abs=_one(lap, "ABS"), tc=_one(lap, "TC"),
+             steer=_one(lap, "Steering Pos", None),
              yaw=_one(lap, "Yaw Rate", None), yawacc=_one(lap, "Yaw Accel"),
              posy=_one(lap, "Pos Y", None), lapdist=getattr(lap, "lap_dist_raw", None),
              load=_four(lap, "Tire Load"), susp=_four(lap, "Susp Force"), fy=_four(lap, "Tire Lateral Force"),
@@ -154,19 +161,31 @@ def raw_grade(raw: dict, topo_layout: dict | None = None) -> tuple[np.ndarray, s
 
 def lap_state(raw: dict) -> State:
     """Smoothed state of one lap (il_core.lap_state). ABS/TC 0.1 s, the rest 0.2 s;
-    throttle and brake are not smoothed (thresholds on them are about the pedal)."""
+    throttle and brake are not smoothed (thresholds on them are about the pedal),
+    nor is steering. The input channels (steer, yaw, lapdist) are read with
+    .get(): raws built before them (tests, synthetic laps) have none."""
+    from .ideal_solver import unwrap_lap_dist     # local: ideal_solver imports this module
     n = SMOOTH_N
     wheel = {}
     for k in WHEEL_KEYS:
         a = raw.get(k)
         wheel[k] = None if a is None else np.vstack([smooth(a[i], n) for i in range(4)])
+    alpha = None
+    if raw.get("slip") is not None:
+        sl = np.asarray(raw["slip"], float)                     # signed, radians
+        alpha = np.vstack([smooth((sl[0] + sl[1]) / 2, n), smooth((sl[2] + sl[3]) / 2, n)])
     if wheel["slip"] is not None:
         wheel["slip"] = np.degrees(np.abs(wheel["slip"]))       # recorder: radians
+    steer, yaw, ld = raw.get("steer"), raw.get("yaw"), raw.get("lapdist")
     return State(lap_number=int(raw["n"]), lap_time_s=float(raw["time"]),
                  v=smooth(raw["v"], n), gx=smooth(raw["gx"], n), gy=smooth(raw["gy"], n),
                  gz=smooth(raw["gz"], n), grade=smooth(raw["grade"], n),
                  thr=np.asarray(raw["thr"], float), brk=np.asarray(raw["brk"], float),
                  abs=smooth(raw["abs"], 5), tc=smooth(raw["tc"], 5), yawacc=smooth(raw["yawacc"], n),
+                 steer=None if steer is None else np.asarray(steer, float),
+                 yaw=None if yaw is None else smooth(yaw, n),
+                 alpha=alpha,
+                 ld=None if ld is None else unwrap_lap_dist(ld),
                  **wheel)
 
 

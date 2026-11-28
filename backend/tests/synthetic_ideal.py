@@ -122,6 +122,6 @@ def _telemetry(car, ln, sol, scale, lap_no, gf_usage="combined"):
         slip.append(np.radians(np.where(sat, KNEE_DEG + 1.5, KNEE_DEG * np.clip(u, 0, 1))))
     return dict(n=lap_no, time=float(T), t=t, v=vt,
                 s=np.concatenate([[0.0], np.cumsum(0.5 * (vt[1:] + vt[:-1]) / GRID_HZ)]),
-                gx=gx, gy=gy, gz=gz, thr=thr, brk=brk, abs=abs_, tc=tc, yaw=None,
+                gx=gx, gy=gy, gz=gz, thr=thr, brk=brk, abs=abs_, tc=tc, steer=None, yaw=None,
                 yawacc=np.zeros(len(t)), posy=None, lapdist=s, load=None, susp=susp, fy=None, fx=None,
                 gf=np.vstack(gf), slip=np.vstack(slip), grade=grade, grade_source="pos_y")
