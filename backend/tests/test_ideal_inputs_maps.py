@@ -140,14 +140,86 @@ def test_brake_map_one_lap_has_no_heldout_score(file2026):
 # Throttle map (design §1.2 / §2.2, T12 throttle)
 
 @lru_cache(maxsize=None)
-def throttle_states(seed: int) -> tuple:
-    """(car, states) for the throttle fit: the perfect laps plus one throttle
-    sweep lap (ruling R11: the perfect laps fill only 3-4 of the ten pedal
-    bins). The brake sweep lap is left out: its coast gaps are not the true
-    coast law. The sweep has its own rng, so the brake fixture is unchanged."""
-    car, _, states = synthetic_file(seed)
+def throttle_file(seed: int) -> tuple:
+    """(car, raws, states) for the throttle fit: the perfect laps plus one
+    throttle sweep lap (ruling R11: the perfect laps fill only 3-4 of the ten
+    pedal bins). The brake sweep lap is left out: its coast gaps are not the
+    true coast law. The sweep has its own rng, so the brake fixture is unchanged."""
+    car, raws, states = synthetic_file(seed)
     sweep = throttle_sweep_raw(car, np.random.default_rng(seed + 1), noise=True, lap_no=N_PERFECT + 1)
-    return car, states[:N_PERFECT] + [lap_state(sweep)]
+    return car, raws[:N_PERFECT] + [sweep], states[:N_PERFECT] + [lap_state(sweep)]
+
+
+def throttle_states(seed: int) -> tuple:
+    car, _, states = throttle_file(seed)
+    return car, states
+
+
+def _thr_fit(states, car):
+    tm = I.fit_throttle_map(states, car)
+    assert not isinstance(tm, str), tm
+    return tm
+
+
+def _moved(a, b) -> float:
+    """Largest change of table or coast between two throttle maps."""
+    return max(np.abs(np.subtract(a.table, b.table)).max(), np.abs(np.subtract(a.coast, b.coast)).max())
+
+
+@pytest.mark.parametrize("bad", ["tc", "v"])
+def test_throttle_map_mask_excludes_tc_and_slow_samples(bad):
+    """Review (task 3, I1): drive samples the mask must drop, each 0.3 g below
+    the law: TC on (tc = 1), or v < 8 m/s (the sweep at 9 % of its speed).
+    Added to the file they must not move the map; the same lap unmarked (tc 0,
+    the sweep's own speeds) must move it, so a dropped term is seen."""
+    car, _, states = throttle_file(SEEDS[0])
+    base = _thr_fit(states, car)
+    sw = throttle_sweep_raw(car, None, noise=False, lap_no=50)
+    n = len(sw["v"])
+    wrong = dict(sw, gx=sw["gx"] - 0.3)                    # 0.3 g less drive than the law
+    marked = dict(wrong, **{"tc": dict(tc=np.ones(n)), "v": dict(v=0.09 * sw["v"])}[bad])
+    assert bad != "v" or marked["v"].max() < I.THR_V_MIN
+    with_bad = _thr_fit(states + [lap_state(marked)], car)
+    assert with_bad.table == pytest.approx(base.table, abs=1e-12)
+    assert with_bad.coast == pytest.approx(base.coast, abs=1e-12) and with_bad.lag_s == base.lag_s
+    unmarked = _thr_fit(states + [lap_state(wrong)], car)
+    assert _moved(unmarked, base) > 0.03
+
+
+@pytest.mark.parametrize("lead", [2, 3])
+def test_throttle_lag_is_found(lead):
+    """Review (task 3, I2): the pedals lead the car's response by `lead`
+    samples on every lap (thr AND brk moved `lead` samples earlier against gx:
+    the fit delays both, so its brake-off mask follows the same lag); the fit
+    finds lag = lead / 50 Hz and still recovers the table."""
+    car, raws, _ = throttle_file(SEEDS[0])
+    early = lambda a: np.r_[a[lead:], np.full(lead, a[-1])]  # noqa: E731
+    states = [lap_state(dict(r, thr=early(np.asarray(r["thr"], float)), brk=early(np.asarray(r["brk"], float))))
+              for r in raws]
+    tm = _thr_fit(states, car)
+    print(f"\nlead {lead}: lag {tm.lag_s:.2f} max|err| {np.abs(np.subtract(tm.table, TRUE_INPUTS['table'])).max():.4f}")
+    assert tm.lag_s == pytest.approx(lead / 50.0)
+    assert np.allclose(tm.table, TRUE_INPUTS["table"], atol=0.03)
+
+
+def test_throttle_map_refuses_with_too_few_coast_samples():
+    """Minor (task 3 review): a handful of coast samples (here 4..199: enough
+    for lstsq, too few for the minimum) is a refusal, not a coast law."""
+    car, raws, _ = throttle_file(SEEDS[0])
+    K = 400                                       # coast left only in the sweep's first 400 samples
+    states = [lap_state(dict(r, thr=np.where((np.arange(len(r["thr"])) < K) & (i == len(raws) - 1),
+                                             r["thr"], np.maximum(np.asarray(r["thr"], float), 30.0))))
+              for i, r in enumerate(raws)]
+    d = I._throttle_arrays(states, car)
+    assert 4 <= (d["base"] & (d["thr"] < I.THR_COAST)).sum() < I.THR_COAST_MIN_N
+    got = I.fit_throttle_map(states, car)
+    assert isinstance(got, str) and "coast samples" in got
+
+
+def test_shift_is_safe_on_short_arrays():
+    assert len(I._shift(np.zeros(0), 3)) == 0
+    assert np.array_equal(I._shift(np.array([1.0, 2.0]), 5), [1.0, 1.0])
+    assert np.array_equal(I._shift(np.array([1.0, 2.0, 3.0]), 1), [1.0, 1.0, 2.0])   # delayed, edge-held
 
 
 @pytest.mark.parametrize("seed", SEEDS)

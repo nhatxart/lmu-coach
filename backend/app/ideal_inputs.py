@@ -173,6 +173,7 @@ THR_BRK_OFF, THR_TC_OFF, THR_V_MIN = 1.0, 0.05, 8.0
 THR_BIN_MIN, THR_MIN_BINS = 20, 5   # samples per populated bin; populated bins for a map
 THR_LAG_MAX = 5                     # samples (0.10 s at 50 Hz) of pedal lead searched
 SPAN_MIN = 0.05                     # g: floor on power - coast (no blow-up where they meet)
+THR_COAST_MIN_N = 200               # coast samples (4 s): four coefficients from a spread, not a handful
 THROTTLE_MIN_N = THR_MIN_BINS * THR_BIN_MIN   # drive samples a held-out half must have
 
 
@@ -230,8 +231,10 @@ class ThrottleMap:
 
 
 def _shift(a: np.ndarray, k: int) -> np.ndarray:
-    """a delayed by k samples (edge-held): the pedal at t - k against the car at t."""
-    return a if k == 0 else np.concatenate([np.full(k, a[0]), a[:-k]])
+    """a delayed by k samples (edge-held): the pedal at t - k against the car at t.
+    Same length as a; an empty a stays empty, k >= len(a) holds a[0] throughout."""
+    k = min(k, len(a))
+    return a if k == 0 else np.concatenate([np.full(k, a[0]), a[:len(a) - k]])
 
 
 def _throttle_arrays(states: list[State], car, lag: int = 0) -> dict:
@@ -253,8 +256,8 @@ def _coast_X(v, gy) -> np.ndarray:
 def _fit_throttle_core(d: dict, lag: int, scope: str) -> ThrottleMap | str:
     """Coast + table on the arrays `d` (no held-out score), or the refusal."""
     cm = d["base"] & (d["thr"] < THR_COAST)
-    if cm.sum() < 4:
-        return f"throttle map: fewer than 4 coast samples (throttle < 2 %): {int(cm.sum())}"
+    if cm.sum() < THR_COAST_MIN_N:
+        return f"throttle map: fewer than {THR_COAST_MIN_N} coast samples (throttle < 2 %): {int(cm.sum())}"
     co, _, rank, _ = np.linalg.lstsq(_coast_X(d["v"][cm], d["gy"][cm]), d["gxa"][cm], rcond=None)
     if rank != 4 or not np.all(np.isfinite(co)):
         return "throttle map is degenerate: speed and lateral g on the coast samples do not separate the coast law"
