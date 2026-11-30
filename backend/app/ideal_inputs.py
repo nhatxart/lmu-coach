@@ -678,12 +678,30 @@ def _near_in_time(mask: np.ndarray, v: np.ndarray, ds: float, win_s: float) -> n
     return d <= win_s + 1e-12
 
 
+# Review fix (Important 1, controller values): R17 leaves the TC zones out of the
+# throttle RMS, so on a lap with heavy TC (GT3) the pass could rest on a small
+# remainder. The check needs at least REPRO_THR_MIN_N drive points left (counted
+# on the 2 m line grid; the controller's "5 s at 50 Hz") and an excluded share of
+# at most REPRO_THR_MAX_EXCL; otherwise throttle is refused with this reason.
+REPRO_THR_MIN_N = 250
+REPRO_THR_MAX_EXCL = 0.6
+
+
+def throttle_gate(n_left: int, excluded_share: float) -> str | None:
+    """None if the throttle reproduce has enough to check, else the reason."""
+    if n_left >= REPRO_THR_MIN_N and excluded_share <= REPRO_THR_MAX_EXCL:
+        return None
+    return (f"too little throttle outside TC zones to check the map "
+            f"(excluded {100 * excluded_share:.0f} %, {n_left} points left)")
+
+
 def reproduce(car, ln: dict, gxt_ref, maps: InputMaps, ref: dict, car_class: str) -> dict:
     """§3.1 "reproduce your lap": your driven profile (ln["v"], its kinematic
     gxt) through the ABSOLUTE maps (with the TC rule, reproduce_inputs) against
     your smoothed inputs. RMS: brake over
     the lap, throttle over your drive points (thr_ref > 2, brk_ref < 1) more than
-    0.2 s from your TC (R17; `throttle_excluded_share` = drive points left out), steering
+    0.2 s from your TC (R17; `throttle_excluded_share` = drive points left out,
+    `throttle_points_left` = the rest; refused by throttle_gate), steering
     over v > 12 m/s in % of lock_p995. An input with no map or no samples has
     rms None, pass False and its reason in `refused` (never a NaN number)."""
     got = reproduce_inputs(car, ln, gxt_ref, maps, ref)
@@ -708,8 +726,16 @@ def reproduce(car, ln: dict, gxt_ref, maps: InputMaps, ref: dict, car_class: str
     drive = (thr_ref > REPRO_THR_ON) & (brk_ref < REPRO_BRK_OFF)
     tc_on = np.zeros(n, bool) if ln.get("tc") is None else np.asarray(ln["tc"], float) >= 0.5
     near = _near_in_time(tc_on, np.asarray(ln["v"], float), float(ln["ds"]), SMOOTH_N / GRID_HZ)
-    t = score("throttle", got["thr"], thr_ref, drive & ~near)
     excl = float((drive & near).sum() / drive.sum()) if drive.any() else 0.0
+    n_left = int((drive & ~near).sum())
+    # gate first (with a map and drive points): a pass on a small remainder would
+    # say nothing about the map, and "all excluded" is the gate's reason too
+    gate = throttle_gate(n_left, excl) if (got["thr"] is not None and drive.any()) else None
+    if gate is not None:
+        refused["throttle"] = gate
+        t = None
+    else:
+        t = score("throttle", got["thr"], thr_ref, drive & ~near)
     st = None
     if maps.steer is not None and ref.get("steer_ref") is None:
         refused["steer"] = "no Steering Pos in the recording"
@@ -718,6 +744,7 @@ def reproduce(car, ln: dict, gxt_ref, maps: InputMaps, ref: dict, car_class: str
                    100.0 / maps.steer.lock_p995 if maps.steer is not None else 1.0)
     lim_s = LIMITS["steer_hypercar"] if car_class == "Hypercar" else LIMITS["steer_other"]
     ok = lambda x, lim: x is not None and x <= lim  # noqa: E731
-    return {"brake_rms": b, "throttle_rms": t, "throttle_excluded_share": excl, "steer_rms_pct_lock": st,
+    return {"brake_rms": b, "throttle_rms": t, "throttle_excluded_share": excl, "throttle_points_left": n_left,
+            "steer_rms_pct_lock": st,
             "pass": {"brake": ok(b, LIMITS["brake"]), "throttle": ok(t, LIMITS["throttle"]), "steer": ok(st, lim_s)},
             "refused": refused}

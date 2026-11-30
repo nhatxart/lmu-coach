@@ -151,6 +151,63 @@ def test_reproduce_fails_a_wrong_map():
     assert r["pass"]["throttle"]
 
 
+def test_reproduce_fails_a_wrong_throttle_map():
+    """Review fix: a throttle map whose drive-fraction table is 25 % too strong
+    (every bin, so flat out reads part throttle) misses the throttle limit;
+    brake and steering still pass."""
+    car, ln, gxt_ref, ref = reproduce_case()
+    m = fitted_maps()
+    tab = np.asarray(m.throttle.table, float)
+    bad = I.ThrottleMap.from_dict(dict(m.throttle.to_dict(), table=list(1.25 * tab)))
+    r = I.reproduce(car, ln, gxt_ref, I.InputMaps(m.brake, bad, m.steer, {}), ref, "LMGT3")
+    assert r["throttle_rms"] > I.LIMITS["throttle"] and not r["pass"]["throttle"]
+    assert "throttle" not in r["refused"]                 # a failed check, not a refusal
+    assert r["pass"]["brake"] and r["pass"]["steer"]
+    ok = I.reproduce(car, ln, gxt_ref, m, ref, "LMGT3")
+    assert ok["pass"]["throttle"] and ok["throttle_rms"] < 4.0
+
+
+def test_throttle_gate_boundaries():
+    """Controller values: >= 250 drive points left AND excluded share <= 0.6."""
+    assert (I.REPRO_THR_MIN_N, I.REPRO_THR_MAX_EXCL) == (250, 0.6)
+    assert I.throttle_gate(250, 0.6) is None
+    assert I.throttle_gate(250, 0.0) is None
+    assert I.throttle_gate(1000, 0.6) is None
+    assert I.throttle_gate(249, 0.6) == ("too little throttle outside TC zones to check the map "
+                                         "(excluded 60 %, 249 points left)")
+    assert I.throttle_gate(249, 0.0) is not None
+    assert I.throttle_gate(250, 0.6 + 1e-9) is not None
+    assert I.throttle_gate(1000, 0.75) == ("too little throttle outside TC zones to check the map "
+                                           "(excluded 75 %, 1000 points left)")
+
+
+def test_reproduce_refuses_throttle_when_tc_covers_the_lap():
+    """The gate inside reproduce: flag ever more of your drive points as TC; the
+    throttle check is refused (reason, rms None, pass False) exactly when the
+    gate says so, both outcomes occur, and brake / steering are not affected."""
+    car, ln, gxt_ref, ref = reproduce_case()
+    maps = fitted_maps()
+    drive_idx = np.flatnonzero((ref["thr_ref"] > 2) & (ref["brk_ref"] < 1))
+    seen = set()
+    for frac in (0.0, 0.3, 0.5, 0.6, 0.7, 0.9, 1.0):
+        tc = np.asarray(ln["tc"], float).copy()            # your own TC stays, more is added
+        tc[drive_idx[: int(frac * len(drive_idx))]] = 1.0
+        r = I.reproduce(car, dict(ln, tc=tc), gxt_ref, maps, ref, "LMGT3")
+        gate = I.throttle_gate(r["throttle_points_left"], r["throttle_excluded_share"])
+        if gate is None:
+            assert isinstance(r["throttle_rms"], float) and r["pass"]["throttle"]
+            assert "throttle" not in r["refused"]
+        else:
+            assert r["throttle_rms"] is None and r["pass"]["throttle"] is False
+            assert r["refused"]["throttle"] == gate and gate.startswith("too little throttle outside TC zones")
+        assert r["pass"]["brake"] and r["pass"]["steer"]
+        seen.add(gate is None)
+    assert seen == {True, False}
+    heavy = I.reproduce(car, dict(ln, tc=np.ones(len(ln["v"]))), gxt_ref, maps, ref, "LMGT3")
+    assert heavy["throttle_points_left"] < I.REPRO_THR_MIN_N and heavy["throttle_excluded_share"] > 0.6
+    assert "too little throttle" in heavy["refused"]["throttle"]
+
+
 def test_reproduce_without_a_map_is_a_reason():
     """A missing map: no number for that input, a reason string, pass False."""
     car, ln, gxt_ref, ref = reproduce_case()
