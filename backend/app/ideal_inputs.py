@@ -641,17 +641,19 @@ def inputs_on_line(car, ln: dict, v, gxt, code, maps: InputMaps, ref: dict | Non
 
 def reproduce_inputs(car, ln: dict, gxt_ref, maps: InputMaps, ref: dict) -> dict:
     """The inputs `reproduce` scores: your driven profile through the ABSOLUTE
-    maps (inputs_on_line, absolute=True), plus the §2.2 traction rule on YOUR
-    recorded TC: where ln["tc"] >= 0.5 in drive mode the pedal is 100 % (tc
-    True). WHY: the driver holds the pedal flat while TC cuts (pedal p50 97-99 %,
-    §2.2), and the absolute map cannot say so: A1's p_off leaves TC samples out
-    (ideal_solver.power_offset), so there the map reads part throttle (synthetic
-    T13: 47 % pts RMS on the TC points, 22 % of the drive points). The rule
-    blends to 100 by the TC share smoothed 0.2 s in time, like your pedal (§2.4); away from
-    TC the pedal is the plain absolute map. No binding codes are used."""
+    maps (inputs_on_line, absolute=True), plus the TC rule on YOUR recorded TC
+    (controller ruling R15): where ln["tc"] >= 0.5 in drive mode the pedal is
+    100 % and tc True. The rule blends to 100 by the TC share smoothed 0.2 s in
+    time, like your pedal (§2.4): exactly 100 inside a TC run, the plain
+    absolute map away from TC. No binding codes are used (your lap has none)."""
     # ln["v"] is your 0.2 s smoothed speed: no second smoothing (see inputs_on_line).
     got = inputs_on_line(car, ln, ln["v"], gxt_ref, None, maps, ref, absolute=True, smooth_pedals=False)
     if got["thr"] is not None and ln.get("tc") is not None:
+        # WHY (§1.2, §2.2, §10 Q2 "flat, let TC work", answered 11/24/2026): while
+        # TC cuts, drivers hold the pedal flat (p50 97-99 %), so the pedal no longer
+        # follows the drive the car gets. The absolute map cannot say so: A1's p_off
+        # leaves TC samples out (ideal_solver.power_offset), so the TC-cut gxa reads
+        # part throttle (synthetic: ~47 % pts RMS on TC points, 22 % of drive points).
         tc = (np.asarray(ln["tc"], float) >= 0.5) & (got["mode"] == 1)
         # blend towards 100 by the 0.2 s smoothed TC share: exactly 100 inside a TC run
         w = np.clip(_smooth_time(tc.astype(float), np.asarray(ln["v"], float), float(ln["ds"])), 0.0, 1.0)
@@ -661,11 +663,27 @@ def reproduce_inputs(car, ln: dict, gxt_ref, maps: InputMaps, ref: dict) -> dict
     return got
 
 
+def _near_in_time(mask: np.ndarray, v: np.ndarray, ds: float, win_s: float) -> np.ndarray:
+    """Points within win_s seconds of a True point of `mask`, in time along the
+    closed lap at speed v (t = cumsum(ds / v))."""
+    if not mask.any():
+        return np.zeros(len(mask), bool)
+    dt = ds / np.maximum(v, 1.0)
+    t = np.concatenate([[0.0], np.cumsum(dt)[:-1]])
+    T = float(np.sum(dt))
+    tt = t[mask]
+    ext = np.concatenate([tt - T, tt, tt + T])               # wrap the lap
+    j = np.clip(np.searchsorted(ext, t), 1, len(ext) - 1)
+    d = np.minimum(np.abs(t - ext[j - 1]), np.abs(ext[j] - t))
+    return d <= win_s + 1e-12
+
+
 def reproduce(car, ln: dict, gxt_ref, maps: InputMaps, ref: dict, car_class: str) -> dict:
     """§3.1 "reproduce your lap": your driven profile (ln["v"], its kinematic
     gxt) through the ABSOLUTE maps (with the TC rule, reproduce_inputs) against
     your smoothed inputs. RMS: brake over
-    the lap, throttle over your drive points (thr_ref > 2, brk_ref < 1), steering
+    the lap, throttle over your drive points (thr_ref > 2, brk_ref < 1) more than
+    0.2 s from your TC (R17; `throttle_excluded_share` = drive points left out), steering
     over v > 12 m/s in % of lock_p995. An input with no map or no samples has
     rms None, pass False and its reason in `refused` (never a NaN number)."""
     got = reproduce_inputs(car, ln, gxt_ref, maps, ref)
@@ -684,7 +702,14 @@ def reproduce(car, ln: dict, gxt_ref, maps: InputMaps, ref: dict, car_class: str
 
     n = len(brk_ref)
     b = score("brake", got["brk"], brk_ref, np.ones(n, bool))
-    t = score("throttle", got["thr"], thr_ref, (thr_ref > REPRO_THR_ON) & (brk_ref < REPRO_BRK_OFF))
+    # Ruling R17: drive points within 0.2 s (one SMOOTH_N window, in time at your
+    # speed) of a TC point of your lap are set by the TC rule, not the map: they
+    # are left out of the throttle RMS, and the share left out is returned.
+    drive = (thr_ref > REPRO_THR_ON) & (brk_ref < REPRO_BRK_OFF)
+    tc_on = np.zeros(n, bool) if ln.get("tc") is None else np.asarray(ln["tc"], float) >= 0.5
+    near = _near_in_time(tc_on, np.asarray(ln["v"], float), float(ln["ds"]), SMOOTH_N / GRID_HZ)
+    t = score("throttle", got["thr"], thr_ref, drive & ~near)
+    excl = float((drive & near).sum() / drive.sum()) if drive.any() else 0.0
     st = None
     if maps.steer is not None and ref.get("steer_ref") is None:
         refused["steer"] = "no Steering Pos in the recording"
@@ -693,6 +718,6 @@ def reproduce(car, ln: dict, gxt_ref, maps: InputMaps, ref: dict, car_class: str
                    100.0 / maps.steer.lock_p995 if maps.steer is not None else 1.0)
     lim_s = LIMITS["steer_hypercar"] if car_class == "Hypercar" else LIMITS["steer_other"]
     ok = lambda x, lim: x is not None and x <= lim  # noqa: E731
-    return {"brake_rms": b, "throttle_rms": t, "steer_rms_pct_lock": st,
+    return {"brake_rms": b, "throttle_rms": t, "throttle_excluded_share": excl, "steer_rms_pct_lock": st,
             "pass": {"brake": ok(b, LIMITS["brake"]), "throttle": ok(t, LIMITS["throttle"]), "steer": ok(st, lim_s)},
             "refused": refused}

@@ -77,18 +77,42 @@ def ideal_case(seed: int = SEED):
     return car, ln, sol, truth, ref
 
 
+@lru_cache(maxsize=None)
+def twin_case(seed: int = SEED):
+    """T13 (controller ruling R14: T13 measures MAP error, not pedal noise):
+    the noise-free twin of a HELD-OUT perfect lap (own rng, not one of the laps
+    the maps were fitted on): with_inputs(noise=False, code=its binding)."""
+    car, lt = true_car("B"), line()
+    rng = np.random.default_rng(seed + 101)
+    raws, sols, _ = perfect_laps(car, lt, 1, rng)
+    raw = with_inputs(raws[0], car, None, noise=False, code=lap_code(raws[0], sols[0], lt["ds"]))
+    ln = SV.line_of(raw)
+    ln["p_off"] = SV.power_offset(car, ln)
+    return car, ln, kin_gxt(car, ln, ln["v"]), I.driven_on_line(ln, raw)
+
+
+@pytest.mark.parametrize("seed", SEEDS)
+def test_T13_reproduce_throttle_and_steer(seed):
+    car, ln, gxt_ref, ref = twin_case(seed)
+    r = I.reproduce(car, ln, gxt_ref, fitted_maps(seed), ref, "LMGT3")
+    print(f"\nT13 [{seed}]: brake {r['brake_rms']:.3f} % pts, throttle {r['throttle_rms']:.3f} % pts "
+          f"(excluded {r['throttle_excluded_share']:.3f}), steer {r['steer_rms_pct_lock']:.3f} % of lock")
+    assert r["throttle_rms"] <= 4.0 and r["steer_rms_pct_lock"] <= 3.0
+    assert r["throttle_excluded_share"] < 0.5
+    assert r["pass"]["throttle"] and r["pass"]["steer"] and r["pass"]["brake"]   # the real §3.1 limits
+    assert set(r["pass"]) == {"brake", "throttle", "steer"}
+
+
 @pytest.mark.xfail(strict=True, reason=(
-    "T13 misses its limits (task-5 report, DONE_WITH_CONCERNS; limits not loosened): measured brake "
-    "1.87-2.05 % pts (96 % of the error at pedal on/off edges), throttle 6.3-8.1 % pts (98 % within "
-    "16 m of the fixture's flickering TC points; 1.1-1.3 away from them), steer 4.4-4.8 % of lock "
-    "(the fixture's own noise floor: 0.02 / sqrt(10) / lock_p995 = 4.56 %)"))
-def test_T13_reproduce_on_perfect_laps():
-    car, ln, gxt_ref, ref = reproduce_case()
-    r = I.reproduce(car, ln, gxt_ref, fitted_maps(), ref, "LMGT3")
-    print(f"\nT13: brake {r['brake_rms']:.3f} % pts, throttle {r['throttle_rms']:.3f} % pts, "
-          f"steer {r['steer_rms_pct_lock']:.3f} % of lock")
-    assert r["brake_rms"] <= 1.5 and r["throttle_rms"] <= 4.0 and r["steer_rms_pct_lock"] <= 3.0
-    assert all(r["pass"].values()) and set(r["pass"]) == {"brake", "throttle", "steer"}
+    "T13 brake <= 1.5 still misses on the noise-free twin (R14; limit kept): 1.89 / 2.00 / 1.92 % pts "
+    "(seeds 2026 / 7 / 99). 98 % of the squared error is within 12 m of the brake zones' on/off edges "
+    "(the map of the 0.2 s smoothed state vs your clipped pedal smoothed 0.2 s); inside the zones "
+    "0.81-0.82, and 0.26 if the edges were exact. See task-5 report, fix round."))
+@pytest.mark.parametrize("seed", SEEDS)
+def test_T13_reproduce_brake(seed):
+    car, ln, gxt_ref, ref = twin_case(seed)
+    r = I.reproduce(car, ln, gxt_ref, fitted_maps(seed), ref, "LMGT3")
+    assert r["brake_rms"] <= 1.5
 
 
 def test_reproduce_fails_a_wrong_map():
@@ -134,6 +158,74 @@ def test_reproduce_is_flat_where_your_tc_worked():
     far = _interior(np.asarray(ln["tc"]) <= 0, 8)           # 16 m and more from any TC
     assert far.sum() > 500 and np.allclose(got["thr"][far], plain["thr"][far], atol=1e-9)
     assert np.array_equal(got["tc"], tc)
+
+
+def _runs(m: np.ndarray):
+    """(start, stop) of the True runs of m (not wrapping)."""
+    d = np.diff(np.r_[0, m.astype(int), 0])
+    return list(zip(np.flatnonzero(d == 1), np.flatnonzero(d == -1)))
+
+
+def test_tc_flag_makes_a_cut_stretch_flat():
+    """Ruling R15 (Q2 "flat, let TC work"): a drive stretch whose gxa is cut
+    well below the engine curve (part throttle by the map) reproduces as 100 %
+    once YOUR TC flag is set there, and as the map's part throttle without it."""
+    car, ln, gxt_ref, ref = reproduce_case()
+    maps = fitted_maps()
+    plain = I.reproduce_inputs(car, ln, gxt_ref, maps, ref)
+    v = ln["v"]
+    gy = ln["ks"] * v * v / G
+    # a flat-out stretch of your lap without TC; there, cut gxa to halfway between
+    # coast and the engine curve (what TC does to the drive), so the map reads part throttle
+    flat = (plain["mode"] == 1) & (np.asarray(ln["tc"]) <= 0) & (plain["thr"] >= 98)
+    a, b = max(_runs(flat), key=lambda r: r[1] - r[0])
+    assert b - a >= 30, (a, b)
+    a, b = a + 5, b - 5
+    eng = car.power(v, gy) + ln["p_off"]
+    coast = maps.throttle.coast_g(v, gy)
+    gxt = gxt_ref.copy()
+    gxt[a:b] = (0.5 * (coast + eng) + car.drag(v))[a:b]
+    assert np.all((gxt - car.drag(v))[a:b] < eng[a:b] - 0.05)       # cut below the engine curve
+    no_flag = I.reproduce_inputs(car, ln, gxt, maps, ref)
+    stretch = np.zeros(len(v), bool)
+    stretch[a:b] = True
+    flag = np.where(stretch, 1.0, np.asarray(ln["tc"], float))     # your other TC points unchanged
+    got = I.reproduce_inputs(car, dict(ln, tc=flag), gxt, maps, ref)
+    inner = _interior(stretch, 8)
+    assert inner.sum() >= 4
+    assert np.allclose(got["thr"][inner], 100.0, atol=1e-9) and np.all(got["tc"][a:b])
+    assert np.all(no_flag["thr"][inner] < 90) and not np.any(no_flag["tc"][a:b])
+    out = _interior(~stretch, 8)
+    assert np.allclose(got["thr"][out], no_flag["thr"][out], atol=1e-9)
+
+
+def _near_tc_independent(ln, tc_mask, win_s):
+    """Points within win_s seconds (time at the profile speed, closed lap) of a TC point."""
+    t = np.concatenate([[0.0], np.cumsum(ln["ds"] / np.maximum(ln["v"], 1.0))])
+    T, t = t[-1], t[:-1]
+    tt = t[tc_mask]
+    d = np.abs(t[:, None] - tt[None, :])
+    return np.minimum(d, T - d).min(axis=1) <= win_s + 1e-12
+
+
+def test_throttle_rms_excludes_the_tc_zone():
+    """Ruling R17: the throttle RMS leaves out drive points within 0.2 s of a
+    TC-active point of your lap (set by the TC rule, not the map) and says
+    which share it left out."""
+    car, ln, gxt_ref, ref = reproduce_case()
+    maps = fitted_maps()
+    r = I.reproduce(car, ln, gxt_ref, maps, ref, "LMGT3")
+    got = I.reproduce_inputs(car, ln, gxt_ref, maps, ref)
+    drive = (ref["thr_ref"] > 2) & (ref["brk_ref"] < 1)
+    near = _near_tc_independent(ln, np.asarray(ln["tc"]) >= 0.5, 0.2)
+    keep = drive & ~near
+    want = rms((got["thr"] - ref["thr_ref"])[keep])
+    assert r["throttle_rms"] == pytest.approx(want, rel=1e-12)
+    assert r["throttle_excluded_share"] == pytest.approx((drive & near).sum() / drive.sum(), rel=1e-12)
+    assert 0.05 < r["throttle_excluded_share"] < 0.6
+    assert r["throttle_rms"] < rms((got["thr"] - ref["thr_ref"])[drive]) - 1.0    # the zone mattered
+    r0 = I.reproduce(car, dict(ln, tc=np.zeros(len(ln["v"]))), gxt_ref, maps, ref, "LMGT3")
+    assert r0["throttle_excluded_share"] == 0.0
 
 
 def _rising(x: np.ndarray, thr: float) -> np.ndarray:
