@@ -748,3 +748,225 @@ def reproduce(car, ln: dict, gxt_ref, maps: InputMaps, ref: dict, car_class: str
             "steer_rms_pct_lock": st,
             "pass": {"brake": ok(b, LIMITS["brake"]), "throttle": ok(t, LIMITS["throttle"]), "steer": ok(st, lim_s)},
             "refused": refused}
+
+
+# ---------------------------------------------------------------------------
+# Per-corner summary (§4) and steering corrections (§2.3). Events on the 2 m
+# grid, you and the ideal on the same Lap Dist axis; a crossing is interpolated
+# between grid points (a 2 m grid would otherwise round a 3 m shift to 2 or 4).
+# Every missing event is None (JSON-safe), never NaN.
+
+# §4 resolution table: a line (clause) only at or above these.
+TH = {"brake_point_m": 4, "brake_peak_pct": 5, "release_m": 6, "throttle_s": 0.10, "throttle_m": 5,
+      "corner_throttle_pct": 15, "corr_quantile": 0.8}
+EV_BRAKE_ON, EV_RELEASE, EV_THR_ON, EV_FULL = 10.0, 5.0, 20.0, 95.0    # % pedal, §4
+YOU_BRAKE, YOU_DRIVE = 5.0, 2.0       # % pedal: your mode at a point (ruling: apex line)
+CORR_SHORT_S, CORR_LONG_S = 0.2, 1.0  # §2.3: steering 0.2 s minus steering 1.0 s
+CORR_MIN_N = 10                       # samples in the window for a corrections value
+CORR_MIN_OTHERS = 4                   # other laps (5 with yours) before "worst 20 %" means anything
+APEX_LINE = "Hold more speed at the apex: less brake, earlier part throttle"
+CORR_LINE = "More steering corrections than on your other laps here"
+
+
+def _num(x, nd: int = 3):
+    """A finite float rounded, else None (never NaN in JSON)."""
+    return round(float(x), nd) if x is not None and np.isfinite(x) else None
+
+
+def corrections_rms(steer, ld, s0: float, s1: float, L: float, lock: float, mask_fn) -> float | None:
+    """§2.3 corrections of ONE lap (50 Hz arrays): RMS of steer smoothed 0.2 s
+    minus steer smoothed 1.0 s inside the window, in % of `lock`. Smoothed over
+    the whole lap first (no edge ramp at the window's ends). None with fewer
+    than CORR_MIN_N finite samples in the window, no lock, or no steering."""
+    if steer is None or ld is None or not (lock is not None and np.isfinite(lock) and lock > 0):
+        return None
+    steer, ld = np.asarray(steer, float), np.asarray(ld, float)
+    n = min(len(steer), len(ld))      # Task 1: ld may be a sample short at the wrap
+    steer, ld = steer[:n], ld[:n]
+    if n == 0:
+        return None
+    # NaN steering would spread through the moving average: hold the last good
+    # value for the smoothing, then leave those samples out of the RMS
+    good = np.isfinite(steer)
+    if not good.any():
+        return None
+    idx = np.where(good, np.arange(n), 0)
+    np.maximum.accumulate(idx, out=idx)
+    filled = steer[idx]
+    filled[:np.argmax(good)] = steer[np.argmax(good)]
+    d = smooth(filled, int(round(CORR_SHORT_S * GRID_HZ))) - smooth(filled, int(round(CORR_LONG_S * GRID_HZ)))
+    with np.errstate(invalid="ignore"):
+        m = np.asarray(mask_fn(ld, s0, s1, L), bool) & np.isfinite(ld) & good
+    if m.sum() < CORR_MIN_N:
+        return None
+    r = float(100.0 * np.sqrt(np.mean(d[m] ** 2)) / lock)
+    return r if np.isfinite(r) else None
+
+
+def _first_up(p, a, th, start=0):
+    """Window position of the first a >= th at or after index `start`,
+    interpolated from the sample before (not before `start`); None if never."""
+    if a is None or start is None:
+        return None
+    hit = np.flatnonzero(a[start:] >= th)
+    if not len(hit):
+        return None
+    j = start + int(hit[0])
+    if j > start and np.isfinite(a[j - 1]) and a[j] > a[j - 1]:
+        return float(p[j - 1] + (th - a[j - 1]) / (a[j] - a[j - 1]) * (p[j] - p[j - 1]))
+    return float(p[j])
+
+
+def _last_up(p, a, th, end):
+    """Window position of the last a >= th at or before index `end`,
+    interpolated to the sample after (not after `end`); None if never."""
+    if a is None or end is None:
+        return None
+    hit = np.flatnonzero(a[:end + 1] >= th)
+    if not len(hit):
+        return None
+    j = int(hit[-1])
+    if j < end and np.isfinite(a[j + 1]) and a[j] > a[j + 1]:
+        return float(p[j] + (a[j] - th) / (a[j] - a[j + 1]) * (p[j + 1] - p[j]))
+    return float(p[j])
+
+
+def _events(p, brk, thr, v) -> dict:
+    """Window positions (m from s0) of one side's §4 events, and its peak brake
+    and mean throttle from the minimum to full throttle."""
+    with np.errstate(invalid="ignore"):
+        vv = np.where(np.isfinite(v), v, np.inf)
+    k = int(np.argmin(vv)) if np.isfinite(vv).any() else None
+    full = _first_up(p, thr, EV_FULL, k)
+    amount = None
+    if thr is not None and k is not None:
+        j1 = len(p) - 1 if full is None else int(np.searchsorted(p, full))
+        seg = thr[k:j1 + 1]
+        amount = float(np.nanmean(seg)) if np.isfinite(seg).any() else None
+    peak = None
+    if brk is not None and np.isfinite(brk).any():
+        peak = float(np.nanmax(brk))
+    return dict(k=k, brake=_first_up(p, brk, EV_BRAKE_ON), peak=peak, release=_last_up(p, brk, EV_RELEASE, k),
+                thr_on=_first_up(p, thr, EV_THR_ON, k), full=full, amount=amount)
+
+
+def _side(d: dict, *keys):
+    for key in keys:
+        if d.get(key) is not None:
+            return np.asarray(d[key], float)
+    return None
+
+
+def _wd(dir_pos: bool, later: str, earlier: str) -> str:
+    return later if dir_pos else earlier
+
+
+def corner_events(ld, L: float, corners: list, you: dict, ideal: dict, v_ref, v_i, corr: dict, mask_fn) -> list:
+    """§4 / §5 corners[]: one row per `kind == "corner"` row of analyse_lap.
+    you: brk_ref / thr_ref on the grid (driven_on_line); ideal: brk / thr /
+    mode (inputs_on_line; brk or thr None without that map). v_ref, v_i: your
+    and the ideal's speed on the grid. corr: {n: (your corrections, [your other
+    laps' corrections])} from corrections_rms. delta = ideal - you in metres
+    along the lap (positive: the ideal does it later); throttle delta_s =
+    delta_m / v_i at the ideal's event."""
+    ld = np.asarray(ld, float)
+    v_ref, v_i = np.asarray(v_ref, float), np.asarray(v_i, float)
+    yb, yt = _side(you, "brk_ref", "brk"), _side(you, "thr_ref", "thr")
+    ib, it = _side(ideal, "brk"), _side(ideal, "thr")
+    mode = ideal.get("mode")
+    dd = np.diff(ld)
+    dd = dd[np.isfinite(dd) & (dd > 0)]
+    ds = float(np.median(dd)) if len(dd) else 1.0
+    dt_gain = np.nan_to_num(ds / np.maximum(v_ref, 1.0) - ds / np.maximum(v_i, 1.0))
+    rows = []
+    for c in corners:
+        if c.get("kind") != "corner":
+            continue
+        s0, s1 = float(c["s0"]), float(c["s1"])
+        with np.errstate(invalid="ignore"):
+            idx = np.flatnonzero(np.asarray(mask_fn(ld, s0, s1, L), bool) & np.isfinite(ld))
+        # position along the window from s0: monotone through the line (s0 > s1)
+        pos = (ld[idx] - s0) % L
+        o = np.argsort(pos, kind="stable")
+        idx, pos = idx[o], pos[o]
+        if len(idx) < 2:
+            continue
+        cut = lambda a: None if a is None else a[idx]  # noqa: E731
+        Y = _events(pos, cut(yb), cut(yt), v_ref[idx])
+        Z = _events(pos, cut(ib), cut(it), v_i[idx])
+        at_ld = lambda x: None if x is None else _num((s0 + x) % L, 2)  # noqa: E731
+        dlt = lambda a, b: None if a is None or b is None else b - a    # noqa: E731
+
+        def pair(key, lapdist=True):
+            a, b = Y[key], Z[key]
+            f = at_ld if lapdist else (lambda x: _num(x, 1))
+            return {"you": f(a), "ideal": f(b), "delta": _num(dlt(a, b), 2)}
+
+        def thr_pair(key):
+            a, b = Y[key], Z[key]
+            dm = dlt(a, b)
+            vz = None if b is None else float(np.interp(b, pos, v_i[idx]))
+            dsec = dm / vz if (dm is not None and vz is not None and np.isfinite(vz) and vz > 0) else None
+            return {"you_m": at_ld(a), "ideal_m": at_ld(b), "delta_m": _num(dm, 2), "delta_s": _num(dsec, 3)}
+
+        bp, pk, rl = pair("brake"), pair("peak", False), pair("release")
+        ton, tfull = thr_pair("thr_on"), thr_pair("full")
+        amount = pair("amount", False)
+
+        # corrections (§2.3): flagged in the worst 20 % of your laps at this corner
+        cy, others = (corr.get(c.get("n")) or (None, []))
+        cy = _num(cy, 3)
+        others = [float(x) for x in (others or []) if x is not None and np.isfinite(x)]
+        med = _num(np.median(others), 3) if others else None
+        flagged = bool(cy is not None and len(others) >= CORR_MIN_OTHERS
+                       and cy > float(np.quantile(others, TH["corr_quantile"])))
+
+        # candidate lines with their time effect (s gained by the ideal in the
+        # part of the window the line is about: entry up to the ideal's minimum,
+        # exit after it, apex the middle third)
+        g = dt_gain[idx]
+        kz = Z["k"] if Z["k"] is not None else len(idx) // 2
+        thirds = np.array_split(np.arange(len(idx)), 3)
+        eff = {"brake": float(g[:kz + 1].sum()), "throttle": float(g[kz + 1:].sum()),
+               "apex": float(g[thirds[1]].sum()), "corr": 0.0}
+        cand = {}
+        cl = []
+        if bp["delta"] is not None and abs(bp["delta"]) >= TH["brake_point_m"]:
+            cl.append("Brake %.0f m %s" % (abs(bp["delta"]), _wd(bp["delta"] > 0, "later", "earlier")))
+        if pk["delta"] is not None and abs(pk["delta"]) >= TH["brake_peak_pct"]:
+            cl.append("%.0f %% %s pressure" % (abs(pk["delta"]), _wd(pk["delta"] < 0, "less", "more")))
+        if rl["delta"] is not None and abs(rl["delta"]) >= TH["release_m"]:
+            cl.append("release %.0f m %s" % (abs(rl["delta"]), _wd(rl["delta"] > 0, "later", "earlier")))
+        if cl:
+            # without the point clause the line still names the brake
+            head = cl[0] if cl[0].startswith("Brake") else ("Brake with " + cl[0] if "pressure" in cl[0] else "Brake " + cl[0])
+            cand["brake"] = ", ".join([head] + cl[1:])
+        tl = []
+        if ton["delta_m"] is not None and (abs(ton["delta_m"]) >= TH["throttle_m"]
+                                           or (ton["delta_s"] is not None and abs(ton["delta_s"]) >= TH["throttle_s"])):
+            ts = ton["delta_s"] if ton["delta_s"] is not None else 0.0
+            tl.append("Throttle %.1f s %s" % (abs(ts), _wd(ton["delta_m"] < 0, "earlier", "later")))
+        if tfull["delta_m"] is not None and (abs(tfull["delta_m"]) >= TH["throttle_m"]
+                                             or (tfull["delta_s"] is not None and abs(tfull["delta_s"]) >= TH["throttle_s"])):
+            word = _wd(tfull["delta_m"] < 0, "earlier", "later")
+            tl.append(("flat %.0f m %s" if tl else "Flat throttle %.0f m %s") % (abs(tfull["delta_m"]), word))
+        if tl:
+            cand["throttle"] = ", ".join(tl)
+        # ruling: the ideal drives at its minimum-speed point and you brake there
+        if Z["k"] is not None and mode is not None and yb is not None:
+            gi = idx[Z["k"]]
+            you_brake = yb[gi] > YOU_BRAKE
+            if int(np.asarray(mode)[gi]) == 1 and you_brake:
+                cand["apex"] = APEX_LINE
+        if flagged:
+            cand["corr"] = CORR_LINE
+        # ruling on order: the corner's `where` puts its line first, the rest by
+        # larger time effect; at most two lines (§4)
+        first = {"entry": "brake", "exit": "throttle", "mid": "apex"}.get(c.get("where"))
+        order = sorted(cand, key=lambda key: (key != first, -eff[key]))
+        rows.append({"n": c.get("n"), "name": c.get("name"), "where": c.get("where"), "gain_s": c.get("gain_s"),
+                     "brake_point_m": bp, "brake_peak_pct": pk, "release_m": rl,
+                     "throttle_on": ton, "full_throttle": tfull, "corner_throttle_pct": amount,
+                     "corrections": {"you": cy, "laps_median": med, "flagged": flagged},
+                     "lines": [cand[key] for key in order[:2]]})
+    return rows
