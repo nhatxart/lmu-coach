@@ -16,7 +16,7 @@ from dataclasses import asdict, dataclass
 
 import numpy as np
 
-from .ideal_state import GRID_HZ, SMOOTH_N, State, smooth
+from .ideal_state import GRID_HZ, SMOOTH_N, G, State, smooth
 
 INPUTS_VERSION = 1
 BRAKE_MIN_N = 200            # braking samples (4 s at 50 Hz) for a brake map
@@ -482,3 +482,217 @@ def fit_steer_map(states: list[State], scope: str = "file") -> SteerMap | str:
     return SteerMap(a=float(cob[0]), b=float(cob[1]), c0=float(cob[2]), us=[float(x) for x in uco],
                     lock_p995=lock, lag_s=lag / GRID_HZ, r2_measured=r2m, r2_us=r2u, n=int(d["m"].sum()),
                     scope=scope)
+
+
+# ---------------------------------------------------------------------------
+# Inputs on the line (§2.1-§2.4) and "reproduce your lap" (§3.1).
+# A profile v on the 2 m line (the ideal's, or the driven ln["v"]) with its
+# tyre-side demand gxt (callers pass it in: ideal_lap._kinematic_gxt) becomes
+# pedals and a steering reference per grid point. State per point:
+# gy = ks v^2 / G, gxa = gxt - drag(v), engine curve power(v, gy) + p_off (A1).
+
+LIMITS = {"brake": 3.5, "throttle": 15.0, "steer_hypercar": 10.0, "steer_other": 13.0}   # §3.1
+MODE_BRAKE_G, MODE_DRIVE_G = 0.05, 0.03       # §2.4 mode margins (g)
+FLAT_CODES = ("power", "traction")            # §2.2: 100 % (traction: with TC)
+REPRO_THR_ON, REPRO_BRK_OFF, REPRO_V_MIN = 2.0, 1.0, 12.0   # §3.1 score masks
+
+
+@dataclass
+class InputMaps:
+    """A file's three maps; a None map has its reason in `refused` (key brake /
+    throttle / steer)."""
+    brake: BrakeMap | None
+    throttle: ThrottleMap | None
+    steer: SteerMap | None
+    refused: dict
+
+
+def driven_on_line(ln: dict, raw: dict) -> dict:
+    """Your inputs on the line grid: brake, throttle and steering smoothed 0.2 s
+    at 50 Hz on the raw samples, then put on ln["s"] by raw["s"] (the line's
+    own coordinate); k_line = smoothed yaw / max(smoothed v, 5) (the steering
+    map's k). steer_ref / k_line are None without Steering Pos / Yaw Rate."""
+    put = lambda a: np.interp(ln["s"], raw["s"], smooth(a, SMOOTH_N))  # noqa: E731
+    steer, yaw = raw.get("steer"), raw.get("yaw")
+    k = None
+    if yaw is not None:
+        k = np.interp(ln["s"], raw["s"], smooth(yaw, SMOOTH_N) / np.maximum(smooth(raw["v"], SMOOTH_N), 5.0))
+    return dict(brk_ref=put(raw["brk"]), thr_ref=put(raw["thr"]),
+                steer_ref=None if steer is None else put(steer), k_line=k)
+
+
+def _smooth_time(a: np.ndarray, v: np.ndarray, ds: float) -> np.ndarray:
+    """0.2 s moving average IN TIME at the profile's speed (§2.4: like with like
+    against your 0.2 s smoothed pedal): resample along t = cumsum(ds / v) to
+    50 Hz (closed lap: periodic), smooth SMOOTH_N, back to the grid."""
+    dt = ds / np.maximum(v, 1.0)
+    tg = np.concatenate([[0.0], np.cumsum(dt)[:-1]])
+    T = float(np.sum(dt))
+    pad = SMOOTH_N / GRID_HZ
+    t50 = np.arange(-pad, T + pad, 1.0 / GRID_HZ)
+    return np.interp(tg, t50, smooth(np.interp(t50, tg, a, period=T), SMOOTH_N))
+
+
+def _ahead(a: np.ndarray, s: np.ndarray, v: np.ndarray, lag_s: float, L: float) -> np.ndarray:
+    """a at s + lag v(s) (closed lap): the input LEADS the state it makes (§2.2,
+    §2.3), so the input at s is the map at the state lag seconds later."""
+    if lag_s == 0:
+        return np.asarray(a, float)
+    return np.interp(s + lag_s * v, s, np.asarray(a, float), period=L)
+
+
+def _ahead_idx(s: np.ndarray, v: np.ndarray, lag_s: float, ds: float) -> np.ndarray:
+    """Grid index of s + lag v(s) (nearest; closed lap), for codes and masks."""
+    return np.rint((s + lag_s * v) / ds).astype(int) % len(s)
+
+
+def _modes(maps: InputMaps, car, v, gxt, gy):
+    """(brake, drive) masks of a state per §2.4; a missing map has no mode."""
+    brake = np.zeros(len(v), bool)
+    if maps.brake is not None:
+        bm = maps.brake
+        brake = -gxt > bm.e1 * v + bm.e0 + MODE_BRAKE_G
+    drive = np.zeros(len(v), bool)
+    if maps.throttle is not None:
+        drive = ~brake & (gxt - car.drag(v) > maps.throttle.coast_g(v, gy) + MODE_DRIVE_G)
+    return brake, drive
+
+
+def _thr_abs(tm: ThrottleMap, car, v, gxt, gy, poff) -> np.ndarray:
+    """F^-1(state) in % pedal (absolute map, §2.2): a flat-out point (the engine
+    curve with A1's p_off) reads 100 by itself."""
+    return tm.pedal(tm.fraction(gxt - car.drag(v), v, gy, car.power(v, gy) + poff))
+
+
+def inputs_on_line(car, ln: dict, v, gxt, code, maps: InputMaps, ref: dict | None,
+                   absolute: bool = False, smooth_pedals: bool = True) -> dict:
+    """Ideal inputs of profile (v, gxt) on the line (§2.1-§2.4). `code`: binding
+    code per point (object array; None = no code rules). `ref`: driven_on_line
+    of your lap on this line (thr_ref for the delta form, k_line for steering).
+    absolute=True: the absolute maps only, no delta, no code rules (reproduce).
+    smooth_pedals=False: no 0.2 s pedal smoothing, for a profile that is
+    ALREADY 0.2 s smoothed (the driven ln["v"] of line_of): the maps were fitted
+    on smoothed pedals against smoothed states, so the map at that state is
+    already the smoothed pedal, and smoothing again would blur it twice.
+    Returns brk, thr, steer (None where the map is missing), mode (-1 brake,
+    0 coast, 1 drive: the ideal state's, §2.4), abs and tc (bool)."""
+    s, ds = np.asarray(ln["s"], float), float(ln["ds"])
+    n, L = len(s), len(s) * float(ln["ds"])
+    v, gxt = np.asarray(v, float), np.asarray(gxt, float)
+    gy = np.asarray(ln["ks"], float) * v * v / G
+    poff = np.broadcast_to(np.asarray(ln.get("p_off", 0.0), float), (n,))
+    code = np.full(n, "", dtype=object) if (code is None or absolute) else np.asarray(code, dtype=object)
+    sm_t = (lambda a, vv: _smooth_time(a, vv, ds)) if smooth_pedals else (lambda a, vv: np.asarray(a, float))  # noqa: E731
+    brake, drive = _modes(maps, car, v, gxt, gy)
+    mode = np.where(brake, -1, np.where(drive, 1, 0)).astype(int)
+    out = dict(brk=None, thr=None, steer=None, mode=mode, abs=np.zeros(n, bool), tc=np.zeros(n, bool))
+    brk_raw = thr_raw = None
+    if maps.brake is not None:
+        # §2.1: absolute, clipped to the cap; abs where the map needs more than the cap. Lag 0.
+        bm = maps.brake
+        need = bm.pedal(-gxt, v)
+        brk_raw = np.where(brake, np.clip(need, 0.0, bm.cap), 0.0)
+        out["abs"] = brake & (need > bm.cap)
+        out["brk"] = np.clip(sm_t(brk_raw, v), 0.0, bm.cap)
+    if maps.throttle is not None:
+        tm = maps.throttle
+        lag = tm.lag_s
+        j = _ahead_idx(s, v, lag, ds)
+        thr_I = np.where(drive, np.clip(_thr_abs(tm, car, v, gxt, gy, poff), 0.0, 100.0), 0.0)
+        flat = drive & np.isin(code, FLAT_CODES)
+        thr_I = np.where(flat, 100.0, thr_I)
+        thr_raw = _ahead(thr_I, s, v, lag, L)
+        thr = sm_t(thr_raw, v)
+        if not absolute and ref is not None:
+            # §2.2 delta form: your pedal + [F^-1(ideal) - F^-1(yours)] where both
+            # are in drive mode and no flat code applies (a 9-11 vs 10-49 % pts
+            # error, and exactly your pedal where the ideal is your lap). Both
+            # terms are shifted and smoothed the same way, each at its own speed,
+            # so the difference is exactly 0 where the ideal is your lap.
+            vr = np.asarray(ln["v"], float)
+            gxt_r = (np.roll(vr, -1) ** 2 - vr ** 2) / (2 * G * ds) + np.asarray(ln["grade"], float) + car.drag(vr)
+            gy_r = np.asarray(ln["ks"], float) * vr * vr / G
+            _, drive_r = _modes(maps, car, vr, gxt_r, gy_r)
+            thr_R = np.where(drive_r, np.clip(_thr_abs(tm, car, vr, gxt_r, gy_r, poff), 0.0, 100.0), 0.0)
+            thr_R = sm_t(_ahead(thr_R, s, vr, lag, L), vr)
+            jr = _ahead_idx(s, vr, lag, ds)
+            delta = (drive & ~flat)[j] & drive_r[jr]
+            thr = np.where(delta, np.asarray(ref["thr_ref"], float) + thr - thr_R, thr)
+        out["thr"] = np.clip(thr, 0.0, 100.0)
+        out["tc"] = drive & (code == "traction")
+    if out["brk"] is not None and out["thr"] is not None:
+        # §2.4 one pedal per point: where the 0.2 s smoothing ramps of the two
+        # pedals meet, keep the one that is on before smoothing at that point
+        # (both or neither: the larger).
+        b, t = out["brk"], out["thr"]
+        both = (b > 0) & (t > 0)
+        keep_b = np.where((brk_raw > 0) != (thr_raw > 0), brk_raw > 0, b >= t)
+        out["brk"] = np.where(both & ~keep_b, 0.0, b)
+        out["thr"] = np.where(both & keep_b, 0.0, t)
+    if maps.steer is not None:
+        # §2.3: the absolute map at the state, shifted by the steering lag; k
+        # from your yaw on this line (the line's own path curvature without it).
+        sm = maps.steer
+        k = ref.get("k_line") if ref is not None else None
+        k = np.asarray(ln["ks"], float) if k is None else np.asarray(k, float)
+        out["steer"] = sm.steer(_ahead(k, s, v, sm.lag_s, L), _ahead(gy, s, v, sm.lag_s, L))
+    return out
+
+
+def reproduce_inputs(car, ln: dict, gxt_ref, maps: InputMaps, ref: dict) -> dict:
+    """The inputs `reproduce` scores: your driven profile through the ABSOLUTE
+    maps (inputs_on_line, absolute=True), plus the §2.2 traction rule on YOUR
+    recorded TC: where ln["tc"] >= 0.5 in drive mode the pedal is 100 % (tc
+    True). WHY: the driver holds the pedal flat while TC cuts (pedal p50 97-99 %,
+    §2.2), and the absolute map cannot say so: A1's p_off leaves TC samples out
+    (ideal_solver.power_offset), so there the map reads part throttle (synthetic
+    T13: 47 % pts RMS on the TC points, 22 % of the drive points). The rule
+    blends to 100 by the TC share smoothed 0.2 s in time, like your pedal (§2.4); away from
+    TC the pedal is the plain absolute map. No binding codes are used."""
+    # ln["v"] is your 0.2 s smoothed speed: no second smoothing (see inputs_on_line).
+    got = inputs_on_line(car, ln, ln["v"], gxt_ref, None, maps, ref, absolute=True, smooth_pedals=False)
+    if got["thr"] is not None and ln.get("tc") is not None:
+        tc = (np.asarray(ln["tc"], float) >= 0.5) & (got["mode"] == 1)
+        # blend towards 100 by the 0.2 s smoothed TC share: exactly 100 inside a TC run
+        w = np.clip(_smooth_time(tc.astype(float), np.asarray(ln["v"], float), float(ln["ds"])), 0.0, 1.0)
+        thr = np.clip(got["thr"] + w * (100.0 - got["thr"]), 0.0, 100.0)
+        got["thr"] = np.where(got["mode"] == 1, thr, got["thr"])     # one pedal per point stays
+        got["tc"] = tc
+    return got
+
+
+def reproduce(car, ln: dict, gxt_ref, maps: InputMaps, ref: dict, car_class: str) -> dict:
+    """§3.1 "reproduce your lap": your driven profile (ln["v"], its kinematic
+    gxt) through the ABSOLUTE maps (with the TC rule, reproduce_inputs) against
+    your smoothed inputs. RMS: brake over
+    the lap, throttle over your drive points (thr_ref > 2, brk_ref < 1), steering
+    over v > 12 m/s in % of lock_p995. An input with no map or no samples has
+    rms None, pass False and its reason in `refused` (never a NaN number)."""
+    got = reproduce_inputs(car, ln, gxt_ref, maps, ref)
+    refused = {k: r for k, r in maps.refused.items() if k in ("brake", "throttle", "steer")}
+    brk_ref, thr_ref = np.asarray(ref["brk_ref"], float), np.asarray(ref["thr_ref"], float)
+
+    def score(name, pred, want, m, scale=1.0):
+        if pred is None or want is None:
+            refused.setdefault(name, f"no {name} map")
+            return None
+        if not m.any():
+            refused[name] = f"no {name} samples to compare on this lap"
+            return None
+        e = (np.asarray(pred, float) - np.asarray(want, float))[m] * scale
+        return float(np.sqrt(np.mean(e * e)))
+
+    n = len(brk_ref)
+    b = score("brake", got["brk"], brk_ref, np.ones(n, bool))
+    t = score("throttle", got["thr"], thr_ref, (thr_ref > REPRO_THR_ON) & (brk_ref < REPRO_BRK_OFF))
+    st = None
+    if maps.steer is not None and ref.get("steer_ref") is None:
+        refused["steer"] = "no Steering Pos in the recording"
+    else:
+        st = score("steer", got["steer"], ref.get("steer_ref"), np.asarray(ln["v"], float) > REPRO_V_MIN,
+                   100.0 / maps.steer.lock_p995 if maps.steer is not None else 1.0)
+    lim_s = LIMITS["steer_hypercar"] if car_class == "Hypercar" else LIMITS["steer_other"]
+    ok = lambda x, lim: x is not None and x <= lim  # noqa: E731
+    return {"brake_rms": b, "throttle_rms": t, "steer_rms_pct_lock": st,
+            "pass": {"brake": ok(b, LIMITS["brake"]), "throttle": ok(t, LIMITS["throttle"]), "steer": ok(st, lim_s)},
+            "refused": refused}
