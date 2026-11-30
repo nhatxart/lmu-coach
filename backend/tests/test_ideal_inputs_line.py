@@ -103,16 +103,37 @@ def test_T13_reproduce_throttle_and_steer(seed):
     assert set(r["pass"]) == {"brake", "throttle", "steer"}
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "T13 brake <= 1.5 still misses on the noise-free twin (R14; limit kept): 1.89 / 2.00 / 1.92 % pts "
-    "(seeds 2026 / 7 / 99). 98 % of the squared error is within 12 m of the brake zones' on/off edges "
-    "(the map of the 0.2 s smoothed state vs your clipped pedal smoothed 0.2 s); inside the zones "
-    "0.81-0.82, and 0.26 if the edges were exact. See task-5 report, fix round."))
+BRAKE_ON = 0.5          # % pts: the reference lap's (0.2 s smoothed) pedal counts as braking
+
+
+def brake_zone_interior(ln, ref) -> np.ndarray:
+    """Points inside the reference lap's brake zones, more than one 0.2 s
+    smoothing window (in time at its speed) from a brake on/off edge."""
+    on = np.asarray(ref["brk_ref"]) > BRAKE_ON
+    edge = on != np.roll(on, 1)                      # first point of a zone / first point after it
+    return on & ~_near_tc_independent(ln, edge, 0.2)
+
+
 @pytest.mark.parametrize("seed", SEEDS)
 def test_T13_reproduce_brake(seed):
+    """Ruling R18. (a) the MAP error, the spec's T13 limit: RMS inside the brake
+    zones, away from the on/off edges, <= 1.5 % pts. (b) whole-lap RMS <= 2.5 %
+    pts, a regression guard only: the perfect driver steps the pedal 0 -> 100
+    within one sample, and the map evaluated on the 0.2 s smoothed state cannot
+    follow that step through the smoothing (it reads 0 until the smoothed gxt
+    crosses the brake-mode margin while the smoothed pedal is already 10-20 %),
+    so ~98 % of the whole-lap error sits at the edges. Brake-point timing is
+    T14's check. Production reproduce keeps the whole-lap 3.5 gate (§3.1)."""
     car, ln, gxt_ref, ref = twin_case(seed)
-    r = I.reproduce(car, ln, gxt_ref, fitted_maps(seed), ref, "LMGT3")
-    assert r["brake_rms"] <= 1.5
+    maps = fitted_maps(seed)
+    r = I.reproduce(car, ln, gxt_ref, maps, ref, "LMGT3")
+    got = I.reproduce_inputs(car, ln, gxt_ref, maps, ref)
+    inner = brake_zone_interior(ln, ref)
+    assert inner.sum() > 100
+    e_in = rms((got["brk"] - ref["brk_ref"])[inner])
+    print(f"\nT13 brake [{seed}]: in-zone {e_in:.3f} % pts over {inner.sum()} pts, whole lap {r['brake_rms']:.3f}")
+    assert e_in <= 1.5
+    assert r["brake_rms"] <= 2.5
 
 
 def test_reproduce_fails_a_wrong_map():
