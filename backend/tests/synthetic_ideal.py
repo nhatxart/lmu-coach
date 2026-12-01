@@ -133,8 +133,15 @@ def _telemetry(car, ln, sol, scale, lap_no, gf_usage="combined"):
 # [1, v, v^2, gy^2]; table: drive fraction f at pedal 5, 15, ..., 95 %;
 # steer = a k + b US(gy) + c0 with k = yaw / v; US(gy) = u1 gy + u2 gy|gy|
 # (= alpha_f - alpha_r, rad).
+# Coast (task 9, 12/1/2026): the app's coast law is the car's own drag plus one
+# offset, coast = -drag(v) + c0. PREVIOUSLY the true law was
+# [-0.05, 0, -4.0e-5, -0.02] (its own v^2 and a gy^2 term), which the new law
+# cannot represent. Fix: the true law is drag-shaped for true_car's drag (the
+# LMGT3 prior), c0 = TRUE_COAST_C0: [c0 - d0, 0, -d2, 0]. Test data, not tolerances.
+TRUE_COAST_C0 = -0.035
+_D0, _D2 = C.DRAG_PRIOR["LMGT3"]
 TRUE_INPUTS = {"brake": {"a": 1.80, "e1": 0.0015, "e0": 0.10},
-               "coast": [-0.05, 0.0, -4.0e-5, -0.02],
+               "coast": [TRUE_COAST_C0 - _D0, 0.0, -_D2, 0.0],
                "table": [0.05, 0.15, 0.26, 0.37, 0.48, 0.58, 0.68, 0.77, 0.86, 1.0],
                "steer": {"a": 9.0, "b": -2.8, "c0": 0.0},
                "us": [0.012, 0.004]}
