@@ -237,14 +237,37 @@ def test_json_has_no_nan(session):
     b = _analyse(session, hand_maps(), nan_steer)
     json.dumps(b, allow_nan=False)
     assert set(b) == INPUTS
+    assert not (b["reason"] or "").startswith("ideal inputs failed")      # review minor 2: not the exception path
 
 
 def test_corrections_use_the_other_laps(session, tmp_path):
     red = load_reduction(session, tmp_path / "c")
     b = _analyse(session, hand_maps(), others=red.laps)
+    assert b["corners"]                                                  # review minor 3: the ring has corners
     for c in b["corners"]:
         assert set(c["corrections"]) == {"you", "laps_median", "flagged"}
-    assert any(c["corrections"]["laps_median"] is not None for c in b["corners"]) or not b["corners"]
+    assert any(c["corrections"]["laps_median"] is not None for c in b["corners"])
+
+
+def test_exception_blocks_are_not_cached(session, real_store, monkeypatch):
+    """Review minor 4: a failed inputs block must not stick in ideal_lap._CACHE."""
+    def boom(*a, **kw):
+        raise RuntimeError("maps broke")
+    monkeypatch.setattr(II, "fit_input_maps", boom)
+    d = _get(session, "ideal-lap", lap=1)
+    assert d["status"] == "ok" and d["inputs"]["reason"] == "ideal inputs failed: RuntimeError: maps broke"
+    assert len(ideal_lap._CACHE) == 0
+    # the block's own exception path (inputs_on_line raising) is not cached either
+    monkeypatch.setattr(II, "fit_input_maps", lambda own, group, car, **kw: hand_maps())
+    real_on_line = II.inputs_on_line
+    monkeypatch.setattr(II, "inputs_on_line", boom)
+    d = _get(session, "ideal-lap", lap=1)
+    assert d["inputs"]["reason"].startswith("ideal inputs failed") and len(ideal_lap._CACHE) == 0
+    # once the problem is gone the next request has a real block, and that one is cached
+    monkeypatch.setattr(II, "inputs_on_line", real_on_line)
+    d = _get(session, "ideal-lap", lap=1)
+    assert not (d["inputs"]["reason"] or "").startswith("ideal inputs failed")
+    assert len(ideal_lap._CACHE) == 1
 
 
 # ── fit_input_maps and the store ─────────────────────────────────────────────
@@ -286,6 +309,25 @@ def test_fit_input_maps_group_scope_with_fewer_laps(monkeypatch):
     other = SimpleNamespace(file="b.duckdb", mtime=1.0, size=10, laps=_fake_states(4))
     II.fit_input_maps(own, [own, other], object())
     assert {c[2] for c in calls} == {"group"} and {c[1] for c in calls} == {6}
+
+
+def test_kept_lap_is_not_pooled_twice_with_its_original(monkeypatch):
+    """Review Important 1: a kept file (1 lap, KeptFromFile) whose original is in
+    the group fits on the group alone; the original already holds that lap."""
+    II._MAPS_CACHE.clear()
+    calls = []
+    _patch_fits(monkeypatch, calls)
+    kept = SimpleNamespace(file="kept.duckdb", mtime=1.0, size=5, laps=_fake_states(1, 7),
+                           meta={"KeptFromFile": "orig.duckdb"})
+    orig = SimpleNamespace(file="orig.duckdb", mtime=1.0, size=10, laps=_fake_states(4))
+    other = SimpleNamespace(file="b.duckdb", mtime=1.0, size=10, laps=_fake_states(2))
+    II.fit_input_maps(kept, [orig, other], object())
+    assert {c[1] for c in calls} == {6} and {c[2] for c in calls} == {"group"}     # 4 + 2, not 1 + 4 + 2
+    # original not in the group (deleted): the kept lap counts
+    II._MAPS_CACHE.clear()
+    calls.clear()
+    II.fit_input_maps(kept, [other], object())
+    assert {c[1] for c in calls} == {3} and {c[2] for c in calls} == {"group"}
 
 
 def test_fit_input_maps_without_laps_refuses_every_input():

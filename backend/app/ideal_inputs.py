@@ -1001,7 +1001,17 @@ def fit_input_maps(own, group: list, car, car_key=None) -> InputMaps:
         reds = [own]
     else:
         name = getattr(own, "file", None)
-        reds = [own] + [r for r in (group or []) if getattr(r, "file", None) != name]
+        rest = [r for r in (group or []) if getattr(r, "file", None) != name]
+        # PREVIOUSLY `own` was always pooled: a kept file (one lap of its original,
+        # metadata KeptFromFile) pooled with that original counted the lap twice,
+        # weighing the maps toward the analysed lap (review Important 1). Fix: when
+        # the original is in the group, fit on the group alone (as ideal_store
+        # leaves a kept file out while its original is there).
+        origin = (getattr(own, "meta", None) or {}).get("KeptFromFile")
+        if origin and any(getattr(r, "file", None) == origin for r in rest):
+            reds = rest
+        else:
+            reds = [own] + rest
         reds = [r for r in reds if getattr(r, "laps", None)]
     scope = "file" if all(r is own for r in reds) else "group"
     key = _ident(own) + (INPUTS_VERSION, car_key, tuple(_ident(r) for r in reds))

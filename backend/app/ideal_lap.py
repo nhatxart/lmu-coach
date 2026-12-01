@@ -575,5 +575,9 @@ def build_ideal_lap(path: str | Path, lap_number: int | None = None, store=None,
     out.update(_public_strip(res))
     out["note"] = note_for(res, float(lap.lap_time_s))
     out["public"], out["public_check"] = pub, check
-    _CACHE[key] = out
+    # An inputs block that came from an exception is not cached: the key would
+    # not change when the problem goes away (review minor 4).
+    inp = out.get("inputs") or {}
+    if maps_err is None and not str(inp.get("reason") or "").startswith("ideal inputs failed"):
+        _CACHE[key] = out
     return out
