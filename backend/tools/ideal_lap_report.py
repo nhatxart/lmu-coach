@@ -31,6 +31,16 @@ Prints one line per test lap with the §9 metrics, then the pair's summary:
       taken from its even laps; setup_differs of the test file against the fit files
   V15 public lap times: driven %, ideal %, public_check (needs public_laptimes.json)
 
+--inputs (ideal inputs, design 2026-11-24-ideal-inputs-1lite §7; --holdout odd): maps per FILE,
+fitted on its even laps (held out) and on all laps (as the app); test laps = its odd laps.
+  I1 brake map held out: R2 >= 0.93, RMS <= 3.5 % pts   I2 throttle: gxa R2 >= 0.90, part RMS <= 10
+  I3 steering (measured slips) held-out R2 >= 0.95      I4 reproduce your lap (§3.1) per test lap
+  I5 another lap (inp_p3 method): brake absolute, throttle delta, steering absolute, RMS where
+     the laps differ by > 2 km/h <= 3.5 / 14 / 10 (Hypercar) or 13 % of lock
+  I6 spread of the ideal's brake point / throttle pick-up per corner (median <= 6 m / 0.15 s)
+  I7 plausibility violations (0)   I8 run time added (<= 0.5 s)   I6-I8 report only.
+  PROBE the even-lap maps in the probes' form (spec §1.1-§1.3). < 3 qualifying laps: excluded.
+
 Read-only on the recordings. Reductions are cached in --cache (default
 %TEMP%/ideal_lap_cache), never under data/.
 
@@ -195,6 +205,405 @@ def v6b(fit_reds: list, car_class: str, lm, raw_line: dict) -> dict:
     return out
 
 
+# ── --inputs: ideal inputs validation (design 2026-11-24-ideal-inputs-1lite §7) ──
+# Inputs are per FILE, whatever --holdout says: maps fitted on the even qualifying
+# laps of --sim are the held-out maps (I4-I7 run on its odd laps with them); maps
+# fitted on all its laps are what the app serves (I1-I3 read their stored
+# held-out scores, which are even -> odd too, and I8 times that fit).
+
+I_LIMITS = {"i1": {"r2": 0.93, "rms": 3.5}, "i2": {"r2": 0.90, "rms": 10.0}, "i3": {"r2": 0.95},
+            "i5": {"brake": 3.5, "throttle": 14.0, "steer_hypercar": 10.0, "steer_other": 13.0},
+            "i6": {"brake_m": 6.0, "throttle_s": 0.15}, "i7": {"violations": 0}, "i8": {"s": 0.5}}
+I_GATED = ["i1", "i2", "i3", "i4", "i5"]
+DIFFER_MS = 2 / 3.6               # inp_p3: points where the two laps differ by > 2 km/h
+CORNER_MATCH_M = 50.0             # I6: one corner on two laps = window starts within 50 m
+
+
+def fit_maps(states: list, car):
+    """(InputMaps, seconds) of the three fits on `states` (as fit_input_maps,
+    without its scope rule and cache: the caller picks the laps)."""
+    from app import ideal_inputs as II
+    t0 = time.time()
+    got, refused = {}, {}
+    for k, fit in (("brake", lambda: II.fit_brake_map(states, car)),
+                   ("throttle", lambda: II.fit_throttle_map(states, car)),
+                   ("steer", lambda: II.fit_steer_map(states))):
+        try:
+            m = fit()
+        except Exception as exc:                                      # report, never stop the run
+            m = f"{k} map failed: {type(exc).__name__}: {exc}"
+        got[k], refused[k] = (None, m) if isinstance(m, str) else (m, None)
+    return II.InputMaps(got["brake"], got["throttle"], got["steer"],
+                        {k: v for k, v in refused.items() if v}), time.time() - t0
+
+
+def lap_inputs(res: dict, added_s: float, L: float | None = None) -> dict:
+    """What the I-rows need of one analyse_lap(input_maps=...) result."""
+    ln = res["_line"]
+    if L is None:
+        L = float(ln["s"][-1] + ln["ds"])
+    return {"inputs": res.get("inputs"), "trace": res["trace"], "corners": res["corners"],
+            "added_s": float(added_s), "L": float(L)}
+
+
+def _has_steering(states) -> bool:
+    return bool(states) and all(s.steer is not None and s.yaw is not None and s.alpha is not None for s in states)
+
+
+def _steer_r2_from_reason(reason: str | None):
+    """The held-out R2 a refused steering map names ("steering map R2 0.912 < 0.95")."""
+    import re
+    m = re.search(r"R2 (-?[0-9.]+) <", reason or "")
+    return float(m.group(1)) if m else None
+
+
+def _map_rows(maps_app, has_steer: bool) -> dict:
+    """I1-I3: the app maps' held-out scores (fit even laps, score odd ones)."""
+    b, t, s = maps_app.brake, maps_app.throttle, maps_app.steer
+    i1 = {"threshold": I_LIMITS["i1"], "r2": None if b is None else b.r2, "rms": None if b is None else b.rms_pct,
+          "reason": maps_app.refused.get("brake")}
+    i1["pass"] = bool(i1["r2"] is not None and i1["rms"] is not None and i1["r2"] >= I_LIMITS["i1"]["r2"]
+                      and i1["rms"] <= I_LIMITS["i1"]["rms"])
+    i2 = {"threshold": I_LIMITS["i2"], "r2": None if t is None else t.r2,
+          "rms_part": None if t is None else t.rms_pct_part, "reason": maps_app.refused.get("throttle")}
+    i2["pass"] = bool(i2["r2"] is not None and i2["rms_part"] is not None and i2["r2"] >= I_LIMITS["i2"]["r2"]
+                      and i2["rms_part"] <= I_LIMITS["i2"]["rms"])
+    r2 = s.r2_measured if s is not None else _steer_r2_from_reason(maps_app.refused.get("steer"))
+    i3 = {"threshold": I_LIMITS["i3"], "applies": has_steer, "r2_measured": r2,
+          "r2_us": None if s is None else s.r2_us, "reason": maps_app.refused.get("steer")}
+    i3["pass"] = bool(has_steer and r2 is not None and r2 >= I_LIMITS["i3"]["r2"])
+    return {"i1": i1, "i2": i2, "i3": i3}
+
+
+def _i4(laps: list, car_class: str, has_steer: bool) -> dict:
+    """I4: "reproduce your lap" (§3.1) per test lap and input; a refused input
+    (e.g. the throttle TC-zone gate) has no number and does not pass."""
+    from app import ideal_inputs as II
+    lim_s = II.LIMITS["steer_hypercar"] if car_class == "Hypercar" else II.LIMITS["steer_other"]
+    out = {"threshold": {"brake": II.LIMITS["brake"], "throttle": II.LIMITS["throttle"], "steer": lim_s}}
+    for k, key in (("brake", "brake_rms"), ("throttle", "throttle_rms"), ("steer", "steer_rms_pct_lock")):
+        per = []
+        for lp in laps:
+            rep = (lp["inputs"] or {}).get("reproduce") or {}
+            x = rep.get(key)
+            passed = bool((rep.get("pass") or {}).get(k))
+            per.append({"rms": x, "pass": passed,
+                        "reason": None if passed else ((rep.get("refused") or {}).get(k)
+                                                       or (lp["inputs"] or {}).get("reason"))})
+        row = {"applies": has_steer if k == "steer" else True, "laps": per,
+               "pass": bool(per) and all(p["pass"] for p in per)}
+        if k == "throttle":
+            row["excluded_share"] = [((lp["inputs"] or {}).get("reproduce") or {}).get("throttle_excluded_share")
+                                     for lp in laps]
+        out[k] = row
+    out["pass"] = all(out[k]["pass"] for k in ("brake", "throttle")) and (out["steer"]["pass"] or not has_steer)
+    return out
+
+
+def _rms(x) -> float | None:
+    x = np.asarray(x, float)
+    return float(np.sqrt(np.mean(x * x))) if len(x) else None
+
+
+def _another_lap_arrays(car, maps, s) -> dict:
+    """One test lap for I5 (inp_p3): pedals and steering 0.2 s smoothed and
+    delayed by their map's lag (the input aligned to its response), the map's
+    inverse at the lap's own state, and the Lap Dist axis."""
+    from app import ideal_inputs as II
+    from app.ideal_state import SMOOTH_N, smooth
+    v = np.asarray(s.v, float)
+    n = len(v)
+    gxa = s.gx + s.grade
+    gxt = gxa + car.drag(v)
+    gy = np.asarray(s.gy, float)
+    lag = lambda m: 0 if m is None else int(round(m.lag_s * GRID_HZ))   # noqa: E731
+    d = {"v": v, "brk": smooth(s.brk, SMOOTH_N), "thr": II._shift(smooth(s.thr, SMOOTH_N), lag(maps.throttle))}
+    d["steer"] = None if s.steer is None else II._shift(smooth(s.steer, SMOOTH_N), lag(maps.steer))
+    brake, drive = II._modes(maps, car, v, gxt, gy)
+    d["mode"] = np.where(brake, -1, np.where(drive, 1, 0)).astype(float)
+    d["p_brk"] = (np.where(brake, np.clip(maps.brake.pedal(-gxt, v), 0, 100), 0.0) if maps.brake is not None else None)
+    if maps.throttle is not None:
+        tm = maps.throttle
+        d["p_thr"] = np.where(drive, np.clip(tm.pedal(tm.fraction(gxa, v, gy, car.power(v, gy))), 0, 100), 0.0)
+    else:
+        d["p_thr"] = None
+    d["p_steer"] = (maps.steer.steer(s.yaw / np.maximum(v, 5.0), gy)
+                    if maps.steer is not None and s.yaw is not None else None)
+    if s.ld is not None:
+        ld = np.asarray(s.ld, float)[:n]
+        ld = np.concatenate([ld, ld[-1] + np.cumsum(v[len(ld):]) / GRID_HZ]) if len(ld) < n else ld
+    else:
+        ld = np.concatenate([[0.0], np.cumsum(0.5 * (v[1:] + v[:-1]) / GRID_HZ)])
+    d["ld"] = ld
+    return d
+
+
+def another_lap(car, maps, test_states: list, car_class: str, has_steer: bool) -> dict:
+    """I5, ported from spikes/ideal-lap/inp_p3_delta.py: over all ordered pairs
+    (i, j) of the test laps, predict lap j's inputs on the Lap Dist grid (2 m):
+    brake ABSOLUTE (the map at j's state), throttle DELTA (lap i's pedal plus
+    the map difference where both points are in the same mode, else absolute),
+    steering ABSOLUTE in % of lock. RMS over the lap and where the two laps
+    differ by > 2 km/h (the gated number); "same as your lap" for context."""
+    lim_s = I_LIMITS["i5"]["steer_hypercar"] if car_class == "Hypercar" else I_LIMITS["i5"]["steer_other"]
+    L = [_another_lap_arrays(car, maps, s) for s in test_states]
+    lock = maps.steer.lock_p995 if maps.steer is not None else None
+    acc = {k: {"pred": [], "pred_d": [], "none": [], "none_d": []} for k in ("brake", "throttle", "steer")}
+    pairs = 0
+    for i in range(len(L)):
+        for j in range(len(L)):
+            if i == j:
+                continue
+            A, B = L[i], L[j]
+            grid = np.arange(max(A["ld"][0], B["ld"][0]) + 5, min(A["ld"][-1], B["ld"][-1]) - 5, 2.0)
+            if len(grid) < 2:
+                continue
+            pairs += 1
+            on = lambda d, a: np.interp(grid, d["ld"], a)             # noqa: E731
+            diff = np.abs(on(B, B["v"]) - on(A, A["v"])) > DIFFER_MS
+            for k, inp, pk in (("brake", "brk", "p_brk"), ("throttle", "thr", "p_thr"), ("steer", "steer", "p_steer")):
+                if A[pk] is None or B[pk] is None or A[inp] is None or B[inp] is None:
+                    continue
+                if k == "steer" and not lock:
+                    continue
+                ya, yb, pa, pb = on(A, A[inp]), on(B, B[inp]), on(A, A[pk]), on(B, B[pk])
+                if k == "throttle":
+                    same = on(A, A["mode"]) == on(B, B["mode"])
+                    pred = np.clip(np.where(same, ya + (pb - pa), pb), 0, 100)
+                else:
+                    pred = pb
+                sc = 100.0 / lock if k == "steer" else 1.0
+                e, e0 = sc * (pred - yb), sc * (ya - yb)
+                acc[k]["pred"].append(e)
+                acc[k]["pred_d"].append(e[diff])
+                acc[k]["none"].append(e0)
+                acc[k]["none_d"].append(e0[diff])
+    out = {"threshold": {"brake": I_LIMITS["i5"]["brake"], "throttle": I_LIMITS["i5"]["throttle"], "steer": lim_s},
+           "pairs": pairs, "method": {"brake": "absolute", "throttle": "delta", "steer": "absolute"}}
+    lims = {"brake": I_LIMITS["i5"]["brake"], "throttle": I_LIMITS["i5"]["throttle"], "steer": lim_s}
+    for k in ("brake", "throttle", "steer"):
+        cat = lambda key: np.concatenate(acc[k][key]) if acc[k][key] else np.zeros(0)   # noqa: E731
+        r = {"applies": has_steer if k == "steer" else True, "rms_lap": _rms(cat("pred")),
+         "reason": None if pairs else "fewer than 2 test laps: no pair to score",
+             "rms_differ": _rms(cat("pred_d")), "same_lap": _rms(cat("none")), "same_differ": _rms(cat("none_d"))}
+        r["pass"] = bool(r["rms_differ"] is not None and r["rms_differ"] <= lims[k])
+        out[k] = r
+    out["pass"] = out["brake"]["pass"] and out["throttle"]["pass"] and (out["steer"]["pass"] or not has_steer)
+    return out
+
+
+def _circ_spread(x: list, L: float) -> float | None:
+    """max - min of lap positions, across the line when needed (relative to the first)."""
+    if len(x) < 2:
+        return None
+    r = ((np.asarray(x, float) - x[0] + L / 2) % L) - L / 2
+    return float(r.max() - r.min())
+
+
+def _speed_at(trace: dict, x: float, L: float, key: str) -> float:
+    """m/s of trace[key] (km/h) at lap position x (closed lap)."""
+    ld = np.asarray(trace["lap_dist"], float) % L
+    o = np.argsort(ld, kind="stable")
+    return float(np.interp(x % L, ld[o], np.asarray(trace[key], float)[o], period=L)) / 3.6
+
+
+def _i6(laps: list) -> dict:
+    """I6: per corner, the spread (max - min) of the ideal's brake point (m) and
+    throttle pick-up (s: metres at the ideal's speed there) over the test laps;
+    the median over corners against 6 m / 0.15 s. Report only."""
+    # Corners are matched across laps by their window start (within CORNER_MATCH_M),
+    # not by `n`: PREVIOUSLY by n, but the windows are numbered per lap and a lap
+    # that misses one window shifts every later n (Ferrari COTA 10-27: a 1204 m "spread").
+    per, keys = {}, []
+    for lp in laps:
+        s0_of = {c["n"]: c["s0"] for c in lp["corners"] if c.get("kind") == "corner"}
+        used = set()                       # one corner of a lap per key (close windows stay apart)
+        for c in ((lp["inputs"] or {}).get("corners") or []):
+            s0 = s0_of.get(c["n"])
+            if s0 is None:
+                continue
+            key = next((k for k in keys if k not in used
+                        and abs(((s0 - k + lp["L"] / 2) % lp["L"]) - lp["L"] / 2) <= CORNER_MATCH_M), None)
+            if key is None:
+                keys.append(s0)
+                key = s0
+            used.add(key)
+            p = per.setdefault(key, {"brake": [], "thr": [], "v": [], "n": c["n"]})
+            if (c.get("brake_point_m") or {}).get("ideal") is not None:
+                p["brake"].append(c["brake_point_m"]["ideal"])
+            x = (c.get("throttle_on") or {}).get("ideal_m")
+            if x is not None:
+                p["thr"].append(x)
+                p["v"].append(_speed_at(lp["trace"], x, lp["L"], "v_kmh"))
+    L = laps[0]["L"] if laps else 1.0
+    rows, bs, ts = [], [], []
+    for s0, p in sorted(per.items()):
+        b = _circ_spread(p["brake"], L)
+        tm = _circ_spread(p["thr"], L)
+        t = None if tm is None else tm / max(float(np.median(p["v"])), 1.0)
+        rows.append({"n": p["n"], "s0": s0, "brake_m": b, "throttle_s": t, "laps": [len(p["brake"]), len(p["thr"])],
+                     "brake_at": p["brake"], "throttle_at": p["thr"]})
+        bs += [] if b is None else [b]
+        ts += [] if t is None else [t]
+    out = {"threshold": I_LIMITS["i6"], "report_only": True, "corners": rows,
+           "median_brake_m": float(np.median(bs)) if bs else None,
+           "median_throttle_s": float(np.median(ts)) if ts else None}
+    out["pass"] = bool((bs or ts) and (not bs or out["median_brake_m"] <= I_LIMITS["i6"]["brake_m"])
+                       and (not ts or out["median_throttle_s"] <= I_LIMITS["i6"]["throttle_s"]))
+    return out
+
+
+def _i7(laps: list) -> dict:
+    """I7 plausibility, per test lap: ideal brake above the map's cap; ideal
+    throttle outside 0..100; the ideal brakes >= 4 m (the §4 resolution) before
+    you in a corner where its entry is faster: a higher minimum speed than
+    yours while it arrives no faster at its own brake point (braking earlier
+    from no more speed to carry more speed through is not plausible). Report only."""
+    from app.ideal_inputs import TH
+    cap_n = thr_n = bp_n = earlier_n = 0
+    where = []
+    for lp in laps:
+        b = lp["inputs"] or {}
+        tr = b.get("trace") or {}
+        cap = ((b.get("maps") or {}).get("brake") or {}).get("cap")
+        if tr.get("brk_ideal") is not None and cap is not None:
+            cap_n += int((np.asarray(tr["brk_ideal"], float) > cap + 1e-6).sum())
+        if tr.get("thr_ideal") is not None:
+            t = np.asarray(tr["thr_ideal"], float)
+            thr_n += int(((t < -1e-9) | (t > 100 + 1e-9)).sum())
+        vmin = {c["n"]: c for c in lp["corners"] if c.get("kind") == "corner"}
+        for c in (b.get("corners") or []):
+            bp = c.get("brake_point_m") or {}
+            if bp.get("delta") is None or bp["delta"] > -TH["brake_point_m"]:
+                continue
+            earlier_n += 1
+            row = vmin.get(c["n"]) or {}
+            faster_min = (row.get("vmin_ideal_kmh") or 0) > (row.get("vmin_ref_kmh") or 0)
+            x = bp["ideal"]
+            no_faster_in = _speed_at(lp["trace"], x, lp["L"], "v_kmh") <= _speed_at(lp["trace"], x, lp["L"], "v_ref_kmh")
+            if faster_min and no_faster_in:
+                bp_n += 1
+                where.append({"n": c["n"], "delta_m": bp["delta"]})
+    out = {"threshold": I_LIMITS["i7"], "report_only": True, "brake_over_cap": cap_n, "throttle_out_of_range": thr_n,
+           "brake_point_before_yours": bp_n, "where": where, "ideal_brakes_earlier_any": earlier_n}
+    out["violations"] = cap_n + thr_n + bp_n
+    out["pass"] = out["violations"] == 0
+    return out
+
+
+def _i8(laps: list, fit_s: float) -> dict:
+    """I8: time /ideal-lap adds: the map fit (once per file, then cached) plus
+    the inputs block per lap; the first request pays both. Report only."""
+    added = [lp["added_s"] for lp in laps]
+    worst = fit_s + (max(added) if added else 0.0)
+    return {"threshold": I_LIMITS["i8"], "report_only": True, "fit_s": fit_s, "block_s": added,
+            "first_request_s": worst, "pass": bool(worst <= I_LIMITS["i8"]["s"])}
+
+
+def inputs_rows(car, car_class: str, maps_fit, maps_app, test_states: list, laps: list, fit_s: float,
+                steer_gated: bool = True, laps_heldout: list | None = None) -> dict:
+    """The I1-I8 rows of one file (design 2026-11-24 §7). maps_fit: fitted on
+    the even laps (held out: I5); maps_app: fitted on all laps (the app's: I1-I3
+    read its held-out scores). laps: lap_inputs(...) of each test lap analysed
+    with maps_app, as the app does it (I4 is §3.1's per-request check; I6-I8);
+    laps_heldout: the same with maps_fit, I4 reported as `i4_heldout` (not gated).
+    Every row has its threshold and a pass bool; `gate` = I1-I5.
+    Steering rows apply when the laps carry steering, yaw and slips; they are
+    gated only with steer_gated (§7: old-recorder files are gated on brake and
+    throttle only, even where they recorded yaw and slips)."""
+    has_steer = _has_steering(test_states)
+    out = _map_rows(maps_app, has_steer)
+    out["i4"] = _i4(laps, car_class, has_steer)
+    if laps_heldout:
+        out["i4_heldout"] = _i4(laps_heldout, car_class, has_steer)
+        out["i4_heldout"]["report_only"] = True
+    out["i5"] = another_lap(car, maps_fit, test_states, car_class, has_steer)
+    out["i6"], out["i7"], out["i8"] = _i6(laps), _i7(laps), _i8(laps, fit_s)
+    gate_steer = has_steer and steer_gated
+    if not gate_steer:                    # the gate's view: brake and throttle only
+        for k in ("i4", "i5"):
+            out[k]["pass"] = out[k]["brake"]["pass"] and out[k]["throttle"]["pass"]
+    failed = [k for k in I_GATED if not out[k]["pass"] and (k != "i3" or gate_steer)]
+    out["gate"] = {"gated": list(I_GATED), "has_steering": has_steer, "steer_gated": gate_steer,
+                   "pass": not failed, "failed": failed}
+    return out
+
+
+def probe_block(maps_fit, even_states: list, odd_states: list, car) -> dict:
+    """Step 3 of the plan: the even-lap maps against the probes (spec §1.1-§1.3),
+    like with like: brake a, e1, e0 and its even -> odd R2; the throttle table;
+    the MEASURED-slip steering a, b (the probes' form; the app serves the
+    understeer-map form) at the lag that fits the even laps best."""
+    from app import ideal_inputs as II
+    out = {}
+    b = maps_fit.brake
+    if b is not None:
+        r2, rms = II.score_brake(b, odd_states, car, min_n=II.BRAKE_MIN_N // 2)
+        out["brake"] = {"a": b.a, "e1": b.e1, "e0": b.e0, "r2_heldout": r2, "rms_pct": rms}
+    t = maps_fit.throttle
+    if t is not None:
+        r2, rms = II.score_throttle(t, odd_states, car, min_n=II.THROTTLE_MIN_N // 2)
+        out["throttle"] = {"table": t.table, "lag_s": t.lag_s, "r2_heldout": r2, "rms_part": rms}
+    if _has_steering(even_states):
+        best = None
+        for k in range(II.STEER_LAG_MAX + 1):
+            d = II._steer_arrays(even_states, k)
+            core = II._fit_steer_core(d, II.STEER_MIN_N // 2)
+            if isinstance(core, str):
+                continue
+            r2 = II._heldout_r2(d["s"][d["m"]], (II._X_meas(d) @ core[0])[d["m"]], 1)
+            if r2 is not None and (best is None or r2 > best[0]):
+                best = (r2, k, core[0])
+        if best is not None:
+            out["steer"] = {"a": float(best[2][0]), "b": float(best[2][1]), "c0": float(best[2][2]),
+                            "lag_s": best[1] / GRID_HZ, "r2_fit": best[0]}
+        # inp_p2 itself fitted at a FIXED 0.10 s (5 samples): the like-with-like numbers,
+        # with its held-out R2 (fit even, score odd) at that lag
+        d = II._steer_arrays(even_states, 5)
+        core = II._fit_steer_core(d, II.STEER_MIN_N // 2)
+        if not isinstance(core, str):
+            do = II._steer_arrays(odd_states, 5)
+            out["steer_lag010"] = {"a": float(core[0][0]), "b": float(core[0][1]),
+                                   "r2_heldout": II._heldout_r2(do["s"][do["m"]], (II._X_meas(do) @ core[0])[do["m"]], 1)}
+    return out
+
+
+def _fmt(x, f="%.2f"):
+    return "-" if x is None else f % x
+
+
+def print_inputs(out: dict) -> None:
+    ok = lambda r: "pass" if r["pass"] else "FAIL"                     # noqa: E731
+    i1, i2, i3, i4, i5, i6, i7, i8 = (out[f"i{k}"] for k in range(1, 9))
+    print(f"  I1 brake R2 {_fmt(i1['r2'], '%.3f')} RMS {_fmt(i1['rms'])} {ok(i1)}"
+          + (f" ({i1['reason']})" if i1["reason"] else "")
+          + f" | I2 throttle R2 {_fmt(i2['r2'], '%.3f')} RMS part {_fmt(i2['rms_part'], '%.1f')} {ok(i2)}"
+          + (f" ({i2['reason']})" if i2["reason"] else "")
+          + f" | I3 steer R2 {_fmt(i3['r2_measured'], '%.3f')} "
+          + (ok(i3) if i3["applies"] else "n/a") + (f" ({i3['reason']})" if i3["reason"] else ""))
+    for k in ("brake", "throttle", "steer"):
+        r = i4[k]
+        print(f"  I4 {k:<8} " + ("n/a" if not r["applies"] else
+                                 " ".join(_fmt(p["rms"], "%.1f") for p in r["laps"]) + f" (<= {i4['threshold'][k]}) {ok(r)}")
+              + ("" if k != "throttle" else " excluded " + " ".join(_fmt(x, "%.2f") for x in r["excluded_share"]))
+              + "".join(f" [{p['reason']}]" for p in r["laps"] if p["reason"] and r["applies"]))
+    if "i4_heldout" in out:
+        h = out["i4_heldout"]
+        print("  I4 held-out maps (even laps; report only) " + " | ".join(
+            f"{k} " + " ".join(_fmt(p["rms"], "%.1f") for p in h[k]["laps"]) for k in ("brake", "throttle", "steer")))
+    print(f"  I5 another lap ({i5['pairs']} pairs) " + " | ".join(
+        f"{k} {_fmt(i5[k]['rms_differ'], '%.1f')} (lap {_fmt(i5[k]['rms_lap'], '%.1f')}, same {_fmt(i5[k]['same_differ'], '%.1f')})"
+        f" {ok(i5[k]) if i5[k]['applies'] else 'n/a'}" for k in ("brake", "throttle", "steer")))
+    print(f"  I6 median spread brake {_fmt(i6['median_brake_m'], '%.1f')} m throttle {_fmt(i6['median_throttle_s'])} s"
+          f" {ok(i6)} | I7 violations {i7['violations']} (cap {i7['brake_over_cap']}, thr {i7['throttle_out_of_range']},"
+          f" brake point {i7['brake_point_before_yours']} of {i7['ideal_brakes_earlier_any']} earlier) {ok(i7)}"
+          f" | I8 fit {i8['fit_s']:.2f} s + block {_fmt(max(i8['block_s']) if i8['block_s'] else None)} s {ok(i8)}"
+          " (I6-I8 report only)")
+    g = out["gate"]
+    print(f"  INPUTS GATE {'PASS' if g['pass'] else 'FAIL ' + ','.join(g['failed'])}"
+          f" (steering {'gated' if g['steer_gated'] else 'reported only' if g['has_steering'] else 'none'})")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--sessions-dir", type=Path, default=REPO / "data" / "sessions")
@@ -207,6 +616,8 @@ def main() -> int:
     ap.add_argument("--no-v8", action="store_true", help="skip the drag sensitivity of V8")
     ap.add_argument("--cache", type=Path, default=Path(os.environ.get("TEMP", tempfile.gettempdir())) / "ideal_lap_cache")
     ap.add_argument("--json", type=Path)
+    ap.add_argument("--inputs", action="store_true",
+                    help="ideal inputs rows I1-I8 (design 2026-11-24 §7); needs --holdout odd")
     a = ap.parse_args()
     if not os.environ.get("TRACK_REFERENCE_DIR") and (REPO / "data" / "track_reference").exists():
         os.environ["TRACK_REFERENCE_DIR"] = str(REPO / "data" / "track_reference")
@@ -224,6 +635,11 @@ def main() -> int:
     else:
         fit_reds = [reds[p.name] for p in fits if p != sim]
         test_states = q
+    if a.inputs and len(q) < 3:                  # §7: reported as excluded, not run
+        print(f"PAIR {sim.name[-40:-7]} | {sim_red.car_model} | INPUTS excluded: {len(q)} qualifying laps (< 3)")
+        if a.json:
+            a.json.write_text(json.dumps({"pair": {"sim": sim.name}, "inputs": {"excluded": f"{len(q)} qualifying laps (< 3)"}}))
+        return 0
     if not fit_reds or not test_states:
         print("nothing to fit or nothing to test")
         return 1
@@ -275,6 +691,20 @@ def main() -> int:
     best = min(l.lap_time_s for l in qualifying_laps(laps))
     entry = file_entry(sim, "sessions")
     rows = []
+    # --inputs: maps per FILE (even laps held out, all laps as the app); a file
+    # with < 3 qualifying laps is reported as excluded, not run (§7)
+    inputs_out = probe = None
+    maps_fit = maps_app = None
+    inputs_laps, inputs_heldout, fit_s = [], [], 0.0
+    if a.inputs:
+        if holdout != "odd":
+            inputs_out = {"excluded": "--inputs needs --holdout odd (the maps are per file)"}
+        elif len(q) < 3:
+            inputs_out = {"excluded": f"{len(q)} qualifying laps (< 3)"}
+        else:
+            maps_fit, _ = fit_maps(q[0::2], car)
+            maps_app, fit_s = fit_maps(q, car)
+            probe = probe_block(maps_fit, q[0::2], q[1::2], car)
     for lap in test_laps:
         lap_len = tt._lap_length_m(lap)
         layout = None
@@ -319,6 +749,14 @@ def main() -> int:
                                 entry.get("layout_len_m"), sim_red.game_version, T, res["ideal"]["time_s"],
                                 res["ceiling"]["time_s"])
         r["v15"] = {"public": pub, "public_check": chk}
+        if maps_fit is not None:                                         # --inputs: the same lap with the maps
+            t2 = time.time()
+            res_i = analyse_lap(car, info, raw, T, track_name=lap.track_name, lap_len=lap_len,
+                                input_maps=maps_app, input_others=q, car_class=sim_red.car_class)
+            inputs_laps.append(lap_inputs(res_i, max(0.0, time.time() - t2 - v12), L=lap_len or None))
+            res_h = analyse_lap(car, info, raw, T, track_name=lap.track_name, lap_len=lap_len,
+                                input_maps=maps_fit, input_others=q, car_class=sim_red.car_class)
+            inputs_heldout.append(lap_inputs(res_h, 0.0, L=lap_len or None))
         rows.append(r)
         i = res["ideal"]
         gains = (f"{i['gain_min_s']:+.2f}/{i['gain_s']:+.2f}/{i['gain_max_s']:+.2f}" if a.levels else f"{i['gain_s']:+.2f}")
@@ -358,6 +796,20 @@ def main() -> int:
         print(f"  V14 setup_differs {v14['setup_differs']} | trims {[(t['trim'], t['t'] and round(t['t'], 3)) for t in v14['trims']]}"
               f" | V2 F without {fmt(v14['without']['front'])} with {fmt(v14['with']['front'])}"
               f" | R without {fmt(v14['without']['rear'])} with {fmt(v14['with']['rear'])}")
+    if maps_fit is not None:
+        inputs_out = inputs_rows(car, sim_red.car_class, maps_fit, maps_app, test_states, inputs_laps, fit_s,
+                                 steer_gated=not legacy_recorder(sim_red.meta), laps_heldout=inputs_heldout)
+        inputs_out["maps_app"] = {k: (None if getattr(maps_app, k) is None else getattr(maps_app, k).to_dict())
+                                  for k in ("brake", "throttle", "steer")}
+        inputs_out["refused_app"] = maps_app.refused
+        inputs_out["n_laps"] = {"all": len(q), "fit": len(q[0::2]), "test": len(test_states),
+                                "analysed": len(inputs_laps)}
+        inputs_out["probe"] = probe
+        print(f"  INPUTS laps {inputs_out['n_laps']} | recorded_by {sim_red.meta.get('RecordedBy')}")
+        print("  PROBE " + json.dumps(C._jsonable(probe)))
+        print_inputs(inputs_out)
+    elif inputs_out is not None:
+        print(f"  INPUTS excluded: {inputs_out['excluded']}")
     if a.json:
         a.json.write_text(json.dumps(C._jsonable({"pair": {"holdout": holdout, "cross_track": cross_track,
                                                             "fit": [r.file for r in fit_reds], "sim": sim.name,
@@ -365,7 +817,8 @@ def main() -> int:
                                                             "beta": info["beta"], "confidence": info["confidence"], "kappa_trac": info["kappa_trac"],
                                                             "n_fit_laps": n_fit, "selfcheck": sc, "gate": gate,
                                                             "notes": info["notes"]},
-                                                   "laps": rows, "v6": v6, "v6b": v6b_out, "v14": v14}), indent=1))
+                                                   "laps": rows, "v6": v6, "v6b": v6b_out, "v14": v14,
+                                                   "inputs": inputs_out}), indent=1))
         print(f"  JSON: {a.json}")
     return 0
 

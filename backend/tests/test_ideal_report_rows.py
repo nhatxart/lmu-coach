@@ -40,6 +40,69 @@ def test_old_recorder_pairs_are_excluded_with_their_reason():
     assert R.gate_row("Hypercar", 8, "low", legacy=False)["row"] == "low_confidence"
 
 
+def _inputs_rows_on_synthetic_laps():
+    """--inputs (ideal inputs design 2026-11-24 §7) on the synthetic laps: the T12
+    fixture's maps, the odd perfect laps as the test laps, analyse_lap with a known car."""
+    from app.ideal_lap import analyse_lap
+    from test_ideal_endpoint import FakeStore
+    from test_ideal_inputs_line import SEED, fitted_maps
+    from test_ideal_inputs_maps import N_PERFECT, synthetic_file
+    car, raws, states = synthetic_file(SEED)
+    maps = fitted_maps(SEED)
+    info = FakeStore(car).info
+    odd = [1, 3, 5]
+    laps = []
+    for i in odd:
+        res = analyse_lap(car, dict(info), raws[i], float(raws[i]["time"]), input_maps=maps,
+                          input_others=states[:N_PERFECT], car_class="LMGT3")
+        laps.append(R.lap_inputs(res, added_s=0.05))
+    return R.inputs_rows(car, "LMGT3", maps, maps, [states[i] for i in odd], laps, fit_s=0.2)
+
+
+def test_inputs_rows_i1_to_i8_with_threshold_and_pass():
+    out = _inputs_rows_on_synthetic_laps()
+    for k in ("i1", "i2", "i3", "i4", "i5", "i6", "i7", "i8"):
+        assert k in out, k
+        assert "threshold" in out[k] and isinstance(out[k]["pass"], bool), (k, out[k])
+    # the gate (§7): I1-I5 gated, I6-I8 reported only
+    assert {"gated", "pass", "failed"} <= set(out["gate"])
+    assert out["gate"]["gated"] == ["i1", "i2", "i3", "i4", "i5"]
+    for k in ("i6", "i7", "i8"):
+        assert out[k]["report_only"] is True
+    # the synthetic laps have steering (yaw and slips): steering rows apply
+    assert out["i3"]["applies"] and out["i4"]["steer"]["applies"] and out["i5"]["steer"]["applies"]
+    # I5 ("another lap", inp_p3 method): 3 test laps -> 6 ordered pairs
+    assert out["i5"]["pairs"] == 6
+    for k in ("brake", "throttle", "steer"):
+        assert out["i5"][k]["rms_differ"] is not None and np.isfinite(out["i5"][k]["rms_differ"])
+    # the brake map recovers the truth at the noise level and the ideal is plausible
+    # (the T12 throttle fixture is sweep-fitted: its part-throttle inverse on the
+    # perfect laps is not an I2 target, so no pass is asserted for it)
+    assert out["i1"]["pass"] and out["i7"]["pass"]
+    assert out["i4"]["brake"]["pass"] and out["i4"]["throttle"]["pass"]
+
+
+def _i6_lap(windows, brake_at):
+    """A lap_inputs-shaped dict: corner windows {n: s0}, the ideal brake point per n."""
+    return {"L": 1000.0, "trace": {"lap_dist": [0.0, 999.0], "v_kmh": [100.0, 100.0]},
+            "corners": [{"kind": "corner", "n": n, "s0": s0} for n, s0 in windows.items()],
+            "inputs": {"corners": [{"n": n, "brake_point_m": {"ideal": x}, "throttle_on": {"ideal_m": None}}
+                                   for n, x in brake_at.items()]}}
+
+
+def test_i6_matches_corners_by_position_not_number():
+    """A lap that misses a window numbers the next corners one lower: the spread is
+    taken per window position (PREVIOUSLY per n: a 1204 m 'spread' on Ferrari COTA)."""
+    a = _i6_lap({1: 100.0, 2: 500.0, 3: 530.0}, {1: 120.0, 2: 520.0, 3: 560.0})
+    b = _i6_lap({1: 500.0, 2: 530.0}, {1: 523.0, 2: 561.0})            # missed the corner at 100 m
+    rows = {round(r["s0"]): r for r in R._i6([a, b])["corners"]}
+    assert rows[100]["brake_m"] is None                                 # one lap only
+    assert rows[500]["brake_m"] == pytest.approx(3.0) and rows[530]["brake_m"] == pytest.approx(1.0)
+    # two windows of one lap 30 m apart stay two corners
+    one = {round(r["s0"]): r["laps"][0] for r in R._i6([a])["corners"]}
+    assert one == {100: 1, 500: 1, 530: 1}
+
+
 def test_v2_statistic_is_the_075_quantile():
     x = np.random.default_rng(3).normal(0.0, 0.05, 4000)
     s = R._stat(x)

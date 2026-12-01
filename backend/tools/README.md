@@ -15,6 +15,8 @@ The first run downloads the packages, and later runs use uv's cache.
 | `COMPARE_LOAD_SOURCES.ps1` | nothing | Pilot: does Susp Force give the same grip numbers as the game's Tire Load? (needs a car that has both) |
 | `MF_EXPERIMENT.ps1` | nothing | Tyre model v3 experiment: which state factors (load, temp, pressure, wear, camber) improve held-out prediction of the game's true mu? |
 | `CLASS_COLLAPSE.ps1` | nothing | Tyre model v3 experiment: how much should a car lean on the pooled curve of the other cars of its class (works for LMGT3, which has no tyre forces)? |
+| `IDEAL_LAP_REPORT.ps1` | nothing (JSON only with `--json`) | Validation of the ideal lap (V1-V15 per pair); with `--inputs` also the ideal inputs rows I1-I8 of the file |
+| `IDEAL_INPUTS_RUN_ALL.ps1` | `%TEMP%\ideal_inputs_report.txt`, JSON per file | Runs `--inputs` on every file of the ideal-inputs validation list and saves the output |
 | `EXPORT_CAR_MODELS.ps1` | `docs/car_models/*.stl` | Writes the chase view's GT3, Hypercar, LMP2 and LMP3 models as STL files (1:1 and 1:43, millimetres) to check in a 3D-printer slicer. Needs Node.js, not uv |
 
 None of these tools ever modify `data/sessions/*.duckdb` or the kept laps in `data/reference_laps`. They open them read-only.
@@ -163,6 +165,29 @@ Cars of one class (all LMGT3, all Hypercars) share tyre physics, so a car with f
 Per axle and car it prints the car's own fitted peak slip and peak mu (at the class reference state, with the offset vs the class prior; `*` = the peak is beyond that car's data), then leave-one-lap-out held-out R2 for prior weights 0, 0.3, 1, 3 and 10. The prior for a car is always built from the other cars only. The line `BEST WEIGHT` is the weight with the highest mean R2 over the scored cars. A car with one lap cannot be scored (no training lap) and is shown as `n/a`; laps without a load channel (plain lateral G) cannot be pooled and are listed as left out.
 
 **Read it with care:** the cars of a class were recorded on different tracks, so the track is mixed up with the car, and a lap held out from the same file as its training laps is an easy test for weight 0. Runs in about half a minute.
+
+---
+
+## IDEAL_LAP_REPORT.ps1 --inputs / IDEAL_INPUTS_RUN_ALL.ps1 - are the ideal inputs trustworthy?
+
+The ideal inputs (the brake and throttle that would drive the ideal lap's speed; steering as a reference) come from maps fitted on one recording's laps. `--inputs` checks those maps on the file's own laps (design `docs/superpowers/specs/2026-11-24-ideal-inputs-1lite-design.md` section 7). It needs `--holdout odd`: the even qualifying laps are fitted, the odd ones tested.
+
+```powershell
+cd backend\tools
+.\IDEAL_LAP_REPORT.ps1 --sessions-dir C:\path\to\data\sessions --fit 11-09T04_29_26 --sim 11-09T04_29_26 --holdout odd --inputs
+.\IDEAL_INPUTS_RUN_ALL.ps1                                   # the whole list, output in %TEMP%\ideal_inputs_report.txt
+.\IDEAL_INPUTS_RUN_ALL.ps1 -SessionsDir D:\lmu\sessions -Only Ferrari
+```
+
+- **I1-I3:** the held-out scores of the maps the app serves (brake R2 and RMS, throttle R2 and part-throttle RMS, steering R2 with the measured slip angles).
+- **I4:** "reproduce your lap" on each test lap, per input, as the app checks it on every request. The same with the even-lap maps is printed below it (report only).
+- **I5:** "another lap": predict one test lap's inputs from another's, over all pairs (brake and steering absolute, throttle as a difference), RMS where the two laps differ by more than 2 km/h.
+- **I6-I8** (report only): spread of the ideal's brake point and throttle pick-up per corner over the test laps, plausibility violations, run time added to `/ideal-lap`.
+- `INPUTS GATE` is I1-I5. Steering is gated only for files from the HF1 recorder; older files are gated on brake and throttle.
+- `PROBE` prints the even-lap maps in the form of the design's probes (section 1), to compare with its tables.
+- A file with fewer than 3 qualifying laps is reported as excluded. A whole run takes about 5 minutes.
+
+`IDEAL_INPUTS_RUN_ALL.ps1` defaults to the recordings in the main checkout (`-SessionsDir`, `-TrackReferenceDir`), so it also works from a git worktree. It writes the text report to `-Out` and one JSON per file to `-JsonDir`, both under `%TEMP%`.
 
 ---
 
