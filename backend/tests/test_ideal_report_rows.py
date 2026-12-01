@@ -40,7 +40,7 @@ def test_old_recorder_pairs_are_excluded_with_their_reason():
     assert R.gate_row("Hypercar", 8, "low", legacy=False)["row"] == "low_confidence"
 
 
-def _inputs_rows_on_synthetic_laps():
+def _inputs_rows_on_synthetic_laps(odd=(1, 3, 5)):
     """--inputs (ideal inputs design 2026-11-24 §7) on the synthetic laps: the T12
     fixture's maps, the odd perfect laps as the test laps, analyse_lap with a known car."""
     from app.ideal_lap import analyse_lap
@@ -50,7 +50,6 @@ def _inputs_rows_on_synthetic_laps():
     car, raws, states = synthetic_file(SEED)
     maps = fitted_maps(SEED)
     info = FakeStore(car).info
-    odd = [1, 3, 5]
     laps = []
     for i in odd:
         res = analyse_lap(car, dict(info), raws[i], float(raws[i]["time"]), input_maps=maps,
@@ -80,6 +79,27 @@ def test_inputs_rows_i1_to_i8_with_threshold_and_pass():
     # perfect laps is not an I2 target, so no pass is asserted for it)
     assert out["i1"]["pass"] and out["i7"]["pass"]
     assert out["i4"]["brake"]["pass"] and out["i4"]["throttle"]["pass"]
+
+
+def test_i5_with_one_test_lap_is_excluded_not_gated():
+    """Review minor 2: one test lap has no pair; I5 is excluded with that reason,
+    not a failure of the gate."""
+    out = _inputs_rows_on_synthetic_laps(odd=(1,))
+    assert out["i5"]["pairs"] == 0 and "no pair" in out["i5"]["excluded"]
+    assert "i5" in out["gate"]["not_gated"] and "i5" not in out["gate"]["failed"]
+    assert _inputs_rows_on_synthetic_laps()["i5"]["excluded"] is None
+
+
+def test_i7_skips_a_corner_without_a_minimum_speed():
+    """Review minor 3: a None minimum speed is skipped (PREVIOUSLY read as 0, so an
+    ideal 80 km/h against a missing yours counted as 'faster')."""
+    lap = {"L": 1000.0, "trace": {"lap_dist": [0.0, 999.0], "v_kmh": [100.0, 100.0], "v_ref_kmh": [100.0, 100.0]},
+           "corners": [{"kind": "corner", "n": 1, "vmin_ideal_kmh": 80.0, "vmin_ref_kmh": None}],
+           "inputs": {"trace": {}, "maps": {}, "corners": [{"n": 1, "brake_point_m": {"ideal": 100.0, "delta": -10.0}}]}}
+    out = R._i7([lap])
+    assert out["violations"] == 0 and out["skipped_no_min_speed"] == 1 and out["pass"]
+    lap["corners"][0]["vmin_ref_kmh"] = 70.0                           # both known: a real violation
+    assert R._i7([lap])["brake_point_before_yours"] == 1
 
 
 def _i6_lap(windows, brake_at):

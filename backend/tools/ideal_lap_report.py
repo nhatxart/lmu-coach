@@ -389,6 +389,8 @@ def another_lap(car, maps, test_states: list, car_class: str, has_steer: bool) -
         r["pass"] = bool(r["rms_differ"] is not None and r["rms_differ"] <= lims[k])
         out[k] = r
     out["pass"] = out["brake"]["pass"] and out["throttle"]["pass"] and (out["steer"]["pass"] or not has_steer)
+    # Fewer than 2 test laps: no pair to score, so I5 is excluded (not gated), not failed
+    out["excluded"] = None if pairs else "no pair: fewer than 2 test laps"
     return out
 
 
@@ -460,7 +462,7 @@ def _i7(laps: list) -> dict:
     yours while it arrives no faster at its own brake point (braking earlier
     from no more speed to carry more speed through is not plausible). Report only."""
     from app.ideal_inputs import TH
-    cap_n = thr_n = bp_n = earlier_n = 0
+    cap_n = thr_n = bp_n = earlier_n = missing_n = 0
     where = []
     for lp in laps:
         b = lp["inputs"] or {}
@@ -478,14 +480,20 @@ def _i7(laps: list) -> dict:
                 continue
             earlier_n += 1
             row = vmin.get(c["n"]) or {}
-            faster_min = (row.get("vmin_ideal_kmh") or 0) > (row.get("vmin_ref_kmh") or 0)
+            # PREVIOUSLY a missing minimum speed read as 0 (review minor 3): a None on
+            # either side made "faster" true or false by accident. Fix: skip and count it.
+            if row.get("vmin_ideal_kmh") is None or row.get("vmin_ref_kmh") is None:
+                missing_n += 1
+                continue
+            faster_min = row["vmin_ideal_kmh"] > row["vmin_ref_kmh"]
             x = bp["ideal"]
             no_faster_in = _speed_at(lp["trace"], x, lp["L"], "v_kmh") <= _speed_at(lp["trace"], x, lp["L"], "v_ref_kmh")
             if faster_min and no_faster_in:
                 bp_n += 1
                 where.append({"n": c["n"], "delta_m": bp["delta"]})
     out = {"threshold": I_LIMITS["i7"], "report_only": True, "brake_over_cap": cap_n, "throttle_out_of_range": thr_n,
-           "brake_point_before_yours": bp_n, "where": where, "ideal_brakes_earlier_any": earlier_n}
+           "brake_point_before_yours": bp_n, "where": where, "ideal_brakes_earlier_any": earlier_n,
+           "skipped_no_min_speed": missing_n}
     out["violations"] = cap_n + thr_n + bp_n
     out["pass"] = out["violations"] == 0
     return out
@@ -523,9 +531,12 @@ def inputs_rows(car, car_class: str, maps_fit, maps_app, test_states: list, laps
     if not gate_steer:                    # the gate's view: brake and throttle only
         for k in ("i4", "i5"):
             out[k]["pass"] = out[k]["brake"]["pass"] and out[k]["throttle"]["pass"]
-    failed = [k for k in I_GATED if not out[k]["pass"] and (k != "i3" or gate_steer)]
+    skip = set() if gate_steer else {"i3"}
+    if out["i5"]["excluded"]:
+        skip.add("i5")
+    failed = [k for k in I_GATED if k not in skip and not out[k]["pass"]]
     out["gate"] = {"gated": list(I_GATED), "has_steering": has_steer, "steer_gated": gate_steer,
-                   "pass": not failed, "failed": failed}
+                   "not_gated": sorted(skip), "pass": not failed, "failed": failed}
     return out
 
 
@@ -591,9 +602,12 @@ def print_inputs(out: dict) -> None:
         h = out["i4_heldout"]
         print("  I4 held-out maps (even laps; report only) " + " | ".join(
             f"{k} " + " ".join(_fmt(p["rms"], "%.1f") for p in h[k]["laps"]) for k in ("brake", "throttle", "steer")))
-    print(f"  I5 another lap ({i5['pairs']} pairs) " + " | ".join(
-        f"{k} {_fmt(i5[k]['rms_differ'], '%.1f')} (lap {_fmt(i5[k]['rms_lap'], '%.1f')}, same {_fmt(i5[k]['same_differ'], '%.1f')})"
-        f" {ok(i5[k]) if i5[k]['applies'] else 'n/a'}" for k in ("brake", "throttle", "steer")))
+    if i5["excluded"]:
+        print(f"  I5 another lap: excluded ({i5['excluded']}), not gated")
+    else:
+        print(f"  I5 another lap ({i5['pairs']} pairs) " + " | ".join(
+            f"{k} {_fmt(i5[k]['rms_differ'], '%.1f')} (lap {_fmt(i5[k]['rms_lap'], '%.1f')}, same {_fmt(i5[k]['same_differ'], '%.1f')})"
+            f" {ok(i5[k]) if i5[k]['applies'] else 'n/a'}" for k in ("brake", "throttle", "steer")))
     print(f"  I6 median spread brake {_fmt(i6['median_brake_m'], '%.1f')} m throttle {_fmt(i6['median_throttle_s'])} s"
           f" {ok(i6)} | I7 violations {i7['violations']} (cap {i7['brake_over_cap']}, thr {i7['throttle_out_of_range']},"
           f" brake point {i7['brake_point_before_yours']} of {i7['ideal_brakes_earlier_any']} earlier) {ok(i7)}"

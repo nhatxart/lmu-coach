@@ -187,7 +187,7 @@ cd backend\tools
 - `PROBE` prints the even-lap maps in the form of the design's probes (section 1), to compare with its tables.
 - A file with fewer than 3 qualifying laps is reported as excluded. A whole run takes about 5 minutes.
 
-`IDEAL_INPUTS_RUN_ALL.ps1` defaults to the recordings in the main checkout (`-SessionsDir`, `-TrackReferenceDir`), so it also works from a git worktree. It writes the text report to `-Out` and one JSON per file to `-JsonDir`, both under `%TEMP%`.
+`IDEAL_INPUTS_RUN_ALL.ps1` reads `data\sessions` and `data\track_reference` of the main checkout. It finds that checkout with git at run time (the folder that holds the shared `.git`), so a run from a git worktree reads the real recordings. Pass `-SessionsDir` / `-TrackReferenceDir` to read other folders, or when the script is not in a git checkout. It writes the text report to `-Out` and one JSON per file to `-JsonDir`, both under `%TEMP%`. Every line the tool prints is kept in the report, warnings included. A file with fewer than 2 test (odd) laps has no pair for I5, so I5 is excluded there, not gated.
 
 ---
 

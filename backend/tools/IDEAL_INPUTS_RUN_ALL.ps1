@@ -9,10 +9,11 @@
 #   .\IDEAL_INPUTS_RUN_ALL.ps1                                   defaults below, output to %TEMP%
 #   .\IDEAL_INPUTS_RUN_ALL.ps1 -SessionsDir D:\lmu\sessions -Out C:\temp\inputs.txt
 #   .\IDEAL_INPUTS_RUN_ALL.ps1 -Only Ferrari                     only the files whose label matches
-# Defaults: the main checkout's recordings (read-only), so a worktree run reads the real files.
+# Defaults (empty below): the MAIN checkout's data\sessions and data\track_reference, found at run
+# time from git (the parent of the common .git dir), so a run from a worktree reads the real files.
 param(
-    [string]$SessionsDir = "C:\Users\hoang\Projects\lmu-coach\data\sessions",
-    [string]$TrackReferenceDir = "C:\Users\hoang\Projects\lmu-coach\data\track_reference",
+    [string]$SessionsDir = "",
+    [string]$TrackReferenceDir = "",
     [string]$Out = "$env:TEMP\ideal_inputs_report.txt",
     [string]$JsonDir = "$env:TEMP\ideal_inputs_json",
     [string]$Only = ""
@@ -51,6 +52,13 @@ $files = @(
 )
 
 $repo = Resolve-Path "$PSScriptRoot\..\.."
+if (-not $SessionsDir -or -not $TrackReferenceDir) {
+    $common = git -C $PSScriptRoot rev-parse --path-format=absolute --git-common-dir
+    if ($LASTEXITCODE -ne 0 -or -not $common) { throw "not in a git checkout: pass -SessionsDir and -TrackReferenceDir" }
+    $main = Split-Path -Parent $common
+    if (-not $SessionsDir) { $SessionsDir = Join-Path $main "data\sessions" }
+    if (-not $TrackReferenceDir) { $TrackReferenceDir = Join-Path $main "data\track_reference" }
+}
 $env:TRACK_REFERENCE_DIR = $TrackReferenceDir
 New-Item -ItemType Directory -Force $JsonDir | Out-Null
 "Ideal inputs I1-I8, $(Get-Date -Format s), sessions $SessionsDir" | Set-Content $Out -Encoding utf8
@@ -62,9 +70,10 @@ try {
         # Add-Content -Encoding utf8, not Tee-Object -Append (Windows PowerShell 5 appends UTF-16)
         $lines = @("=== $($f[0])")
         # --no-v8: the drag sensitivity of the ideal lap is not part of this check
+        # every line is kept, warnings included: the report is the gate's record
         $lines += uv run --no-project --with-requirements backend\requirements.txt python -I backend\tools\ideal_lap_report.py `
             --sessions-dir $SessionsDir --fit $f[1] --sim $f[1] --holdout odd --inputs --no-v8 --json $json 2>&1 |
-            ForEach-Object { "$_" } | Where-Object { $_ -notmatch "Warning|warnings.warn" }
+            ForEach-Object { "$_" }
         $lines
         Add-Content -Path $Out -Value $lines -Encoding utf8
     }
