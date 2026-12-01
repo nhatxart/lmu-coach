@@ -128,3 +128,24 @@ def test_v2_statistic_is_the_075_quantile():
     s = R._stat(x)
     assert s["shift"] == pytest.approx(np.quantile(x, 0.75)) and s["median"] == pytest.approx(np.median(x))
     assert R._stat(np.zeros(0))["shift"] is None
+
+
+def test_probe_block_and_i3_report_both_steering_lags():
+    """Task 9 items 4-5: the probe block reports the gate lag (measured-slip form,
+    `steer`) AND the served lag (US-map form, `steer_served`), with the fixed
+    0.10 s like-for-like row kept; the I3 row carries both lags of the app map.
+    On the synthetic case of the two-lag test (slips with the wheel, k 0.1 s
+    later): gate 0, served within one sample of 0.10 s."""
+    from app import ideal_inputs as II
+    from test_ideal_inputs_maps import STEER_K_LAG, _slips_with_wheel_k_lags
+    states = list(_slips_with_wheel_k_lags())
+    sm = II.fit_steer_map(states)
+    assert not isinstance(sm, str), sm
+    maps = II.InputMaps(brake=None, throttle=None, steer=sm, refused={})
+    out = R.probe_block(maps, states[0::2], states[1::2], car=None)
+    assert out["steer"]["lag_s"] == 0.0
+    assert abs(out["steer_served"]["lag_s"] - STEER_K_LAG / 50.0) <= 1 / 50.0 + 1e-12
+    assert out["steer_served"]["lag_s"] == sm.lag_s and out["steer"]["lag_s"] == sm.gate_lag_s
+    assert {"a", "b", "c0", "us", "r2_fit"} <= set(out["steer_served"]) and "steer_lag010" in out
+    i3 = R._map_rows(maps, True)["i3"]
+    assert i3["gate_lag_s"] == sm.gate_lag_s and i3["lag_s"] == sm.lag_s

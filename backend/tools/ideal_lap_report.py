@@ -34,9 +34,11 @@ Prints one line per test lap with the §9 metrics, then the pair's summary:
 --inputs (ideal inputs, design 2026-11-24-ideal-inputs-1lite §7; --holdout odd): maps per FILE,
 fitted on its even laps (held out) and on all laps (as the app); test laps = its odd laps.
   I1 brake map held out: R2 >= 0.93, RMS <= 3.5 % pts   I2 throttle: gxa R2 >= 0.90, part RMS <= 10
-  I3 steering (measured slips) held-out R2 >= 0.95      I4 reproduce your lap (§3.1) per test lap
+  I3 steering (measured slips) held-out R2 >= 0.95 at the gate lag (the served map has its own lag)
+  I4 reproduce your lap (§3.1) per test lap
   I5 another lap (inp_p3 method): brake absolute, throttle delta, steering absolute, RMS where
-     the laps differ by > 2 km/h <= 3.5 / 14 / 10 (Hypercar) or 13 % of lock
+     the laps differ by > 2 km/h <= 3.5 / 14 / 10 (Hypercar) or 13 % of lock. The brake map is
+     the app's fit, so it leaves out samples within +-SMOOTH_N // 2 of ABS (task 9).
   I6 spread of the ideal's brake point / throttle pick-up per corner (median <= 6 m / 0.15 s)
   I7 plausibility violations (0)   I8 run time added (<= 0.5 s)   I6-I8 report only.
   PROBE the even-lap maps in the probes' form (spec §1.1-§1.3). < 3 qualifying laps: excluded.
@@ -270,7 +272,9 @@ def _map_rows(maps_app, has_steer: bool) -> dict:
                       and i2["rms_part"] <= I_LIMITS["i2"]["rms"])
     r2 = s.r2_measured if s is not None else _steer_r2_from_reason(maps_app.refused.get("steer"))
     i3 = {"threshold": I_LIMITS["i3"], "applies": has_steer, "r2_measured": r2,
-          "r2_us": None if s is None else s.r2_us, "reason": maps_app.refused.get("steer")}
+          "r2_us": None if s is None else s.r2_us, "reason": maps_app.refused.get("steer"),
+          # task 9: r2_measured is scored at the gate lag, the served map at its own lag
+          "gate_lag_s": None if s is None else s.gate_lag_s, "lag_s": None if s is None else s.lag_s}
     i3["pass"] = bool(has_steer and r2 is not None and r2 >= I_LIMITS["i3"]["r2"])
     return {"i1": i1, "i2": i2, "i3": i3}
 
@@ -544,7 +548,9 @@ def probe_block(maps_fit, even_states: list, odd_states: list, car) -> dict:
     """Step 3 of the plan: the even-lap maps against the probes (spec §1.1-§1.3),
     like with like: brake a, e1, e0 and its even -> odd R2; the throttle table;
     the MEASURED-slip steering a, b (the probes' form; the app serves the
-    understeer-map form) at the lag that fits the even laps best."""
+    understeer-map form) at the lag that fits the even laps best (the gate lag),
+    and the served form at ITS best lag (`steer_served`). The brake rows use the
+    module's mask, so the ABS margin applies here too."""
     from app import ideal_inputs as II
     out = {}
     b = maps_fit.brake
@@ -556,18 +562,20 @@ def probe_block(maps_fit, even_states: list, odd_states: list, car) -> dict:
         r2, rms = II.score_throttle(t, odd_states, car, min_n=II.THROTTLE_MIN_N // 2)
         out["throttle"] = {"table": t.table, "lag_s": t.lag_s, "r2_heldout": r2, "rms_part": rms}
     if _has_steering(even_states):
-        best = None
-        for k in range(II.STEER_LAG_MAX + 1):
-            d = II._steer_arrays(even_states, k)
-            core = II._fit_steer_core(d, II.STEER_MIN_N // 2)
-            if isinstance(core, str):
-                continue
-            r2 = II._heldout_r2(d["s"][d["m"]], (II._X_meas(d) @ core[0])[d["m"]], 1)
-            if r2 is not None and (best is None or r2 > best[0]):
-                best = (r2, k, core[0])
+        # Two lags (task 9): `steer` = the measured-slip form at the GATE lag (the
+        # probes' form, I3); `steer_served` = the US-map form at the SERVED lag
+        # (the app's a, b, c0, us). PREVIOUSLY only the gate lag was reported.
+        best, _ = II.steer_lag_search(even_states, "measured")
         if best is not None:
-            out["steer"] = {"a": float(best[2][0]), "b": float(best[2][1]), "c0": float(best[2][2]),
+            co = best[2][0]
+            out["steer"] = {"a": float(co[0]), "b": float(co[1]), "c0": float(co[2]),
                             "lag_s": best[1] / GRID_HZ, "r2_fit": best[0]}
+        served, _ = II.steer_lag_search(even_states, "us")
+        if served is not None:
+            uco, cob = served[2][1], served[2][2]
+            out["steer_served"] = {"a": float(cob[0]), "b": float(cob[1]), "c0": float(cob[2]),
+                                   "us": [float(x) for x in uco], "lag_s": served[1] / GRID_HZ,
+                                   "r2_fit": served[0]}
         # inp_p2 itself fitted at a FIXED 0.10 s (5 samples): the like-with-like numbers,
         # with its held-out R2 (fit even, score odd) at that lag
         d = II._steer_arrays(even_states, 5)
@@ -591,7 +599,9 @@ def print_inputs(out: dict) -> None:
           + f" | I2 throttle R2 {_fmt(i2['r2'], '%.3f')} RMS part {_fmt(i2['rms_part'], '%.1f')} {ok(i2)}"
           + (f" ({i2['reason']})" if i2["reason"] else "")
           + f" | I3 steer R2 {_fmt(i3['r2_measured'], '%.3f')} "
-          + (ok(i3) if i3["applies"] else "n/a") + (f" ({i3['reason']})" if i3["reason"] else ""))
+          + (ok(i3) if i3["applies"] else "n/a") + (f" ({i3['reason']})" if i3["reason"] else "")
+          + (f" lag gate {_fmt(i3.get('gate_lag_s'))} / served {_fmt(i3.get('lag_s'))} s"
+             if i3.get("lag_s") is not None else ""))
     for k in ("brake", "throttle", "steer"):
         r = i4[k]
         print(f"  I4 {k:<8} " + ("n/a" if not r["applies"] else
