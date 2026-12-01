@@ -276,12 +276,16 @@ def _window_mask(ld: np.ndarray, s0: float, s1: float, L: float) -> np.ndarray:
 
 def analyse_lap(car, info: dict, raw: dict, lap_time_s: float, beta: float | None = None,
                 track_name: str = "", lap_len: float | None = None, points: dict | None = None,
-                clamp: bool = True, measured_power: bool = True, map_labels: list | None = None) -> dict:
+                clamp: bool = True, measured_power: bool = True, map_labels: list | None = None,
+                input_maps=None, input_others: list | None = None, car_class: str = "") -> dict:
     """Everything of §5.4-5.6 for one lap with a fitted car. `info`: the store's
     fit info (axles with knee / saturation / v_sat, kappa statuses).
     `points`: {lap_dist[], t[]} of /trackmap's driven line (None: the 2 m grid).
     `measured_power`: the line carries the reference lap's measured power
-    (§15 V1, A1) for every solve; False only for the validation's V6b."""
+    (§15 V1, A1) for every solve; False only for the validation's V6b.
+    `input_maps` (ideal_inputs.InputMaps): adds res["inputs"], the ideal inputs
+    block (design 2026-11-24 §5; None without maps); `input_others`: the file's
+    qualifying States (steering corrections); `car_class`: the steering limit."""
     beta = info["beta"] if beta is None else beta
     st = lap_state(raw)
     axles = _axle_fits(info)
@@ -396,6 +400,15 @@ def analyse_lap(car, info: dict, raw: dict, lap_time_s: float, beta: float | Non
              "u_front": [round(float(x), 3) for x in at(uf_i)], "u_rear": [round(float(x), 3) for x in at(ur_i)],
              "u_front_ref": [round(float(x), 3) for x in at(uf_r)], "u_rear_ref": [round(float(x), 3) for x in at(ur_r)]}
 
+    # ideal inputs (design 2026-11-24 §5): the same line and solve, no extra solve;
+    # pedals interpolated onto the driven-line points, mode / abs / tc nearest.
+    # inputs_block never raises: a failure is its own insufficient_data.
+    inputs = None
+    if input_maps is not None:
+        from . import ideal_inputs as II
+        inputs = II.inputs_block(car, ln, raw, v_i, _kinematic_gxt(car, ln, v_i), code, input_maps, corners, L,
+                                 car_class, at, near, _window_mask, input_others or [])
+
     fit = dict(info)
     fit["axles"] = {a: dict(info["axles"][a], clamp_conflict=conflict[a]["share"], clamp_conflict_n=conflict[a]["n"])
                     for a in AXLES}
@@ -406,7 +419,7 @@ def analyse_lap(car, info: dict, raw: dict, lap_time_s: float, beta: float | Non
                   "gain_max_s": round(lv["gain_max"], 3), "clamped_share": round(lv["clamped_share"], 4)},
         "ceiling": {"time_s": round(shown(ceil["time"]), 3), "gain_s": round(t_ref - ceil["time"], 3)},
         "model_only": {"time_s": round(shown(lv["model_only_time"]), 3), "under_driven_share": round(lv["under_driven_share"], 4)},
-        "trace": trace, "corners": corners,
+        "trace": trace, "corners": corners, "inputs": inputs,
         "diagnostics": {"t_ref_grid": t_ref, "gain_unclamped_s": lv["gain_unclamped"], "binding_share": shares,
                         "corner_source": wsrc, "extrapolated_gain_s": round(extrap_gain, 3),
                         "grade_source": raw.get("grade_source"), "power_offset": power_diag},
@@ -476,7 +489,7 @@ def _layout_name(path: Path) -> str:
 def _refusal(reason: str, **kw) -> dict:
     out = {"status": "insufficient_data", "reason": reason, "car_model": None, "car_class": None, "track": None,
            "lap_number": None, "lap_time_s": None, "fit": None, "ideal": None, "ceiling": None, "model_only": None,
-           "trace": None, "corners": None, "note": None, "public": None, "public_check": None}
+           "trace": None, "corners": None, "note": None, "public": None, "public_check": None, "inputs": None}
     out.update(kw)
     return out
 
@@ -498,8 +511,11 @@ def build_ideal_lap(path: str | Path, lap_number: int | None = None, store=None,
     if isinstance(got, Refusal):
         return _refusal(got.reason, lap_number=lap_number)
     car, info = got
+    from . import ideal_inputs as II
+    # PREVIOUSLY without INPUTS_VERSION: a cached response would outlive a change
+    # of the inputs block. Fix: the block's version is part of the key.
     key = (str(path), st.st_mtime, st.st_size, lap_number, info.get("fingerprint"),
-           len((points or {}).get("lap_dist") or []))
+           len((points or {}).get("lap_dist") or []), II.INPUTS_VERSION)
     if key in _CACHE:
         return _CACHE[key]
     _ensure_wheel_channels()
@@ -521,12 +537,28 @@ def build_ideal_lap(path: str | Path, lap_number: int | None = None, store=None,
     raw = lap_raw(lap, layout)
     if raw.get("slip") is None and raw.get("gf") is None:
         return _refusal("no slip angles and no Grip Fraction on this lap", lap_number=int(lap.lap_number))
+    red = store._reduction(path)
+    # Ideal inputs (design 2026-11-24 §5): the maps of this recording; pooled over
+    # the fit group only when the file has fewer than 3 qualifying laps (only
+    # then are the group's reductions read). A failure here leaves the ideal lap
+    # alone: the block says why.
+    maps, maps_err = None, None
+    try:
+        own_laps = list(getattr(red, "laps", None) or [])
+        group = []
+        if len(own_laps) < II.MIN_FILE_LAPS:
+            group = getattr(store, "group_reductions", lambda p: [])(path)
+        maps = II.fit_input_maps(red, group, car, car_key=(str(path), info.get("fingerprint")))
+    except Exception as exc:
+        own_laps, maps_err = [], f"ideal inputs failed: {type(exc).__name__}: {exc}"
     try:
         res = analyse_lap(car, info, raw, float(lap.lap_time_s), track_name=lap.track_name, lap_len=lap_len,
-                          points=points, map_labels=map_labels_for(lap.track_name, _layout_name(path), lap_len))
+                          points=points, map_labels=map_labels_for(lap.track_name, _layout_name(path), lap_len),
+                          input_maps=maps, input_others=own_laps, car_class=getattr(red, "car_class", "") or "")
     except Exception as exc:                    # numerical failure on an odd lap: say so, never a 500
         return _refusal(f"ideal lap failed on this lap: {type(exc).__name__}: {exc}", lap_number=int(lap.lap_number))
-    red = store._reduction(path)
+    if maps_err is not None:
+        res["inputs"] = II._empty_block(maps_err)
     from .session_index import file_entry
     try:
         # PREVIOUSLY always "sessions" (review minor 9); the index caches per source

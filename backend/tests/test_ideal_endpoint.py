@@ -15,7 +15,7 @@ from test_ideal_solver import _car
 from synthetic_track import write_hilly_session
 
 TOP = {"status", "reason", "car_model", "car_class", "track", "lap_number", "lap_time_s", "fit", "ideal",
-       "ceiling", "model_only", "trace", "corners", "note", "public", "public_check"}
+       "ceiling", "model_only", "trace", "corners", "note", "public", "public_check", "inputs"}
 TRACE = {"lap_dist", "v_kmh", "v_ref_kmh", "t", "binding", "saturated_ref", "u_front", "u_rear",
          "u_front_ref", "u_rear_ref"}
 CORNER = {"n", "name", "s0", "s1", "t_ref", "t_ideal", "gain_s", "gain_min_s", "vmin_ref_kmh", "vmin_ideal_kmh",

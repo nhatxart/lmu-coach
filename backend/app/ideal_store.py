@@ -509,6 +509,23 @@ class IdealStore:
             return car
         return Refusal(track.reason)
 
+    def group_reductions(self, path: str | Path) -> list:
+        """The FileReductions of the fit group of `path` (ideal inputs pool their
+        maps over it when the file has too few laps); [] on a Refusal. A file
+        that cannot be read is left out."""
+        g = self.group_for(path)
+        if isinstance(g, Refusal):
+            return []
+        path = Path(path)
+        paths = g.paths if len(g.paths) == len(g.files) else [str(path.with_name(f)) for f in g.files]
+        out = []
+        for p in paths:
+            try:
+                out.append(self._reduction(Path(p)))
+            except Exception:
+                continue
+        return out
+
     def car_for_lap(self, path: str | Path, lap_number: int | None = None):
         """(CarModel, fit info) for a lap of `path`, or a Refusal (design §8).
         The car uses the file's own load model; a file with fewer than 2

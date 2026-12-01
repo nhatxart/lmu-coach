@@ -2,8 +2,9 @@
 inverse input maps fitted per recording, which turn the ideal lap's speed
 profile into ideal pedals. Pure numpy, no FastAPI.
 
-This module so far: the brake map, the throttle map (§1.2 / §2.2) and the
-steering map (§1.3 / §2.3), see their sections below. The brake map (§1.1 measured, §2.1 the app's map):
+This module: the brake map, the throttle map (§1.2 / §2.2), the steering map
+(§1.3 / §2.3), the inputs on the line, "reproduce your lap", the per-corner
+rows and the /ideal-lap `inputs` block (§5, inputs_block), see their sections below. The brake map (§1.1 measured, §2.1 the app's map):
     -gxt = a * brk/100 + e1 * v + e0
 gxt = gx + grade + drag(v), the tyre-side longitudinal g the solver uses.
 Fitted by least squares on the 0.2 s smoothed pedal, on samples with
@@ -16,7 +17,7 @@ from dataclasses import asdict, dataclass
 
 import numpy as np
 
-from .ideal_state import GRID_HZ, SMOOTH_N, G, State, smooth
+from .ideal_state import GRID_HZ, LRU, SMOOTH_N, G, State, smooth
 
 INPUTS_VERSION = 1
 BRAKE_MIN_N = 200            # braking samples (4 s at 50 Hz) for a brake map
@@ -970,3 +971,165 @@ def corner_events(ld, L: float, corners: list, you: dict, ideal: dict, v_ref, v_
                      "corrections": {"you": cy, "laps_median": med, "flagged": flagged},
                      "lines": [cand[key] for key in order[:2]]})
     return rows
+
+
+# ---------------------------------------------------------------------------
+# The /ideal-lap `inputs` block (§5): the maps of a recording (file scope, or
+# pooled over the fit group when the file has fewer than 3 qualifying laps),
+# "reproduce your lap" per input, the traces on /trackmap's driven-line points
+# and the per-corner rows. Never raises: any failure is insufficient_data.
+
+INPUTS_NOTE = ("Ideal inputs on your own line: the brake and throttle that would drive the ideal lap's speed, "
+               "from maps fitted on your laps of this recording; steering is a reference only.")
+MIN_FILE_LAPS = 3            # qualifying laps of the file itself before file scope
+INPUT_KEYS = ("brake", "throttle", "steer")
+_MAPS_CACHE = LRU(32)        # (file, mtime, size, INPUTS_VERSION, car key, scope files) -> InputMaps
+
+
+def _ident(r) -> tuple:
+    return (getattr(r, "file", None), getattr(r, "mtime", None), getattr(r, "size", None))
+
+
+def fit_input_maps(own, group: list, car, car_key=None) -> InputMaps:
+    """The three maps of `own` (a FileReduction): its own qualifying laps with
+    >= MIN_FILE_LAPS of them (scope "file"), else pooled with the other files of
+    `group` (scope "group"). Each fit's refusal or failure is its reason in
+    `refused`; never raises for data reasons. car_key: what identifies `car`
+    (the fit fingerprint and path): the pedal maps depend on its drag / power."""
+    own_laps = list(getattr(own, "laps", None) or [])
+    if len(own_laps) >= MIN_FILE_LAPS:
+        reds = [own]
+    else:
+        name = getattr(own, "file", None)
+        reds = [own] + [r for r in (group or []) if getattr(r, "file", None) != name]
+        reds = [r for r in reds if getattr(r, "laps", None)]
+    scope = "file" if all(r is own for r in reds) else "group"
+    key = _ident(own) + (INPUTS_VERSION, car_key, tuple(_ident(r) for r in reds))
+    if key in _MAPS_CACHE:
+        return _MAPS_CACHE[key]
+    states = [s for r in reds for s in (getattr(r, "laps", None) or [])]
+    if not states:
+        why = "no qualifying laps in this recording"
+        return InputMaps(None, None, None, {k: why for k in INPUT_KEYS})
+    got, refused = {}, {}
+    for k, fit in (("brake", lambda: fit_brake_map(states, car, scope=scope)),
+                   ("throttle", lambda: fit_throttle_map(states, car, scope=scope)),
+                   ("steer", lambda: fit_steer_map(states, scope=scope))):
+        try:
+            m = fit()
+        except Exception as exc:              # one odd fit must not take the others with it
+            m = f"{k} map failed: {type(exc).__name__}: {exc}"
+        if isinstance(m, str):
+            got[k], refused[k] = None, m
+        else:
+            got[k] = m
+    maps = InputMaps(brake=got["brake"], throttle=got["throttle"], steer=got["steer"], refused=refused)
+    _MAPS_CACHE[key] = maps
+    return maps
+
+
+def _clean(x):
+    """JSON-safe: numpy scalars to Python, every non-finite float to None."""
+    if isinstance(x, dict):
+        return {k: _clean(v) for k, v in x.items()}
+    if isinstance(x, (list, tuple)):
+        return [_clean(v) for v in x]
+    if isinstance(x, np.ndarray):
+        return [_clean(v) for v in x.tolist()]
+    if isinstance(x, (bool, np.bool_)):
+        return bool(x)
+    if isinstance(x, (int, np.integer)):
+        return int(x)
+    if isinstance(x, (float, np.floating)):
+        return float(x) if np.isfinite(x) else None
+    return x
+
+
+def _empty_block(reason: str) -> dict:
+    return {"status": "insufficient_data", "reason": reason, "maps": None, "reproduce": None, "trace": None,
+            "corners": None, "note": INPUTS_NOTE}
+
+
+def inputs_block(car, ln: dict, raw: dict, v_i, gxt_i, code, maps: InputMaps, corners: list, L: float,
+                 car_class: str, points_at, nearest, mask_fn, others: list) -> dict:
+    """The §5 `inputs` block. points_at(a): a grid array at the driven-line
+    points (interpolated, for pedals and steering); nearest: the grid index of
+    each point (mode / abs / tc). others: the file's qualifying States (steering
+    corrections); the analysed lap is left out by lap number. Any exception
+    becomes insufficient_data with "ideal inputs failed: <type>: <msg>"."""
+    try:
+        return _clean(_inputs_block(car, ln, raw, v_i, gxt_i, code, maps, corners, L, car_class, points_at,
+                                    nearest, mask_fn, others))
+    except Exception as exc:              # never fails the ideal lap (controller ruling)
+        return _empty_block(f"ideal inputs failed: {type(exc).__name__}: {exc}")
+
+
+def _inputs_block(car, ln, raw, v_i, gxt_i, code, maps, corners, L, car_class, points_at, nearest, mask_fn,
+                  others) -> dict:
+    from .ideal_solver import unwrap_lap_dist          # local: as ideal_state does
+    ref = driven_on_line(ln, raw)
+    v_ref = np.asarray(ln["v"], float)
+    # your profile's kinematic gxt, as ideal_lap._kinematic_gxt
+    gxt_ref = (np.roll(v_ref, -1) ** 2 - v_ref ** 2) / (2 * G * float(ln["ds"])) + np.asarray(ln["grade"], float) \
+        + car.drag(v_ref)
+    rep = reproduce(car, ln, gxt_ref, maps, ref, car_class)
+    ideal = inputs_on_line(car, ln, v_i, gxt_i, code, maps, ref)
+    rms = {"brake": rep["brake_rms"], "throttle": rep["throttle_rms"], "steer": rep["steer_rms_pct_lock"]}
+    out_key = {"brake": "brk", "throttle": "thr", "steer": "steer"}
+    why, keep = {}, {}
+    for k in INPUT_KEYS:
+        if getattr(maps, k) is None or ideal[out_key[k]] is None:
+            why[k] = maps.refused.get(k) or rep["refused"].get(k) or f"no {k} map"
+        elif rep["pass"][k]:
+            keep[k] = np.asarray(ideal[out_key[k]], float)
+            continue
+        elif rep["refused"].get(k):
+            why[k] = rep["refused"][k]                  # e.g. the throttle TC-zone gate
+        else:
+            # §3.1: the map does not reproduce your lap; its map and RMS stay in the block
+            why[k] = "map does not reproduce your lap: %s RMS %.1f" % (k, rms[k])
+    brk_i, thr_i, steer_i = keep.get("brake"), keep.get("throttle"), keep.get("steer")
+    pedal = brk_i is not None or thr_i is not None
+    near = np.asarray(nearest, int)
+    pts = lambda a, nd: None if a is None else np.round(points_at(np.asarray(a, float)), nd)   # noqa: E731
+    trace = {"brk_ref": pts(ref["brk_ref"], 2), "brk_ideal": pts(brk_i, 2),
+             "thr_ref": pts(ref["thr_ref"], 2), "thr_ideal": pts(thr_i, 2),
+             "steer_ref": pts(ref["steer_ref"], 4), "steer_ideal": pts(steer_i, 4),
+             "mode_ideal": np.asarray(ideal["mode"], int)[near] if pedal else None,
+             "abs_ideal": np.asarray(ideal["abs"], bool)[near] if brk_i is not None else None,
+             "tc_ideal": np.asarray(ideal["tc"], bool)[near] if thr_i is not None else None}
+
+    # steering corrections (§2.3): this lap and the file's other qualifying laps
+    ld = np.asarray(ln["lap_dist_mono"] if ln.get("lap_dist_mono") is not None else ln["s"], float)
+    steer_you = raw.get("steer")
+    ld_you = None if raw.get("lapdist") is None else unwrap_lap_dist(raw["lapdist"])
+    lock = maps.steer.lock_p995 if maps.steer is not None else None
+    if lock is None and steer_you is not None:
+        a = np.abs(np.asarray(steer_you, float))
+        a = a[np.isfinite(a)]
+        lock = float(np.percentile(a, 99.5)) if len(a) else None
+    me = int(raw.get("n", -1))
+    rest = [o for o in (others or []) if int(getattr(o, "lap_number", -2)) != me
+            and getattr(o, "steer", None) is not None and getattr(o, "ld", None) is not None]
+    corr = {}
+    for c in corners:
+        if c.get("kind") != "corner":
+            continue
+        s0, s1 = float(c["s0"]), float(c["s1"])
+        corr[c.get("n")] = (corrections_rms(steer_you, ld_you, s0, s1, L, lock, mask_fn),
+                            [corrections_rms(o.steer, o.ld, s0, s1, L, lock, mask_fn) for o in rest])
+    rows = corner_events(ld, L, corners, ref, {"brk": brk_i, "thr": thr_i, "mode": ideal["mode"] if pedal else None},
+                         v_ref, v_i, corr, mask_fn)
+
+    if brk_i is None and thr_i is None:
+        status = "insufficient_data"        # ruling R6: the steering reference still comes if it passed
+    elif len(keep) == len(INPUT_KEYS):
+        status = "ok"
+    else:
+        status = "partial"
+    reason = None if not why else "; ".join(f"{k}: {why[k]}" for k in INPUT_KEYS if k in why)
+    reproduce_out = dict(rep)
+    reproduce_out["refused"] = why            # the reason of every input without an ideal trace
+    return {"status": status, "reason": reason,
+            "maps": {k: (None if getattr(maps, k) is None else getattr(maps, k).to_dict()) for k in INPUT_KEYS},
+            "reproduce": reproduce_out, "trace": trace, "corners": rows, "note": INPUTS_NOTE}

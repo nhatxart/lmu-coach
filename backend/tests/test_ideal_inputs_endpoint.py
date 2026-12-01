@@ -1,0 +1,306 @@
+"""Ideal inputs, phase 1-lite, Task 7: the `inputs` block of /ideal-lap
+(design 2026-11-24-ideal-inputs-1lite-design.md §5).
+
+The synthetic hilly ring is all throttle and no brake, so the REAL fit refuses
+the brake map (and the throttle map: no coast samples). Controller ruling R5:
+the schema test injects hand-set maps (ideal_inputs.fit_input_maps) so the
+block is populated on the ring; a separate test keeps the real fit path. The
+per-input refusals (no steering, brake stuck at 0, a spin) run analyse_lap on
+the ring's lap with a modified raw."""
+import copy
+import json
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from app import ideal_inputs as II
+from app import ideal_lap, main
+from app.ideal_state import GRID_HZ, lap_raw, load_reduction
+from test_ideal_endpoint import FakeStore, _get, session  # noqa: F401  (session: fixture)
+from test_ideal_solver import _car
+
+INPUTS = {"status", "reason", "maps", "reproduce", "trace", "corners", "note"}
+TRACE = {"brk_ref", "brk_ideal", "thr_ref", "thr_ideal", "steer_ref", "steer_ideal", "mode_ideal", "abs_ideal",
+         "tc_ideal"}
+NOTE = ("Ideal inputs on your own line: the brake and throttle that would drive the ideal lap's speed, from maps "
+        "fitted on your laps of this recording; steering is a reference only.")
+
+
+def CAR():
+    return _car(mu=(1.6, 1.7), power=0.6)
+
+
+def brake_never():
+    """A brake map whose brake mode never starts on the ring (it needs -gxt > 5 g):
+    ideal brake 0 everywhere = your brake, so it reproduces."""
+    return II.BrakeMap(a=1.0, e0=5.0, e1=0.0, r2=0.98, rms_pct=1.0, n=500, abs_share=[0.0] * 5, cap=90.0,
+                       scope="file")
+
+
+def throttle_flat():
+    """Coast far below, a low table: every drive point reads flat, as you drove the ring."""
+    return II.ThrottleMap(table=list(np.linspace(0.01, 0.10, 10)), coast=[-5.0, 0.0, 0.0, 0.0], lag_s=0.0,
+                          r2=0.9, rms_pct_part=5.0, n_bins=10, scope="file")
+
+
+def steer_any():
+    return II.SteerMap(a=2.0, b=1.0, c0=0.0, us=[0.01, 0.0], lock_p995=1.0, lag_s=0.0, r2_measured=0.97,
+                       r2_us=0.96, n=500, scope="file")
+
+
+def hand_maps(brake=True, throttle=True, steer=True):
+    refused = {}
+    if not brake:
+        refused["brake"] = "fewer than 200 braking samples (brk > 3 %, throttle < 5 %, ABS off, |gy| < 0.4): 0"
+    if not throttle:
+        refused["throttle"] = "throttle map: fewer than 200 coast samples (throttle < 2 %): 0"
+    if not steer:
+        refused["steer"] = "no Yaw Rate in the recording (the steering map needs Steering Pos, Yaw Rate and Slip Angle)"
+    return II.InputMaps(brake=brake_never() if brake else None, throttle=throttle_flat() if throttle else None,
+                        steer=steer_any() if steer else None, refused=refused)
+
+
+class RealReductionStore(FakeStore):
+    """FakeStore whose _reduction is a real reduction of the file (the ring)."""
+
+    def __init__(self, car, cache_dir):
+        super().__init__(car)
+        self.cache_dir = cache_dir
+
+    def _reduction(self, path):
+        return load_reduction(path, self.cache_dir)
+
+
+@pytest.fixture
+def real_store(session, monkeypatch, tmp_path):
+    st = RealReductionStore(CAR(), tmp_path / "redcache")
+    monkeypatch.setattr(main, "_ideal_store", lambda: st)
+    II._MAPS_CACHE.clear()
+    return st
+
+
+# ── the endpoint ─────────────────────────────────────────────────────────────
+
+def test_inputs_block_schema_and_lengths(session, real_store, monkeypatch):
+    seen = {}
+
+    def fake_fit(own, group, car, **kw):
+        seen["own"], seen["group"] = own, group
+        return hand_maps()
+
+    monkeypatch.setattr(II, "fit_input_maps", fake_fit)
+    d = _get(session, "ideal-lap", lap=1)
+    assert d["status"] == "ok"
+    b = d["inputs"]
+    assert set(b) == INPUTS and set(b["trace"]) == TRACE
+    assert b["note"] == NOTE
+    assert b["status"] in ("ok", "partial")
+    n = len(_get(session, "trackmap", lap=1)["driven_line"]["lap_dist"])
+    tr = b["trace"]
+    assert tr["brk_ref"] is not None and tr["thr_ref"] is not None
+    assert all(v is None or len(v) == n for v in tr.values())
+    # the hand-set pedal maps reproduce the ring (no brake, flat throttle)
+    assert tr["brk_ideal"] is not None and tr["thr_ideal"] is not None
+    assert b["reproduce"]["pass"]["brake"] and b["reproduce"]["pass"]["throttle"]
+    assert max(tr["brk_ideal"]) == 0.0 and min(tr["thr_ideal"]) > 95.0
+    assert set(b["maps"]) == {"brake", "throttle", "steer"} and b["maps"]["brake"]["a"] == 1.0
+    assert set(tr["mode_ideal"]) <= {-1, 0, 1} and all(isinstance(x, bool) for x in tr["abs_ideal"])
+    assert isinstance(b["corners"], list)
+    # the file has 3 qualifying laps: own laps, no group
+    assert len(seen["own"].laps) >= 3
+    json.dumps(d, allow_nan=False)
+
+
+def test_real_fit_on_the_ring_refuses_brake_with_a_reason(session, real_store):
+    d = _get(session, "ideal-lap", lap=1)
+    assert d["status"] == "ok"
+    b = d["inputs"]
+    assert set(b) == INPUTS
+    assert b["maps"]["brake"] is None and b["trace"]["brk_ideal"] is None
+    assert "brake" in b["reason"] and "braking samples" in b["reason"]
+    assert b["status"] in ("insufficient_data", "partial")
+    assert b["trace"]["brk_ref"] is not None
+    json.dumps(d, allow_nan=False)
+
+
+def test_refused_ideal_lap_has_inputs_none(session):
+    d = _get(session, "ideal-lap", lap=1)               # the real store: no fit on the ring
+    assert d["status"] == "insufficient_data" and "inputs" in d and d["inputs"] is None
+
+
+def test_refusal_helper_has_inputs_none():
+    assert ideal_lap._refusal("x")["inputs"] is None
+
+
+def test_fit_exception_never_fails_the_ideal_lap(session, real_store, monkeypatch):
+    def boom(*a, **kw):
+        raise ValueError("bad maps")
+    monkeypatch.setattr(II, "inputs_on_line", boom)
+    monkeypatch.setattr(II, "fit_input_maps", lambda own, group, car, **kw: hand_maps())
+    d = _get(session, "ideal-lap", lap=1)
+    assert d["status"] == "ok" and d["ideal"] is not None
+    b = d["inputs"]
+    assert set(b) == INPUTS and b["status"] == "insufficient_data"
+    assert b["reason"] == "ideal inputs failed: ValueError: bad maps"
+
+
+# ── per-input refusals on the ring's lap (analyse_lap directly) ──────────────
+
+def _ring_lap(path, n=1):
+    from app.telemetry import load_telemetry_file
+    laps = load_telemetry_file(path, grid_hz=GRID_HZ)
+    return next(l for l in laps if int(l.lap_number) == n)
+
+
+def _analyse(path, maps, mutate=None, others=None):
+    lap = _ring_lap(path)
+    raw = lap_raw(lap)
+    if mutate:
+        mutate(raw)
+    store = FakeStore(CAR())
+    car, info = store.car_for_lap(path)
+    res = ideal_lap.analyse_lap(car, copy.deepcopy(info), raw, float(lap.lap_time_s), lap_len=None,
+                                input_maps=maps, input_others=others or [], car_class="LMGT3")
+    return res["inputs"]
+
+
+def test_analyse_lap_without_maps_has_inputs_none(session):
+    lap = _ring_lap(session)
+    store = FakeStore(CAR())
+    car, info = store.car_for_lap(session)
+    res = ideal_lap.analyse_lap(car, info, lap_raw(lap), float(lap.lap_time_s))
+    assert res["inputs"] is None
+
+
+def test_v4_file_without_steering_is_partial(session):
+    def no_steer(raw):
+        raw["steer"], raw["yaw"] = None, None
+    b = _analyse(session, hand_maps(steer=False), no_steer)
+    assert b["status"] == "partial"
+    assert b["trace"]["steer_ref"] is None and b["trace"]["steer_ideal"] is None
+    assert b["trace"]["brk_ideal"] is not None and b["trace"]["thr_ideal"] is not None
+    assert b["maps"]["steer"] is None
+    assert "steer" in b["reason"] and "Yaw Rate" in b["reason"]
+    json.dumps(b, allow_nan=False)
+
+
+def test_brake_stuck_at_zero_is_refused_per_input(session):
+    b = _analyse(session, hand_maps(brake=False))
+    assert b["maps"]["brake"] is None and b["trace"]["brk_ideal"] is None and b["trace"]["abs_ideal"] is None
+    assert b["trace"]["thr_ideal"] is not None and b["trace"]["brk_ref"] is not None
+    assert b["status"] == "partial" and "braking samples" in b["reason"]
+    assert b["reproduce"]["refused"]["brake"].startswith("fewer than 200 braking samples")
+
+
+def test_neither_pedal_is_insufficient_data_but_steer_stays(session):
+    maps = hand_maps(brake=False, throttle=False)
+    b = _analyse(session, maps)
+    assert b["status"] == "insufficient_data"
+    assert b["trace"]["brk_ideal"] is None and b["trace"]["thr_ideal"] is None
+    assert b["trace"]["mode_ideal"] is None
+    assert b["maps"]["steer"] is not None                 # the steering map is still served
+
+
+def test_reproduce_failure_drops_the_trace_keeps_map_and_rms(session):
+    bad = hand_maps()
+    # a brake map that brakes everywhere the ring slows: you never braked
+    bad.brake = II.BrakeMap(a=1.0, e0=-0.5, e1=0.0, r2=0.9, rms_pct=1.0, n=500, abs_share=[0.0] * 5, cap=90.0,
+                            scope="file")
+    b = _analyse(session, bad)
+    rms = b["reproduce"]["brake_rms"]
+    assert rms is not None and rms > II.LIMITS["brake"]
+    assert b["trace"]["brk_ideal"] is None and b["maps"]["brake"] is not None
+    assert b["reproduce"]["refused"]["brake"] == "map does not reproduce your lap: brake RMS %.1f" % rms
+    assert "map does not reproduce your lap: brake" in b["reason"]
+
+
+def test_spin_lap_never_500(session):
+    """Review Focus 1: steering pinned at +-1 for 3 s on the analysed lap."""
+    def spin(raw):
+        st = np.asarray(raw["steer"], float).copy()
+        k0 = len(st) // 3
+        k1 = k0 + int(3 * GRID_HZ)
+        st[k0:k1] = np.where(np.arange(k1 - k0) % 50 < 25, 1.0, -1.0)
+        raw["steer"] = st
+    b = _analyse(session, hand_maps(), spin)
+    assert set(b) == INPUTS and b["status"] in ("ok", "partial", "insufficient_data")
+    assert not b["reason"] or not b["reason"].startswith("ideal inputs failed")
+    json.dumps(b, allow_nan=False)
+
+
+def test_json_has_no_nan(session):
+    def nan_steer(raw):
+        st = np.asarray(raw["steer"], float).copy()
+        st[100:110] = np.nan
+        raw["steer"] = st
+    b = _analyse(session, hand_maps(), nan_steer)
+    json.dumps(b, allow_nan=False)
+    assert set(b) == INPUTS
+
+
+def test_corrections_use_the_other_laps(session, tmp_path):
+    red = load_reduction(session, tmp_path / "c")
+    b = _analyse(session, hand_maps(), others=red.laps)
+    for c in b["corners"]:
+        assert set(c["corrections"]) == {"you", "laps_median", "flagged"}
+    assert any(c["corrections"]["laps_median"] is not None for c in b["corners"]) or not b["corners"]
+
+
+# ── fit_input_maps and the store ─────────────────────────────────────────────
+
+def _fake_states(n, ln0=0):
+    return [SimpleNamespace(lap_number=ln0 + i) for i in range(n)]
+
+
+def _patch_fits(monkeypatch, calls):
+    def rec(kind):
+        def f(states, *a, scope="file", **kw):
+            calls.append((kind, len(states), scope))
+            return f"refused {kind}"
+        return f
+    monkeypatch.setattr(II, "fit_brake_map", rec("brake"))
+    monkeypatch.setattr(II, "fit_throttle_map", rec("throttle"))
+    monkeypatch.setattr(II, "fit_steer_map", rec("steer"))
+
+
+def test_fit_input_maps_file_scope_with_three_laps(monkeypatch):
+    II._MAPS_CACHE.clear()
+    calls = []
+    _patch_fits(monkeypatch, calls)
+    own = SimpleNamespace(file="a.duckdb", mtime=1.0, size=10, laps=_fake_states(3))
+    other = SimpleNamespace(file="b.duckdb", mtime=1.0, size=10, laps=_fake_states(4))
+    m = II.fit_input_maps(own, [own, other], object())
+    assert {c[2] for c in calls} == {"file"} and {c[1] for c in calls} == {3}
+    assert m.brake is None and m.refused["brake"] == "refused brake"
+    # cached: a second call fits nothing
+    II.fit_input_maps(own, [own, other], object())
+    assert len(calls) == 3
+
+
+def test_fit_input_maps_group_scope_with_fewer_laps(monkeypatch):
+    II._MAPS_CACHE.clear()
+    calls = []
+    _patch_fits(monkeypatch, calls)
+    own = SimpleNamespace(file="a.duckdb", mtime=1.0, size=10, laps=_fake_states(2))
+    other = SimpleNamespace(file="b.duckdb", mtime=1.0, size=10, laps=_fake_states(4))
+    II.fit_input_maps(own, [own, other], object())
+    assert {c[2] for c in calls} == {"group"} and {c[1] for c in calls} == {6}
+
+
+def test_fit_input_maps_without_laps_refuses_every_input():
+    II._MAPS_CACHE.clear()
+    m = II.fit_input_maps(SimpleNamespace(car_model="x"), [], object())
+    assert m.brake is None and m.throttle is None and m.steer is None
+    assert set(m.refused) == {"brake", "throttle", "steer"}
+
+
+def test_group_reductions(tmp_path, monkeypatch):
+    from app.ideal_store import IdealStore, Refusal
+    st = IdealStore(tmp_path / "root", [tmp_path], reducer=lambda p: SimpleNamespace(file=p.name),
+                    indexer=lambda p: {})
+    monkeypatch.setattr(st, "group_for", lambda p: SimpleNamespace(
+        files=["a.duckdb", "b.duckdb"], paths=[str(tmp_path / "a.duckdb"), str(tmp_path / "b.duckdb")]))
+    assert [r.file for r in st.group_reductions(tmp_path / "a.duckdb")] == ["a.duckdb", "b.duckdb"]
+    monkeypatch.setattr(st, "group_for", lambda p: Refusal("no"))
+    assert st.group_reductions(tmp_path / "a.duckdb") == []
