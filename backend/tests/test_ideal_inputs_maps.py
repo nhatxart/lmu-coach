@@ -159,6 +159,37 @@ def test_abs_margin_is_plus_minus_half_the_smoothing_per_lap(file2026):
     assert np.array_equal(d["abs"] > I.ABS_OFF, np.r_[a0, np.zeros(n)] > I.ABS_OFF)   # the plain flag
 
 
+def test_abs_margin_flags_a_short_abs_blip(file2026):
+    """Ruling R29: one 50 Hz ABS sample, smoothed 0.1 s by lap_state, reads 0.2
+    (< ABS_OFF). Any ABS (> 0) counts for the fit margin, so the blip's smoothed
+    spread plus +-ABS_MARGIN_N is flagged, and the brake fit drops those samples
+    (0.5 g of extra decel on them does not move the map)."""
+    car, _, states = file2026
+    sw = brake_sweep_raw(car, None, noise=False, lap_no=50, repeats=1)
+    n = len(sw["v"])
+    brk = np.asarray(sw["brk"], float)
+    k = int(np.flatnonzero(brk >= 50.0)[20])                       # inside a braking run
+    raw_abs = np.zeros(n)
+    raw_abs[k] = 1.0
+    st = lap_state(dict(sw, abs=raw_abs))
+    assert 0 < st.abs.max() < I.ABS_OFF                            # the smoothed blip hides under 0.5
+    h, w = 5 // 2, I.ABS_MARGIN_N
+    near = I._abs_near(st.abs, w)
+    assert near[k - h - w:k + h + w + 1].all()
+    assert not near[k - h - w - 1] and not near[k + h + w + 1] and int(near.sum()) == 2 * (h + w) + 1
+    base = _coefs(I.fit_brake_map(states + [st], car))
+    gx = np.asarray(sw["gx"], float).copy()
+    gx[k - 2:k + 3] -= 0.5            # raw; the 0.2 s smoothing spreads it to k-6..k+7, inside the window
+    with_bad = _coefs(I.fit_brake_map(states + [lap_state(dict(sw, gx=gx, abs=raw_abs))], car))
+    assert with_bad == pytest.approx(base, rel=1e-9, abs=1e-12)
+
+
+def test_abs_near_keeps_the_length_of_a_short_lap():
+    a = np.array([0.0, 1.0, 0.0, 0.0, 0.0])            # shorter than 2 * ABS_MARGIN_N + 1
+    got = I._abs_near(a, I.ABS_MARGIN_N)
+    assert len(got) == 5 and got.all()
+
+
 def _sweep_with_abs_episodes(car):
     """The noise-free brake sweep with an ABS episode inside every run at 75 %
     pedal or more: 15 samples where the driver presses 100 % (flag on) while the
@@ -187,13 +218,15 @@ def test_abs_margin_unbiases_the_brake_slope(file2026, monkeypatch):
     the samples next to an ABS episode (smoothed ABS-time pedal, unflagged) stay
     out and the slope a is the truth; without it (margin 0, the old per-sample
     flag) they flatten a. Measured: 1.8001 with the margin, 1.7842 without
-    (true 1.80): the separation is >= 0.5 % against <= 0.1 %."""
+    (true 1.80): the separation is >= 0.5 % against <= 0.1 %. Since R29 the
+    margin counts any ABS > 0, so "without" is the old flag stubbed in
+    (per sample, >= ABS_OFF); margin 0 alone now reads 1.7944."""
     car, _, _ = file2026
     st = _sweep_with_abs_episodes(car)
     a_true = TRUE_INPUTS["brake"]["a"]
     bm = I.fit_brake_map([st], car)
     assert not isinstance(bm, str), bm
-    monkeypatch.setattr(I, "ABS_MARGIN_N", 0)
+    monkeypatch.setattr(I, "_abs_near", lambda a, w: np.asarray(a, float) >= I.ABS_OFF)
     plain = I.fit_brake_map([st], car)
     print(f"\nabs margin: a {bm.a:.4f} | no margin: a {plain.a:.4f} (true {a_true})")
     assert bm.a == pytest.approx(a_true, rel=0.001)

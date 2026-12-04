@@ -9,8 +9,9 @@ rows and the /ideal-lap `inputs` block (§5, inputs_block), see their sections b
 gxt = gx + grade + drag(v), the tyre-side longitudinal g the solver uses.
 Fitted by least squares on the 0.2 s smoothed pedal, on samples with
 brk > 3 %, throttle < 5 %, ABS off and |gy| < 0.4, lag 0 (measured: none at
-50 Hz with 0.2 s smoothing). "ABS off" = no ABS sample within
-+-ABS_MARGIN_N samples of the same lap (task 9, see _abs_near).
+50 Hz with 0.2 s smoothing). "ABS off" = no ABS sample (any ABS > 0 of the
+0.1 s smoothed flag, so short blips count) within +-ABS_MARGIN_N samples of
+the same lap (task 9, ruling R29, see _abs_near).
 """
 from __future__ import annotations
 
@@ -72,12 +73,21 @@ def _cat(states: list[State], f) -> np.ndarray:
 
 
 def _abs_near(a, w: int) -> np.ndarray:
-    """True where an ABS sample (>= ABS_OFF) of THIS array lies within +-w samples.
-    Called per lap, so a window never reaches across a lap boundary."""
-    on = np.asarray(a, float) >= ABS_OFF
+    """True where an ABS sample (any ABS: > 0) of THIS array lies within +-w samples.
+    Called per lap, so a window never reaches across a lap boundary.
+
+    PREVIOUSLY an ABS sample was >= ABS_OFF. State.abs is the recorded flag
+    smoothed over 0.1 s (lap_state), so a short ABS blip (one 50 Hz sample reads
+    0.2) stayed under 0.5 and was neither flagged nor margined; the owner
+    measured such blips on Barcelona 10-26 b (ruling R29). Fix: any ABS > 0
+    counts here. abs_share keeps the plain >= ABS_OFF flag.
+    PREVIOUSLY np.convolve(mode="same") returned max(len(a), 2w+1) samples, so a
+    lap shorter than 2w+1 came back too long. Fix: the "full" convolution sliced
+    to exactly len(a), centred."""
+    on = np.asarray(a, float) > 0
     if w <= 0 or not on.any():
         return on
-    return np.convolve(on.astype(float), np.ones(2 * w + 1), mode="same") > 0.5
+    return np.convolve(on.astype(float), np.ones(2 * w + 1), mode="full")[w:w + len(on)] > 0.5
 
 
 def _brake_arrays(states: list[State], car) -> dict:
@@ -97,7 +107,8 @@ def _brake_mask(d: dict) -> np.ndarray:
     # so the unflagged samples next to an ABS event still carry ABS-time pedal
     # against a decel the tyre limits; they flattened a by 5-13 % on GT3 files
     # (gate investigation finding 3, as ruling R17 for TC). Fix: no ABS sample
-    # within +-ABS_MARGIN_N samples (the smoothing window) of the same lap.
+    # within +-ABS_MARGIN_N samples (the smoothing window) of the same lap, where
+    # any ABS > 0 counts: the 0.1 s smoothed flag hides short blips under 0.5 (R29).
     return (d["brk"] > BRK_ON) & (d["thr"] < THR_OFF) & ~d["abs_near"] & (np.abs(d["gy"]) < GY_STRAIGHT)
 
 
