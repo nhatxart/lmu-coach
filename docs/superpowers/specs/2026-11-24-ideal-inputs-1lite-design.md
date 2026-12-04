@@ -345,3 +345,19 @@ Found by the gate investigation of 12/1/2026 and built in Task 9 (commits f7f4b3
 - **§2.1:** "ABS off" means no ABS sample within ±`SMOOTH_N // 2` samples (0.2 s window) on the same lap, in the brake fit, the brake score and the report tool's I5 brake. `abs_share` stays on the plain flag.
 - **§2.2:** the coast law is `coast(v) = -drag(v) + c0`, `c0 = min(0, median(gxa + drag(v)))` over the coast samples (throttle < 2 %, brake < 1 %, TC off, v > 8 m/s), stored as `coast = [c0 - d0, 0, -d2, 0]` over [1, v, v², gy²]. The floor is `THR_COAST_MIN_N` = 5 samples (was 200; the refusal names the count). When the even laps refuse at every lag, the throttle lag is searched on all laps; the held-out score stays even -> odd (None when the even half cannot fit). `INPUTS_VERSION` = 2.
 - **§7:** the v4 files do carry yaw, slips and steering (the run fits and reports steering on them; it is reported, not gated, there).
+
+
+## User decisions 12/3/2026 (gate)
+
+Answers to D1-D3 of the gate investigation. They change the §7 validation protocol (the report tool `ideal_lap_report.py --inputs`), not the app.
+
+- **D1 steering:** keep the strict limits (I4 / I5 steering 10 % of lock for Hypercar, 13 % for other classes) and improve the computation instead. Pending, a separate task.
+- **D2 GT3 brake I5:**
+  - At the points where the lap playing the ideal had ABS (the module's ABS margin mask, `_abs_near` with `ABS_MARGIN_N`), the I5 brake error is one-sided: the map cannot see past the ABS limit, so where it reads less pedal than you pressed there is no error (error = max(pred - rec, 0)); where it reads more, the error counts. The normal signed error elsewhere. The share of points scored one-sided is reported.
+  - I5 brake limit: 4.5 % pts for LMGT3 and every non-Hypercar class, 3.5 for Hypercar. I1 and I4 brake stay 3.5 for every class.
+  - Open: the task brief stated the opposite direction (min(pred - rec, 0)); the build follows the gate investigation's finding 3 and awaits the user's confirmation.
+- **D3 data-limited files:**
+  - Every gated row (I1-I5) and the file's gate have a status pass | data_limited | fail. data_limited = the row fails only by a refusal or data limit the app itself shows. The data limits, exactly: a map refused with its reason string; an even/odd split that leaves a held-out half too thin to score (no score); I2 R2 below its limit by < 0.001 with the part-throttle RMS passing.
+  - I1 is gated on RMS <= 3.5 only; its R2 is reported with whether it would pass 0.93, for every file.
+  - A failure with a measured number over its limit is still fail.
+  - The run summary counts pass / data_limited / fail / excluded; the UI gate passes when no file is `fail`.

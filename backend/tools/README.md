@@ -179,11 +179,11 @@ cd backend\tools
 .\IDEAL_INPUTS_RUN_ALL.ps1 -SessionsDir D:\lmu\sessions -Only Ferrari
 ```
 
-- **I1-I3:** the held-out scores of the maps the app serves (brake R2 and RMS, throttle R2 and part-throttle RMS, steering R2 with the measured slip angles).
+- **I1-I3:** the held-out scores of the maps the app serves (brake RMS, gated, with R2 reported; throttle R2 and part-throttle RMS; steering R2 with the measured slip angles).
 - **I4:** "reproduce your lap" on each test lap, per input, as the app checks it on every request. The same with the even-lap maps is printed below it (report only).
-- **I5:** "another lap": predict one test lap's inputs from another's, over all pairs (brake and steering absolute, throttle as a difference), RMS where the two laps differ by more than 2 km/h.
+- **I5:** "another lap": predict one test lap's inputs from another's, over all pairs (brake and steering absolute, throttle as a difference), RMS where the two laps differ by more than 2 km/h. Brake limit 3.5 for Hypercar, 4.5 for other classes; at the other lap's ABS points a map pedal below yours is not counted (the share is printed).
 - **I6-I8** (report only): spread of the ideal's brake point and throttle pick-up per corner over the test laps, plausibility violations, run time added to `/ideal-lap`.
-- `INPUTS GATE` is I1-I5. Steering is gated only for files from the HF1 recorder; older files are gated on brake and throttle.
+- `INPUTS GATE` is I1-I5: PASS, DATA_LIMITED (fails only by a refusal or data limit the app shows, reasons listed) or FAIL. Steering is gated only for files from the HF1 recorder; older files are gated on brake and throttle. `IDEAL_INPUTS_RUN_ALL.ps1` ends with `INPUTS SUMMARY` (pass / data_limited / fail / excluded); the UI gate passes with no FAIL.
 - `PROBE` prints the even-lap maps in the form of the design's probes (section 1), to compare with its tables.
 - A file with fewer than 3 qualifying laps is reported as excluded. A whole run takes about 5 minutes.
 

@@ -33,12 +33,19 @@ Prints one line per test lap with the §9 metrics, then the pair's summary:
 
 --inputs (ideal inputs, design 2026-11-24-ideal-inputs-1lite §7; --holdout odd): maps per FILE,
 fitted on its even laps (held out) and on all laps (as the app); test laps = its odd laps.
-  I1 brake map held out: R2 >= 0.93, RMS <= 3.5 % pts   I2 throttle: gxa R2 >= 0.90, part RMS <= 10
+  I1 brake map held out: gated on RMS <= 3.5 % pts; R2 (>= 0.93) reported, not gated (user D3)
+  I2 throttle: gxa R2 >= 0.90, part RMS <= 10
   I3 steering (measured slips) held-out R2 >= 0.95 at the gate lag (the served map has its own lag)
   I4 reproduce your lap (§3.1) per test lap
   I5 another lap (inp_p3 method): brake absolute, throttle delta, steering absolute, RMS where
-     the laps differ by > 2 km/h <= 3.5 / 14 / 10 (Hypercar) or 13 % of lock. The brake map is
-     the app's fit, so it leaves out samples within +-SMOOTH_N // 2 of ABS (task 9).
+     the laps differ by > 2 km/h <= brake 3.5 (Hypercar) / 4.5 (other classes, user D2), throttle
+     14, steering 10 (Hypercar) or 13 % of lock. The brake map is the app's fit, so it leaves out
+     samples within +-SMOOTH_N // 2 of ABS (task 9); at the target lap's ABS points (the same
+     margin mask) the brake error is one-sided (user D2, see _brake_error).
+  Each gated row has a status pass | data_limited | fail (user D3): data_limited = it fails only
+  by a refusal or data limit the app itself shows (see _map_rows); a measured number over its
+  limit is fail. The file's gate status is the worst; the UI gate counts only `fail`.
+--summary JSON... : counts pass / data_limited / fail / excluded over --json outputs, and the verdict.
   I6 spread of the ideal's brake point / throttle pick-up per corner (median <= 6 m / 0.15 s)
   I7 plausibility violations (0)   I8 run time added (<= 0.5 s)   I6-I8 report only.
   PROBE the even-lap maps in the probes' form (spec §1.1-§1.3). < 3 qualifying laps: excluded.
@@ -213,12 +220,31 @@ def v6b(fit_reds: list, car_class: str, lm, raw_line: dict) -> dict:
 # fitted on all its laps are what the app serves (I1-I3 read their stored
 # held-out scores, which are even -> odd too, and I8 times that fit).
 
+# User decisions 12/3/2026 (gate): I1 is gated on RMS only, its R2 (0.93) is reported (D3);
+# the I5 brake limit is 4.5 % pts for every class but Hypercar, 3.5 for Hypercar (D2). I1 and
+# I4 brake stay 3.5 for every class. PREVIOUSLY I1 gated R2 and RMS, and I5 brake was 3.5 for all.
 I_LIMITS = {"i1": {"r2": 0.93, "rms": 3.5}, "i2": {"r2": 0.90, "rms": 10.0}, "i3": {"r2": 0.95},
-            "i5": {"brake": 3.5, "throttle": 14.0, "steer_hypercar": 10.0, "steer_other": 13.0},
+            "i5": {"brake_hypercar": 3.5, "brake_other": 4.5, "throttle": 14.0,
+                   "steer_hypercar": 10.0, "steer_other": 13.0},
             "i6": {"brake_m": 6.0, "throttle_s": 0.15}, "i7": {"violations": 0}, "i8": {"s": 0.5}}
 I_GATED = ["i1", "i2", "i3", "i4", "i5"]
 DIFFER_MS = 2 / 3.6               # inp_p3: points where the two laps differ by > 2 km/h
 CORNER_MATCH_M = 50.0             # I6: one corner on two laps = window starts within 50 m
+I2_R2_SLACK = 0.001               # D3: I2 R2 below 0.90 by less than this, part RMS passing = data limit
+THIN_HALF = "held-out half too thin to score (no score)"
+
+
+def _i5_limits(car_class: str) -> dict:
+    """I5 limits of a class (D2): brake and steering differ for Hypercar."""
+    hc = car_class == "Hypercar"
+    i5 = I_LIMITS["i5"]
+    return {"brake": i5["brake_hypercar"] if hc else i5["brake_other"], "throttle": i5["throttle"],
+            "steer": i5["steer_hypercar"] if hc else i5["steer_other"]}
+
+
+def _status(passed: bool, limits: list) -> str:
+    """D3: pass, else data_limited when every reason it fails is a data limit, else fail."""
+    return "pass" if passed else ("data_limited" if limits else "fail")
 
 
 def fit_maps(states: list, car):
@@ -261,21 +287,45 @@ def _steer_r2_from_reason(reason: str | None):
 
 def _map_rows(maps_app, has_steer: bool) -> dict:
     """I1-I3: the app maps' held-out scores (fit even laps, score odd ones)."""
+    # D3 (user 12/3/2026): every row has `status` pass | data_limited | fail and `data_limits`
+    # (the reasons). Data limits, exactly: a map refused with its reason string (the app shows
+    # it); no score because the held-out half is too thin; I2 R2 below 0.90 by < I2_R2_SLACK with
+    # the part RMS passing. A measured number over its limit is fail.
     b, t, s = maps_app.brake, maps_app.throttle, maps_app.steer
     i1 = {"threshold": I_LIMITS["i1"], "r2": None if b is None else b.r2, "rms": None if b is None else b.rms_pct,
-          "reason": maps_app.refused.get("brake")}
-    i1["pass"] = bool(i1["r2"] is not None and i1["rms"] is not None and i1["r2"] >= I_LIMITS["i1"]["r2"]
-                      and i1["rms"] <= I_LIMITS["i1"]["rms"])
+          "reason": maps_app.refused.get("brake"), "gated_on": "rms"}
+    # D3: gated on RMS only; R2 reported with whether it would pass (Imola 12/3: R2 0.928 with
+    # RMS 3.20, a narrower spread of y, not a worse map). PREVIOUSLY R2 and RMS were gated.
+    i1["r2_would_pass"] = bool(i1["r2"] is not None and i1["r2"] >= I_LIMITS["i1"]["r2"])
+    i1["pass"] = bool(i1["rms"] is not None and i1["rms"] <= I_LIMITS["i1"]["rms"])
+    lim1 = [] if i1["pass"] or i1["rms"] is not None else [i1["reason"] or "I1: " + THIN_HALF]
+    i1["data_limits"], i1["status"] = lim1, _status(i1["pass"], lim1)
+
     i2 = {"threshold": I_LIMITS["i2"], "r2": None if t is None else t.r2,
           "rms_part": None if t is None else t.rms_pct_part, "reason": maps_app.refused.get("throttle")}
     i2["pass"] = bool(i2["r2"] is not None and i2["rms_part"] is not None and i2["r2"] >= I_LIMITS["i2"]["r2"]
                       and i2["rms_part"] <= I_LIMITS["i2"]["rms"])
+    lim2 = []
+    if not i2["pass"]:
+        if i2["r2"] is None or i2["rms_part"] is None:
+            lim2 = [i2["reason"] or "I2: " + THIN_HALF]
+        elif (i2["rms_part"] <= I_LIMITS["i2"]["rms"]
+              and I_LIMITS["i2"]["r2"] - i2["r2"] < I2_R2_SLACK):
+            lim2 = [f"I2 R2 {i2['r2']:.4f} below {I_LIMITS['i2']['r2']} by < {I2_R2_SLACK} with part RMS "
+                    f"{i2['rms_part']:.1f} passing"]
+    i2["data_limits"], i2["status"] = lim2, _status(i2["pass"], lim2)
+
     r2 = s.r2_measured if s is not None else _steer_r2_from_reason(maps_app.refused.get("steer"))
     i3 = {"threshold": I_LIMITS["i3"], "applies": has_steer, "r2_measured": r2,
           "r2_us": None if s is None else s.r2_us, "reason": maps_app.refused.get("steer"),
           # task 9: r2_measured is scored at the gate lag, the served map at its own lag
           "gate_lag_s": None if s is None else s.gate_lag_s, "lag_s": None if s is None else s.lag_s}
     i3["pass"] = bool(has_steer and r2 is not None and r2 >= I_LIMITS["i3"]["r2"])
+    # A steering map below R2 0.95 is always refused, so a refused steering map (its reason
+    # names the R2) is data_limited as the brief lists it (RA 10/27's thin even half).
+    lim3 = [] if i3["pass"] or not has_steer else ([i3["reason"]] if i3["reason"] else
+                                                   ([] if r2 is not None else ["I3: " + THIN_HALF]))
+    i3["data_limits"], i3["status"] = lim3, _status(i3["pass"], lim3)
     return {"i1": i1, "i2": i2, "i3": i3}
 
 
@@ -299,9 +349,53 @@ def _i4(laps: list, car_class: str, has_steer: bool) -> dict:
         if k == "throttle":
             row["excluded_share"] = [((lp["inputs"] or {}).get("reproduce") or {}).get("throttle_excluded_share")
                                      for lp in laps]
+        # D3: a lap with no number but a reason is a refusal the app shows (data limit);
+        # a lap with a number over the limit, or no number and no reason, is fail
+        bad = [p for p in per if not p["pass"]]
+        lim = ([f"I4 {k}: {p['reason']}" for p in bad]
+               if bad and all(p["rms"] is None and p["reason"] for p in bad) else [])
+        row["data_limits"], row["status"] = lim, _status(row["pass"], lim)
         out[k] = row
     out["pass"] = all(out[k]["pass"] for k in ("brake", "throttle")) and (out["steer"]["pass"] or not has_steer)
+    _row_status(out, ("brake", "throttle", "steer") if has_steer else ("brake", "throttle"))
     return out
+
+
+def _row_status(out: dict, keys) -> None:
+    """I4 / I5 row status from its inputs `keys` (D3): fail if any input fails on a
+    number, else data_limited if any is data-limited, else pass."""
+    sts = [out[k]["status"] for k in keys]
+    out["status"] = "fail" if "fail" in sts else ("data_limited" if "data_limited" in sts else "pass")
+    out["data_limits"] = [x for k in keys for x in out[k]["data_limits"]]
+    out["pass"] = out["status"] == "pass"
+
+
+def _abs_points(a) -> np.ndarray:
+    """D2: the ABS points of one lap, the module's margin mask (any ABS > 0 within
+    +-ABS_MARGIN_N samples of the same lap, as the brake map's fit mask)."""
+    from app import ideal_inputs as II
+    return II._abs_near(a, II.ABS_MARGIN_N).astype(bool)
+
+
+# D2 (user 12/3/2026), direction: at the tyre limit any pedal above the limit pedal gives the
+# same decel, so where the lap playing the ideal had ABS, the map (decel -> pedal) reads the
+# LIMIT pedal and cannot see how far past it you pressed: a map pedal BELOW your recorded one is
+# no error there, a map pedal ABOVE it still counts (gate investigation finding 3: "an error
+# counts only where the map's pedal is ABOVE yours"; the ABS-near bias was -3 to -6 pts).
+# NOTE the task brief worded it the other way round (min(pred - rec, 0)); see task-10-report.
+def _brake_error(pred, rec, on_abs) -> tuple:
+    """(error, one_sided mask): pred - rec, one-sided max(pred - rec, 0) at ABS points."""
+    e = np.asarray(pred, float) - np.asarray(rec, float)
+    on_abs = np.asarray(on_abs, bool)
+    return np.where(on_abs, np.maximum(e, 0.0), e), on_abs
+
+
+def _i5_input_status(k: str, r: dict, lims: dict, refused: dict) -> dict:
+    """D3 status of one I5 input: pass on its limit; no score with the map refused =
+    data_limited (the reason); a number over the limit (or no score unexplained) = fail."""
+    passed = bool(r["rms_differ"] is not None and r["rms_differ"] <= lims[k])
+    lim = [] if passed or r["rms_differ"] is not None or not refused.get(k) else [f"I5 {k}: {refused[k]}"]
+    return {"pass": passed, "data_limits": lim, "status": _status(passed, lim)}
 
 
 def _rms(x) -> float | None:
@@ -333,6 +427,7 @@ def _another_lap_arrays(car, maps, s) -> dict:
         d["p_thr"] = None
     d["p_steer"] = (maps.steer.steer(s.yaw / np.maximum(v, 5.0), gy)
                     if maps.steer is not None and s.yaw is not None else None)
+    d["abs_pts"] = _abs_points(s.abs).astype(float)                    # D2: one-sided brake points
     if s.ld is not None:
         ld = np.asarray(s.ld, float)[:n]
         ld = np.concatenate([ld, ld[-1] + np.cumsum(v[len(ld):]) / GRID_HZ]) if len(ld) < n else ld
@@ -349,10 +444,11 @@ def another_lap(car, maps, test_states: list, car_class: str, has_steer: bool) -
     the map difference where both points are in the same mode, else absolute),
     steering ABSOLUTE in % of lock. RMS over the lap and where the two laps
     differ by > 2 km/h (the gated number); "same as your lap" for context."""
-    lim_s = I_LIMITS["i5"]["steer_hypercar"] if car_class == "Hypercar" else I_LIMITS["i5"]["steer_other"]
+    lims = _i5_limits(car_class)
     L = [_another_lap_arrays(car, maps, s) for s in test_states]
     lock = maps.steer.lock_p995 if maps.steer is not None else None
     acc = {k: {"pred": [], "pred_d": [], "none": [], "none_d": []} for k in ("brake", "throttle", "steer")}
+    one = {"all": [], "d": []}                         # D2: brake points scored one-sided
     pairs = 0
     for i in range(len(L)):
         for j in range(len(L)):
@@ -378,21 +474,30 @@ def another_lap(car, maps, test_states: list, car_class: str, has_steer: bool) -
                     pred = pb
                 sc = 100.0 / lock if k == "steer" else 1.0
                 e, e0 = sc * (pred - yb), sc * (ya - yb)
+                if k == "brake":
+                    # D2: lap j (B) plays the ideal; at its ABS points (margin mask, taken
+                    # on the grid from the nearest sample) the error is one-sided. The
+                    # "same as your lap" context (e0) stays the plain signed error.
+                    e, os_ = _brake_error(pred, yb, on(B, B["abs_pts"]) >= 0.5)
+                    one["all"].append(os_)
+                    one["d"].append(os_[diff])
                 acc[k]["pred"].append(e)
                 acc[k]["pred_d"].append(e[diff])
                 acc[k]["none"].append(e0)
                 acc[k]["none_d"].append(e0[diff])
-    out = {"threshold": {"brake": I_LIMITS["i5"]["brake"], "throttle": I_LIMITS["i5"]["throttle"], "steer": lim_s},
-           "pairs": pairs, "method": {"brake": "absolute", "throttle": "delta", "steer": "absolute"}}
-    lims = {"brake": I_LIMITS["i5"]["brake"], "throttle": I_LIMITS["i5"]["throttle"], "steer": lim_s}
+    out = {"threshold": dict(lims), "pairs": pairs,
+           "method": {"brake": "absolute, one-sided at ABS points (D2)", "throttle": "delta", "steer": "absolute"}}
     for k in ("brake", "throttle", "steer"):
         cat = lambda key: np.concatenate(acc[k][key]) if acc[k][key] else np.zeros(0)   # noqa: E731
         r = {"applies": has_steer if k == "steer" else True, "rms_lap": _rms(cat("pred")),
          "reason": None if pairs else "fewer than 2 test laps: no pair to score",
              "rms_differ": _rms(cat("pred_d")), "same_lap": _rms(cat("none")), "same_differ": _rms(cat("none_d"))}
-        r["pass"] = bool(r["rms_differ"] is not None and r["rms_differ"] <= lims[k])
+        if k == "brake":                           # D2: the share of points scored one-sided
+            share = lambda xs: float(np.concatenate(xs).mean()) if xs and sum(map(len, xs)) else None  # noqa: E731
+            r["one_sided_share"], r["one_sided_share_differ"] = share(one["all"]), share(one["d"])
+        r.update(_i5_input_status(k, r, lims, maps.refused or {}))
         out[k] = r
-    out["pass"] = out["brake"]["pass"] and out["throttle"]["pass"] and (out["steer"]["pass"] or not has_steer)
+    _row_status(out, ("brake", "throttle", "steer") if has_steer else ("brake", "throttle"))
     # Fewer than 2 test laps: no pair to score, so I5 is excluded (not gated), not failed
     out["excluded"] = None if pairs else "no pair: fewer than 2 test laps"
     return out
@@ -534,14 +639,42 @@ def inputs_rows(car, car_class: str, maps_fit, maps_app, test_states: list, laps
     gate_steer = has_steer and steer_gated
     if not gate_steer:                    # the gate's view: brake and throttle only
         for k in ("i4", "i5"):
-            out[k]["pass"] = out[k]["brake"]["pass"] and out[k]["throttle"]["pass"]
-    skip = set() if gate_steer else {"i3"}
-    if out["i5"]["excluded"]:
-        skip.add("i5")
-    failed = [k for k in I_GATED if k not in skip and not out[k]["pass"]]
-    out["gate"] = {"gated": list(I_GATED), "has_steering": has_steer, "steer_gated": gate_steer,
-                   "not_gated": sorted(skip), "pass": not failed, "failed": failed}
+            _row_status(out[k], ("brake", "throttle"))
+    out["gate"] = _gate(out, gate_steer, has_steer)
     return out
+
+
+def _gate(out: dict, gate_steer: bool, has_steer: bool) -> dict:
+    """The file's inputs gate over I1-I5 (D3): status pass | data_limited | fail.
+    data_limited = every failing row fails only by data limits (listed per row); the
+    UI gate counts only `fail`. `failed` = the rows with status fail (PREVIOUSLY every
+    row that did not pass); `data_limited` = [{row, reasons}]."""
+    skip = set() if gate_steer else {"i3"}
+    if out["i5"].get("excluded"):
+        skip.add("i5")
+    rows = [k for k in I_GATED if k not in skip]
+    failed = [k for k in rows if out[k]["status"] == "fail"]
+    limited = [{"row": k, "reasons": out[k]["data_limits"]} for k in rows if out[k]["status"] == "data_limited"]
+    status = "fail" if failed else ("data_limited" if limited else "pass")
+    return {"gated": list(I_GATED), "has_steering": has_steer, "steer_gated": gate_steer,
+            "not_gated": sorted(skip), "status": status, "pass": status == "pass",
+            "counts_against_ui": status == "fail", "failed": failed, "data_limited": limited}
+
+
+def summarize_inputs(results: list) -> dict:
+    """D3 run summary over the --json outputs of an --inputs run (None = no output):
+    counts pass / data_limited / fail / excluded (/ no_result), UI-gate verdict = no fail."""
+    counts = {"pass": 0, "data_limited": 0, "fail": 0, "excluded": 0, "no_result": 0}
+    for r in results:
+        inp = (r or {}).get("inputs")
+        if not inp:
+            counts["no_result"] += 1
+        elif inp.get("excluded") or "gate" not in inp:
+            counts["excluded"] += 1
+        else:                                 # a JSON from before D3 has no status: its pass bool
+            g = inp["gate"]
+            counts[g.get("status") or ("pass" if g.get("pass") else "fail")] += 1
+    return {"counts": counts, "ui_gate_pass": counts["fail"] == 0}
 
 
 def probe_block(maps_fit, even_states: list, odd_states: list, car) -> dict:
@@ -594,7 +727,8 @@ def _fmt(x, f="%.2f"):
 def print_inputs(out: dict) -> None:
     ok = lambda r: "pass" if r["pass"] else "FAIL"                     # noqa: E731
     i1, i2, i3, i4, i5, i6, i7, i8 = (out[f"i{k}"] for k in range(1, 9))
-    print(f"  I1 brake R2 {_fmt(i1['r2'], '%.3f')} RMS {_fmt(i1['rms'])} {ok(i1)}"
+    print(f"  I1 brake RMS {_fmt(i1['rms'])} {ok(i1)} (R2 {_fmt(i1['r2'], '%.3f')}"
+          f" {'>=' if i1.get('r2_would_pass') else '<'} 0.93, reported, not gated)"
           + (f" ({i1['reason']})" if i1["reason"] else "")
           + f" | I2 throttle R2 {_fmt(i2['r2'], '%.3f')} RMS part {_fmt(i2['rms_part'], '%.1f')} {ok(i2)}"
           + (f" ({i2['reason']})" if i2["reason"] else "")
@@ -617,22 +751,28 @@ def print_inputs(out: dict) -> None:
     else:
         print(f"  I5 another lap ({i5['pairs']} pairs) " + " | ".join(
             f"{k} {_fmt(i5[k]['rms_differ'], '%.1f')} (lap {_fmt(i5[k]['rms_lap'], '%.1f')}, same {_fmt(i5[k]['same_differ'], '%.1f')})"
-            f" {ok(i5[k]) if i5[k]['applies'] else 'n/a'}" for k in ("brake", "throttle", "steer")))
+            f" {ok(i5[k]) if i5[k]['applies'] else 'n/a'}" for k in ("brake", "throttle", "steer"))
+              + f" | brake <= {i5['threshold']['brake']}, one-sided at ABS "
+              + f"{_fmt(i5['brake'].get('one_sided_share_differ'), '%.2f')} of the differ points")
     print(f"  I6 median spread brake {_fmt(i6['median_brake_m'], '%.1f')} m throttle {_fmt(i6['median_throttle_s'])} s"
           f" {ok(i6)} | I7 violations {i7['violations']} (cap {i7['brake_over_cap']}, thr {i7['throttle_out_of_range']},"
           f" brake point {i7['brake_point_before_yours']} of {i7['ideal_brakes_earlier_any']} earlier) {ok(i7)}"
           f" | I8 fit {i8['fit_s']:.2f} s + block {_fmt(max(i8['block_s']) if i8['block_s'] else None)} s {ok(i8)}"
           " (I6-I8 report only)")
     g = out["gate"]
-    print(f"  INPUTS GATE {'PASS' if g['pass'] else 'FAIL ' + ','.join(g['failed'])}"
-          f" (steering {'gated' if g['steer_gated'] else 'reported only' if g['has_steering'] else 'none'})")
+    word = {"pass": "PASS", "data_limited": "DATA_LIMITED", "fail": "FAIL " + ",".join(g["failed"])}[g["status"]]
+    print(f"  INPUTS GATE {word}"
+          f" (steering {'gated' if g['steer_gated'] else 'reported only' if g['has_steering'] else 'none'})"
+          + "".join(f" [{d['row']}: {'; '.join(d['reasons'])}]" for d in g["data_limited"]))
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--sessions-dir", type=Path, default=REPO / "data" / "sessions")
-    ap.add_argument("--fit", required=True, help="comma-separated files (name, glob or unique substring)")
-    ap.add_argument("--sim", required=True, help="the test file")
+    ap.add_argument("--fit", help="comma-separated files (name, glob or unique substring)")
+    ap.add_argument("--sim", help="the test file")
+    ap.add_argument("--summary", nargs="+", type=Path, metavar="JSON",
+                    help="only print the --inputs run summary (D3) over these --json outputs (a missing file = no result)")
     ap.add_argument("--holdout", choices=("odd", "file"))
     ap.add_argument("--laps", type=int, default=3)
     ap.add_argument("--levels", action="store_true", help="print gain_min / gain / gain_max (default: gain only)")
@@ -643,6 +783,16 @@ def main() -> int:
     ap.add_argument("--inputs", action="store_true",
                     help="ideal inputs rows I1-I8 (design 2026-11-24 §7); needs --holdout odd")
     a = ap.parse_args()
+    if a.summary:
+        res = [json.loads(p.read_text(encoding="utf-8")) if p.is_file() else None for p in a.summary]
+        s = summarize_inputs(res)
+        c = s["counts"]
+        print(f"INPUTS SUMMARY pass {c['pass']} | data_limited {c['data_limited']} | fail {c['fail']} | "
+              f"excluded {c['excluded']}" + (f" | no result {c['no_result']}" if c["no_result"] else "")
+              + f" | UI gate {'PASS' if s['ui_gate_pass'] else 'FAIL'} (no fail)")
+        return 0
+    if not a.fit or not a.sim:
+        ap.error("--fit and --sim are required (or --summary)")
     if not os.environ.get("TRACK_REFERENCE_DIR") and (REPO / "data" / "track_reference").exists():
         os.environ["TRACK_REFERENCE_DIR"] = str(REPO / "data" / "track_reference")
 

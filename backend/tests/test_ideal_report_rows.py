@@ -130,6 +130,177 @@ def test_v2_statistic_is_the_075_quantile():
     assert R._stat(np.zeros(0))["shift"] is None
 
 
+# ── User decisions 12/3/2026 (gate): D2 one-sided ABS + GT3 brake I5 limit, D3 data limits ──
+
+def test_i5_brake_error_is_one_sided_at_abs_points():
+    """D2: where the lap playing the ideal had ABS (margin mask), the map cannot see
+    past the tyre limit: a map pedal BELOW your recorded one is no error there (any
+    pedal above the limit pedal gives the same decel), one ABOVE it still counts.
+    Elsewhere the normal signed error."""
+    pred = np.array([50.0, 50.0, 50.0, 50.0])
+    rec = np.array([60.0, 40.0, 60.0, 40.0])
+    on_abs = np.array([True, True, False, False])
+    e, one = R._brake_error(pred, rec, on_abs)
+    assert e.tolist() == [0.0, 10.0, -10.0, 10.0]
+    assert one.tolist() == [True, True, False, False]
+    # no ABS anywhere: the plain signed error
+    e, one = R._brake_error(pred, rec, np.zeros(4, bool))
+    assert e.tolist() == [-10.0, 10.0, -10.0, 10.0] and not one.any()
+
+
+def test_i5_abs_mask_uses_the_module_margin():
+    """The ABS points are the module's margin mask (_abs_near, ABS_MARGIN_N), any ABS > 0."""
+    from app import ideal_inputs as II
+    a = np.zeros(40)
+    a[20] = 0.2                                       # one short blip on the smoothed flag
+    m = R._abs_points(a)
+    w = II.ABS_MARGIN_N
+    assert m[20 - w] and m[20 + w] and not m[20 - w - 1] and not m[20 + w + 1]
+
+
+def test_i5_reports_the_one_sided_share():
+    out = _inputs_rows_on_synthetic_laps()
+    b = out["i5"]["brake"]
+    assert "one_sided_share" in b and "one_sided_share_differ" in b
+    assert 0.0 <= b["one_sided_share"] <= 1.0
+
+
+@pytest.mark.parametrize("cls,lim", [("LMGT3", 4.5), ("LMP2", 4.5), ("Hypercar", 3.5)])
+def test_i5_brake_limit_by_class(cls, lim):
+    """D2: I5 brake 4.5 % pts for GT3 (any non-Hypercar class), 3.5 for Hypercar."""
+    assert R._i5_limits(cls)["brake"] == lim
+
+
+@pytest.mark.parametrize("rms,cls,ok", [(4.4, "LMGT3", True), (4.6, "LMGT3", False),
+                                        (3.4, "Hypercar", True), (3.6, "Hypercar", False),
+                                        (4.0, "Hypercar", False)])
+def test_i5_brake_pass_on_the_class_limit(rms, cls, ok):
+    st = R._i5_input_status("brake", {"rms_differ": rms, "applies": True}, R._i5_limits(cls), {})
+    assert (st["status"] == "pass") is ok
+    if not ok:
+        assert st["status"] == "fail"                  # a measured number over its limit
+
+
+def test_i1_and_i4_brake_limits_stay_35_for_every_class():
+    from app import ideal_inputs as II
+    assert R.I_LIMITS["i1"]["rms"] == 3.5 and II.LIMITS["brake"] == 3.5
+
+
+class _M:
+    def __init__(self, **kw):
+        self.__dict__.update(kw)
+
+
+def _maps(brake=None, throttle=None, steer=None, refused=None):
+    from app import ideal_inputs as II
+    return II.InputMaps(brake, throttle, steer, refused or {})
+
+
+@pytest.mark.parametrize("r2,rms,status", [(0.80, 3.4, "pass"), (0.99, 3.4, "pass"), (0.99, 3.6, "fail"),
+                                           (0.928, 3.20, "pass")])           # Imola 12/3
+def test_i1_gates_on_rms_only_and_reports_r2(r2, rms, status):
+    out = R._map_rows(_maps(brake=_M(r2=r2, rms_pct=rms)), False)["i1"]
+    assert out["status"] == status and out["pass"] is (status == "pass")
+    assert out["r2"] == r2 and out["r2_would_pass"] is (r2 >= 0.93)
+    assert out["gated_on"] == "rms"
+
+
+def test_i1_refused_or_thin_half_is_data_limited():
+    out = R._map_rows(_maps(refused={"brake": "fewer than 400 braking samples"}), False)["i1"]
+    assert out["status"] == "data_limited" and "fewer than 400" in out["data_limits"][0]
+    out = R._map_rows(_maps(brake=_M(r2=None, rms_pct=None)), False)["i1"]
+    assert out["status"] == "data_limited" and "too thin" in out["data_limits"][0]
+
+
+@pytest.mark.parametrize("r2,rms,status", [
+    (0.95, 9.0, "pass"), (0.90, 9.0, "pass"),
+    (0.8996, 9.0, "data_limited"),                   # Barcelona 10/26 a: below by < 0.001
+    (0.8985, 9.0, "fail"),                           # below by > 0.001
+    (0.8996, 10.5, "fail"),                          # part RMS fails: no data limit
+    (0.95, 10.5, "fail")])
+def test_i2_r2_within_a_thousandth_is_data_limited_only_with_rms_passing(r2, rms, status):
+    out = R._map_rows(_maps(throttle=_M(r2=r2, rms_pct_part=rms)), False)["i2"]
+    assert out["status"] == status, out
+
+
+def test_i2_refused_throttle_is_data_limited():
+    out = R._map_rows(_maps(refused={"throttle": "throttle map: fewer than 5 coast samples"}), False)["i2"]
+    assert out["status"] == "data_limited" and "coast" in out["data_limits"][0]
+
+
+def test_i3_refused_steering_is_data_limited_served_pass():
+    out = R._map_rows(_maps(refused={"steer": "steering map R2 0.912 < 0.95"}), True)["i3"]
+    assert out["status"] == "data_limited" and out["r2_measured"] == pytest.approx(0.912)
+    sm = _M(r2_measured=0.97, r2_us=0.96, gate_lag_s=0.0, lag_s=0.1)
+    assert R._map_rows(_maps(steer=sm), True)["i3"]["status"] == "pass"
+
+
+def _i4_lap(brake_rms, brake_pass, reason=None):
+    rep = {"brake_rms": brake_rms, "throttle_rms": 5.0, "steer_rms_pct_lock": 5.0,
+           "pass": {"brake": brake_pass, "throttle": True, "steer": True},
+           "refused": {"brake": reason} if reason else {}}
+    return {"inputs": {"reproduce": rep}}
+
+
+def test_i4_refusal_is_data_limited_measured_over_limit_fails():
+    out = R._i4([_i4_lap(2.0, True), _i4_lap(None, False, "brake map refused: fewer than 400 samples")],
+                "LMGT3", False)
+    assert out["brake"]["status"] == "data_limited" and out["status"] == "data_limited"
+    out = R._i4([_i4_lap(2.0, True), _i4_lap(3.9, False)], "LMGT3", False)
+    assert out["brake"]["status"] == "fail" and out["status"] == "fail"
+    out = R._i4([_i4_lap(2.0, True), _i4_lap(3.0, True)], "LMGT3", False)
+    assert out["status"] == "pass"
+
+
+def test_i5_refused_map_is_data_limited():
+    st = R._i5_input_status("throttle", {"rms_differ": None, "applies": True}, R._i5_limits("Hypercar"),
+                            {"throttle": "throttle map: fewer than 5 coast samples"})
+    assert st["status"] == "data_limited" and "coast" in st["data_limits"][0]
+
+
+def _rows(**status):
+    """Minimal I1-I5 rows with the given status (default pass)."""
+    out = {}
+    for k in R.I_GATED:
+        s = status.get(k, "pass")
+        out[k] = {"status": s, "pass": s == "pass", "data_limits": ["why " + k] if s == "data_limited" else []}
+    out["i5"]["excluded"] = None
+    return out
+
+
+@pytest.mark.parametrize("st,want", [({}, "pass"), ({"i2": "data_limited"}, "data_limited"),
+                                     ({"i2": "data_limited", "i3": "data_limited"}, "data_limited"),
+                                     ({"i2": "data_limited", "i4": "fail"}, "fail"), ({"i1": "fail"}, "fail")])
+def test_gate_status_pass_data_limited_fail(st, want):
+    g = R._gate(_rows(**st), gate_steer=True, has_steer=True)
+    assert g["status"] == want and g["pass"] is (want == "pass")
+    assert g["counts_against_ui"] is (want == "fail")
+    if want == "data_limited":
+        assert {d["row"] for d in g["data_limited"]} == set(st) and all(d["reasons"] for d in g["data_limited"])
+
+
+def test_gate_skips_i3_when_steering_not_gated():
+    g = R._gate(_rows(i3="fail"), gate_steer=False, has_steer=True)
+    assert g["status"] == "pass" and "i3" in g["not_gated"]
+
+
+def test_run_summary_counts_and_verdict():
+    res = [{"inputs": {"gate": {"status": "pass"}}}, {"inputs": {"gate": {"status": "data_limited"}}},
+           {"inputs": {"excluded": "2 qualifying laps (< 3)"}}, None]
+    s = R.summarize_inputs(res)
+    assert s["counts"] == {"pass": 1, "data_limited": 1, "fail": 0, "excluded": 1, "no_result": 1}
+    assert s["ui_gate_pass"] is True
+    s = R.summarize_inputs(res + [{"inputs": {"gate": {"status": "fail"}}}])
+    assert s["counts"]["fail"] == 1 and s["ui_gate_pass"] is False
+
+
+def test_inputs_rows_carry_status_and_gate_status():
+    out = _inputs_rows_on_synthetic_laps()
+    for k in R.I_GATED:
+        assert out[k]["status"] in ("pass", "data_limited", "fail"), (k, out[k])
+    assert out["gate"]["status"] in ("pass", "data_limited", "fail")
+
+
 def test_probe_block_and_i3_report_both_steering_lags():
     """Task 9 items 4-5: the probe block reports the gate lag (measured-slip form,
     `steer`) AND the served lag (US-map form, `steer_served`), with the fixed

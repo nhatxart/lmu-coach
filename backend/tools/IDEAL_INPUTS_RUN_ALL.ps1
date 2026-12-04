@@ -63,10 +63,14 @@ $env:TRACK_REFERENCE_DIR = $TrackReferenceDir
 New-Item -ItemType Directory -Force $JsonDir | Out-Null
 "Ideal inputs I1-I8, $(Get-Date -Format s), sessions $SessionsDir" | Set-Content $Out -Encoding utf8
 Push-Location $repo
+$jsons = @()
 try {
     foreach ($f in $files) {
         if ($Only -and $f[0] -notlike "*$Only*") { continue }
         $json = Join-Path $JsonDir (($f[0] -replace '[^A-Za-z0-9]+', '_') + ".json")
+        # a stale JSON of an earlier run must not stand in for a file that wrote none this time
+        if (Test-Path $json) { Remove-Item $json }
+        $jsons += $json
         # Add-Content -Encoding utf8, not Tee-Object -Append (Windows PowerShell 5 appends UTF-16)
         $lines = @("=== $($f[0])")
         # --no-v8: the drag sensitivity of the ideal lap is not part of this check
@@ -76,6 +80,14 @@ try {
             ForEach-Object { "$_" }
         $lines
         Add-Content -Path $Out -Value $lines -Encoding utf8
+    }
+    # Run summary (user decision D3, 12/3/2026): pass / data_limited / fail / excluded, and the
+    # UI-gate verdict = no `fail`. A file that wrote no JSON is counted as "no result".
+    if ($jsons.Count) {
+        $sum = uv run --no-project --with-requirements backend\requirements.txt python -I backend\tools\ideal_lap_report.py `
+            --summary @jsons 2>&1 | ForEach-Object { "$_" }
+        $sum
+        Add-Content -Path $Out -Value $sum -Encoding utf8
     }
 } finally {
     Pop-Location
