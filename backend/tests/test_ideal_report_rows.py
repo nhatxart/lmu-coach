@@ -339,7 +339,8 @@ def test_run_summary_counts_and_verdict():
     res = [{"inputs": {"gate": {"status": "pass"}}}, {"inputs": {"gate": {"status": "data_limited"}}},
            {"inputs": {"excluded": "2 qualifying laps (< 3)"}}]
     s = R.summarize_inputs(res)
-    assert s["counts"] == {"pass": 1, "data_limited": 1, "fail": 0, "excluded": 1, "no_result": 0}
+    assert s["counts"] == {"pass": 1, "data_limited": 1, "fail": 0, "excluded": 1, "known_exception": 0,
+                           "no_result": 0}
     assert s["ui_gate_pass"] is True and s["provisional"] is None
     s = R.summarize_inputs(res + [{"inputs": {"gate": {"status": "fail"}}}])
     assert s["counts"]["fail"] == 1 and s["ui_gate_pass"] is False
@@ -355,6 +356,92 @@ def test_run_summary_is_provisional_with_a_missing_result():
     s = R.summarize_inputs([{"inputs": {"gate": {"status": "fail"}}}, None])
     assert s["ui_gate_pass"] is False                    # a fail is a fail whatever is missing
     assert "UI gate PASS" in R.summary_line(R.summarize_inputs([{"inputs": {"gate": {"status": "pass"}}}]))
+
+
+def test_e1_inputs_gate_reuses_the_ideal_lap_fit_lap_minimum():
+    """E1 (user 12/4/2026): the same < 3 fit-lap rule as gate_row, one constant."""
+    assert R.MIN_FIT_LAPS == 3
+    assert R.gate_row("LMGT3", R.MIN_FIT_LAPS - 1, "medium")["row"] == "excluded_few_laps"
+    assert R.gate_row("LMGT3", R.MIN_FIT_LAPS, "medium")["row"] == "main"
+
+
+@pytest.mark.parametrize("st", [{}, {"i1": "fail"}, {"i2": "data_limited"}])
+def test_e1_two_fit_laps_exclude_the_inputs_gate_whatever_the_rows(st):
+    g = R._gate(_rows(**st), gate_steer=True, has_steer=True, n_fit_laps=2)
+    assert g["status"] == "excluded" and g["excluded_reason"] == "2 fit laps (< 3)"
+    assert g["pass"] is False and g["counts_against_ui"] is False
+    # the rows are still evaluated and reported
+    assert g["failed"] == [k for k, v in st.items() if v == "fail"]
+
+
+@pytest.mark.parametrize("st,want", [({}, "pass"), ({"i1": "fail"}, "fail"), ({"i2": "data_limited"}, "data_limited")])
+def test_e1_three_fit_laps_are_evaluated_as_before(st, want):
+    g = R._gate(_rows(**st), gate_steer=True, has_steer=True, n_fit_laps=3)
+    assert g["status"] == want and g["excluded_reason"] is None
+    assert R._gate(_rows(**st), gate_steer=True, has_steer=True)["status"] == want   # no count: as before
+
+
+def test_e1_inputs_rows_with_two_fit_laps_keep_their_rows_and_count_as_excluded():
+    out = _inputs_rows_n_fit(2)
+    assert out["gate"]["status"] == "excluded" and out["gate"]["excluded_reason"] == "2 fit laps (< 3)"
+    assert all(k in out for k in ("i1", "i2", "i3", "i4", "i5", "i6", "i7", "i8"))
+    s = R.summarize_inputs([{"pair": {"sim": "x.duckdb"}, "inputs": out}])
+    assert s["counts"]["excluded"] == 1 and s["counts"]["pass"] == 0 and s["counts"]["fail"] == 0
+    assert _inputs_rows_n_fit(3)["gate"]["status"] != "excluded"
+
+
+def _inputs_rows_n_fit(n):
+    from app.ideal_lap import analyse_lap
+    from test_ideal_endpoint import FakeStore
+    from test_ideal_inputs_line import SEED, fitted_maps
+    from test_ideal_inputs_maps import N_PERFECT, synthetic_file
+    car, raws, states = synthetic_file(SEED)
+    maps = fitted_maps(SEED)
+    info = FakeStore(car).info
+    laps = [R.lap_inputs(analyse_lap(car, dict(info), raws[i], float(raws[i]["time"]), input_maps=maps,
+                                     input_others=states[:N_PERFECT], car_class="LMGT3"), added_s=0.05)
+            for i in (1, 3, 5)]
+    return R.inputs_rows(car, "LMGT3", maps, maps, [states[i] for i in (1, 3, 5)], laps, fit_s=0.2, n_fit_laps=n)
+
+
+BMW = "BMW_Hybrid_15_LM-2026-10-29T03_48_22Z.duckdb"
+
+
+def _res(name, status):
+    return {"pair": {"sim": name}, "inputs": {"gate": {"status": status}}}
+
+
+def test_e2_known_exception_is_listed_once_in_the_tool():
+    assert R.known_exception(BMW) is not None and "countersteer" in R.known_exception(BMW)
+    assert R.known_exception("Porsche-2026-10-29T03_48_22Z.duckdb") is None
+
+
+def test_e2_listed_fail_is_a_known_exception_and_the_verdict_passes():
+    s = R.summarize_inputs([_res(BMW, "fail"), _res("a.duckdb", "pass"), _res("b.duckdb", "data_limited")])
+    assert s["counts"]["known_exception"] == 1 and s["counts"]["fail"] == 0
+    assert s["ui_gate_pass"] is True
+    assert [k["file"] for k in s["known_exceptions"]] == [BMW]
+    line = R.summary_line(s)
+    assert "known_exception 1" in line and BMW in line and "UI gate PASS" in line
+
+
+def test_e2_unlisted_fail_still_fails_the_verdict():
+    s = R.summarize_inputs([_res(BMW, "fail"), _res("other.duckdb", "fail")])
+    assert s["counts"]["fail"] == 1 and s["counts"]["known_exception"] == 1 and s["ui_gate_pass"] is False
+    assert "UI gate FAIL" in R.summary_line(s)
+
+
+def test_e2_listed_file_that_passes_says_the_exception_is_no_longer_needed():
+    s = R.summarize_inputs([_res(BMW, "pass")])
+    assert s["counts"]["pass"] == 1 and s["counts"]["known_exception"] == 0 and s["known_exceptions"] == []
+    assert s["exceptions_not_needed"] == [BMW]
+    assert "no longer needed" in R.summary_line(s) and BMW in R.summary_line(s)
+
+
+def test_e2_file_line_prints_known_exception():
+    assert R.known_exception_note(BMW, "fail").startswith("KNOWN EXCEPTION: ")
+    assert "no longer needed" in R.known_exception_note(BMW, "pass")
+    assert R.known_exception_note("other.duckdb", "fail") is None
 
 
 def _i5_lap(abs_on: bool) -> dict:

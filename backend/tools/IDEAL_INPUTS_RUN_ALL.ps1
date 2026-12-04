@@ -83,6 +83,8 @@ try {
     }
     # Run summary (user decision D3, 12/3/2026): pass / data_limited / fail / excluded, and the
     # UI-gate verdict = no `fail`. A file that wrote no JSON is counted as "no result".
+    # E1/E2 (12/4/2026): < 3 fit laps counts as excluded; a fail of a file in the tool's
+    # KNOWN_EXCEPTIONS counts as known_exception and does not fail the verdict.
     if ($jsons.Count) {
         $sum = uv run --no-project --with-requirements backend\requirements.txt python -I backend\tools\ideal_lap_report.py `
             --summary @jsons 2>&1 | ForEach-Object { "$_" }
