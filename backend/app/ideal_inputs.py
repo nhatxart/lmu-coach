@@ -521,8 +521,12 @@ def fit_steer_map(states: list[State], scope: str = "file") -> SteerMap | str:
     (measured-slip form; I3 = r2_measured is scored there) and the served lag
     (US-map form; a, b, c0, us, r2_us at it). The gate does not re-check R2 at
     the served lag."""
+    # PREVIOUSLY an empty list fell into the loop below and read "no Yaw Rate in
+    # the recording" (final review minor). Fix: its own reason.
+    if not states:
+        return "no laps to fit the steering map on"
     for f, name in (("yaw", "Yaw Rate"), ("alpha", "Slip Angle"), ("steer", "Steering Pos")):
-        if not states or any(getattr(s, f) is None for s in states):
+        if any(getattr(s, f) is None for s in states):
             return f"no {name} in the recording (the steering map needs Steering Pos, Yaw Rate and Slip Angle)"
     if len(states) < 2:
         return "no held-out steering R2 with one lap (the R2 >= 0.95 gate needs two)"
@@ -935,6 +939,69 @@ def _events(p, brk, thr, v) -> dict:
                 thr_on=_first_up(p, thr, EV_THR_ON, k), full=full, amount=amount)
 
 
+def _back_limit(s0: float, s1: float, ps1: float, L: float, same: bool) -> float:
+    """Window position (m from s0, <= 0) of the previous corner's s1: how far a
+    brake point may be walked back before s0 (ruling R30). The previous corner
+    is the one before in lap order (wrap-aware; for the first corner the last
+    one of the lap; for a lap with one corner, the corner itself). 0 when the
+    previous corner's s1 lies inside this window (windows that overlap)."""
+    if same:
+        return -((s0 - s1) % L)
+    if (ps1 - s0) % L <= (s1 - s0) % L:
+        return 0.0
+    return -((s0 - ps1) % L)
+
+
+def _brake_back(p, a_full, idx, ld, L: float, lim: float):
+    """Ruling R30: when this side's brake is >= EV_BRAKE_ON at the window's
+    first point, the stretch before it on the full lap grid (closed lap: index
+    0 wraps to the last) while the brake stays >= EV_RELEASE, plus the first
+    sample below it (the crossing is interpolated from there), never past window
+    position `lim`. (positions < p[0], values) in lap order, or None."""
+    if a_full is None or not len(idx):
+        return None
+    i0, n = int(idx[0]), len(ld)
+    if not (np.isfinite(a_full[i0]) and a_full[i0] >= EV_BRAKE_ON):
+        return None
+    xs, vs = [], []
+    x, j = float(p[0]), i0
+    for _ in range(max(n - len(idx), 0)):
+        jp = (j - 1) % n
+        step = (ld[j] - ld[jp]) % L
+        if not np.isfinite(step):
+            break
+        x -= step
+        if x < lim - 1e-9:
+            break
+        xs.append(x)
+        vs.append(a_full[jp])
+        j = jp
+        if not (np.isfinite(a_full[jp]) and a_full[jp] >= EV_RELEASE):
+            break
+    if not xs:
+        return None
+    return np.asarray(xs[::-1], float), np.asarray(vs[::-1], float)
+
+
+def _brake_point(p, a_full, idx, ld, L: float, lim: float):
+    """The §4 brake point (first >= EV_BRAKE_ON, interpolated) of one side in
+    window positions, on the window extended back by _brake_back.
+
+    PREVIOUSLY only inside the window: a corner window is a curvature run padded
+    40 m, a heavy stop starts well over 100 m before it, so where you and the
+    ideal were both braking at s0 both points read s0, the delta 0 and no line
+    (30-65 % of the ideal's brake points on real files sat within 3 m of s0).
+    Fix (final review Important 1, ruling R30): walk back from s0 while that
+    side brakes, up to the previous corner's s1. Peak and release stay inside
+    the window."""
+    if a_full is None:
+        return None
+    back = _brake_back(p, a_full, idx, ld, L, lim)
+    if back is None:
+        return _first_up(p, a_full[idx], EV_BRAKE_ON)
+    return _first_up(np.r_[back[0], p], np.r_[back[1], a_full[idx]], EV_BRAKE_ON)
+
+
 def _side(d: dict, *keys):
     for key in keys:
         if d.get(key) is not None:
@@ -953,7 +1020,10 @@ def corner_events(ld, L: float, corners: list, you: dict, ideal: dict, v_ref, v_
     and the ideal's speed on the grid. corr: {n: (your corrections, [your other
     laps' corrections])} from corrections_rms. delta = ideal - you in metres
     along the lap (positive: the ideal does it later); throttle delta_s =
-    delta_m / v_i at the ideal's event."""
+    delta_m / v_i at the ideal's event. The brake point of a side already
+    braking at s0 is walked back (ruling R30, _brake_point) up to the previous
+    corner's s1 (corners in any order; lap order is taken from s0). ld must be
+    the full lap grid in lap order, as the pedal arrays."""
     ld = np.asarray(ld, float)
     v_ref, v_i = np.asarray(v_ref, float), np.asarray(v_i, float)
     yb, yt = _side(you, "brk_ref", "brk"), _side(you, "thr_ref", "thr")
@@ -964,10 +1034,14 @@ def corner_events(ld, L: float, corners: list, you: dict, ideal: dict, v_ref, v_
     ds = float(np.median(dd)) if len(dd) else 1.0
     dt_gain = np.nan_to_num(ds / np.maximum(v_ref, 1.0) - ds / np.maximum(v_i, 1.0))
     rows = []
-    for c in corners:
-        if c.get("kind") != "corner":
-            continue
+    # R30: each corner's previous one in lap order (wrap-aware), for the walk-back
+    crn = [c for c in corners if c.get("kind") == "corner"]
+    lap_order = sorted(range(len(crn)), key=lambda i: float(crn[i]["s0"]) % L)
+    prev_of = {i: lap_order[j - 1] for j, i in enumerate(lap_order)}
+    for ci, c in enumerate(crn):
         s0, s1 = float(c["s0"]), float(c["s1"])
+        pc = prev_of[ci]
+        lim = _back_limit(s0, s1, float(crn[pc]["s1"]), L, pc == ci)
         with np.errstate(invalid="ignore"):
             idx = np.flatnonzero(np.asarray(mask_fn(ld, s0, s1, L), bool) & np.isfinite(ld))
         # position along the window from s0: monotone through the line (s0 > s1)
@@ -979,6 +1053,9 @@ def corner_events(ld, L: float, corners: list, you: dict, ideal: dict, v_ref, v_
         cut = lambda a: None if a is None else a[idx]  # noqa: E731
         Y = _events(pos, cut(yb), cut(yt), v_ref[idx])
         Z = _events(pos, cut(ib), cut(it), v_i[idx])
+        # R30: the brake point may sit before s0 (a negative window position)
+        Y["brake"] = _brake_point(pos, yb, idx, ld, L, lim)
+        Z["brake"] = _brake_point(pos, ib, idx, ld, L, lim)
         at_ld = lambda x: None if x is None else _num((s0 + x) % L, 2)  # noqa: E731
         dlt = lambda a, b: None if a is None or b is None else b - a    # noqa: E731
 

@@ -126,6 +126,61 @@ def test_missing_ideal_brake_is_none_not_nan():
     assert r["release_m"]["delta"] is None and r["brake_peak_pct"]["delta"] is None
 
 
+# ── brake point before the window (final review Important 1, ruling R30) ───
+
+def test_brake_point_before_the_window_walks_back():
+    # both brake from 220 m (80 m before s0 = 300), the ideal 8 m later; both
+    # are at peak at s0. PREVIOUSLY both points read s0 and the delta 0.
+    row = run(you_kw={"bp": 220.0}, ideal_kw={"bp": 228.0})[0]
+    bp = row["brake_point_m"]
+    assert bp["delta"] == pytest.approx(8, abs=0.05)
+    assert bp["you"] == pytest.approx(220 + 10 * 10 / 80, abs=0.05)
+    assert bp["ideal"] == pytest.approx(228 + 10 * 10 / 80, abs=0.05)
+    assert row["lines"][0].startswith("Brake 8 m later")
+
+
+def test_brake_point_walk_back_only_for_the_side_braking_at_s0():
+    # you from 220 m (before the window), the ideal from 310 m (inside it)
+    row = run(you_kw={"bp": 220.0}, ideal_kw={"bp": 310.0})[0]
+    assert row["brake_point_m"]["you"] == pytest.approx(221.25, abs=0.05)
+    assert row["brake_point_m"]["ideal"] == pytest.approx(311.25, abs=0.05)
+    assert row["brake_point_m"]["delta"] == pytest.approx(90, abs=0.05)
+
+
+def test_brake_point_walk_back_stops_at_the_previous_corner():
+    # previous corner 100..250; braking from 200 m would cross its s1 = 250:
+    # the walk-back stops there, both points read 250 (no line from the cut)
+    c1, c2 = corner("mid", n=1, s0=100.0, s1=250.0), corner("entry", n=2, s0=300.0, s1=500.0)
+    rows = run(you_kw={"bp": 200.0}, ideal_kw={"bp": 205.0}, corners=[c2, c1])     # unordered on purpose
+    r2 = next(r for r in rows if r["n"] == 2)
+    assert r2["brake_point_m"]["you"] == pytest.approx(250.0, abs=1.0)
+    assert r2["brake_point_m"]["ideal"] == pytest.approx(250.0, abs=1.0)
+    # the side that started braking after s1 = 250 keeps its own point
+    rows = run(you_kw={"bp": 200.0}, ideal_kw={"bp": 260.0}, corners=[c1, c2])
+    r2 = next(r for r in rows if r["n"] == 2)
+    assert r2["brake_point_m"]["you"] == pytest.approx(250.0, abs=1.0)
+    assert r2["brake_point_m"]["ideal"] == pytest.approx(261.25, abs=0.05)
+
+
+def test_brake_point_walk_back_across_the_line():
+    # window 20..200 just after the line; braking from 960 m (60 m before s0,
+    # across the line), the ideal 6 m later. The previous corner (the last of
+    # the lap, 700..900) ends before.
+    yb = np.minimum(ramp(0, 10, 0, 80, (LD - 960.0) % L), ramp(130, 140, 80, 0, (LD - 960.0) % L))
+    ib = np.minimum(ramp(0, 10, 0, 80, (LD - 966.0) % L), ramp(124, 134, 80, 0, (LD - 966.0) % L))
+    thr = ramp(150, 190, 0, 100)
+    v = np.interp(LD, [0, 100, 140, 300, L], [50, 30, 30, 60, 50])
+    corners = [corner("entry", n=1, s0=20.0, s1=200.0), corner("mid", n=2, s0=700.0, s1=900.0)]
+    rows = I.corner_events(LD, L, corners, {"brk_ref": yb, "thr_ref": thr},
+                           {"brk": ib, "thr": thr, "mode": mode_of(ib, thr)}, v, v, {}, _window_mask)
+    json.dumps(rows, allow_nan=False)
+    r = next(r for r in rows if r["n"] == 1)
+    assert r["brake_point_m"]["you"] == pytest.approx(961.25, abs=0.05)
+    assert r["brake_point_m"]["ideal"] == pytest.approx(967.25, abs=0.05)
+    assert r["brake_point_m"]["delta"] == pytest.approx(6, abs=0.05)
+    assert r["lines"][0] == "Brake 6 m later"
+
+
 # ── throttle ───────────────────────────────────────────────────────────────
 
 def test_throttle_line_in_seconds():

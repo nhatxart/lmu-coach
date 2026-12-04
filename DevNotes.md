@@ -393,22 +393,24 @@ Ideal inputs 1-lite, gate follow-up (Task 9, branch `ideal-inputs`; the build de
 - Steering two lags (f7f4b30, 937f3fa): `gate_lag_s` (measured-slip form, I3) and the served `lag_s` (understeer-map form, even laps). Why: the measured slip follows the wheel, so the gate lag is 0 s while the map the ideal uses lags 0.08-0.20 s. `INPUTS_VERSION` 2 (cached maps refit).
 - Report tool (d98c65e): the probe block and the I3 row show both lags; I5 brake uses the module's ABS mask.
 - Tests: full backend suite 616 passed, 22 skipped (before the branch 487 / 22). Spec errata at the end of `docs/superpowers/specs/2026-11-24-ideal-inputs-1lite-design.md`.
-- Real-file gate (`IDEAL_INPUTS_RUN_ALL.ps1`, 12/3): 12 of 22 run files PASS (before: 2 of 22), 5 excluded (< 3 qualifying laps: Mustang COTA, Genesis Sarthe x2, Aston RA 10/4 c, Lexus RA), 0 warnings.
+- ABS margin, short blips (e3af0f3, ruling R29): `_abs_near` flags every sample with ABS `State.abs > 0`, not only where the 0.1 s smoothed flag reached 0.5. Why: the smoothing hid short ABS blips, which then counted as "ABS off" braking (Barcelona 10/26 b I1, the case the 12/1 investigation expected to pass).
+- Real-file gate (`IDEAL_INPUTS_RUN_ALL.ps1`, final run at e3af0f3): 13 of 22 run files PASS (before the follow-up: 2 of 22), 5 excluded (< 3 qualifying laps: Mustang COTA, Genesis Sarthe x2, Aston RA 10/4 c, Lexus RA), 0 warnings. Split: 5 of the 13 passes are v4 files whose steering is reported only (not gated); HF1 files alone: 8 of 17 PASS. (An earlier table of this entry read 12 PASS: a miscount, and it predates R29.)
+- Brake point before the window (final review Important 1, ruling R30): a corner window is a curvature run padded 40 m, so where you and the ideal both brake at s0 both brake points read s0 and the delta 0 (30-65 % of the ideal's brake points sat within 3 m of s0: Porsche COTA 7/12, Porsche RA 10/26 17/26, Valkyrie Sarthe 22/45). `corner_events` now walks each side's brake point back from s0 while that side's brake stays >= 5 %, never past the previous corner's s1 (lap order, wrap-aware); peak and release stay inside the window. This changes the I6 brake spread and I7 brake rows of the table's run (they made both pass trivially); the controller re-runs the real files.
 
 | file | gate | failed rows (measured) |
 |---|---|---|
 | Porsche COTA 11-09 | FAIL | i4 steer one lap 13.9 (<= 13.0) |
-| Porsche Barcelona 10-18 #91 | FAIL | i1 brake RMS 3.73; i2 R2 0.876 / part 11.6; i4 steer 13.3; i5 steer 13.1 |
+| Porsche Barcelona 10-18 #91 | FAIL | i1 brake RMS 3.77; i2 R2 0.876 / part 11.6; i4 steer 13.3; i5 steer 13.1 |
 | Porsche Barcelona 10-26 a | FAIL | i2 R2 0.900 (0.89999) / part 9.9 |
-| Porsche Barcelona 10-26 b | FAIL | i1 brake R2 0.932 / RMS 4.14 |
+| Porsche Barcelona 10-26 b | PASS | - (i1 brake R2 0.956 / RMS 3.03 after R29) |
 | Porsche Road Atlanta 10-26 | PASS | - |
-| Porsche Road Atlanta 10-27 | FAIL | i5 steer no score (even-lap steering split) |
-| Porsche Fuji 10-19 | FAIL | i5 brake 3.6 (<= 3.5) |
+| Porsche Road Atlanta 10-27 | FAIL | i5 brake 3.6 (<= 3.5); i5 steer no score (even-lap steering split) |
+| Porsche Fuji 10-19 | PASS | - (i5 brake 3.0) |
 | Porsche Sebring 10-15 | PASS | - |
 | BMW M4 Fuji 10-14 | PASS | - |
-| BMW M4 Fuji 10-15 | FAIL | i5 brake 4.3 |
-| BMW M4 Fuji 10-19 | FAIL | i5 brake 4.2 |
-| BMW M4 Imola 10-22 | PASS | - |
+| BMW M4 Fuji 10-15 | FAIL | i5 brake 3.7 |
+| BMW M4 Fuji 10-19 | FAIL | i5 brake 3.6 |
+| BMW M4 Imola 10-22 | FAIL | i1 brake R2 0.928 (>= 0.93) / RMS 3.20 (<= 3.5) |
 | Ferrari COTA 10-27 | PASS | - |
 | Ferrari COTA 10-30 | PASS | - |
 | Ferrari Road Atlanta 10-18 | FAIL | i2, i4, i5 throttle refused (0 coast samples); i5 steer 10.6 (<= 10.0) |
@@ -422,7 +424,7 @@ Ideal inputs 1-lite, gate follow-up (Task 9, branch `ideal-inputs`; the build de
 
 - Remaining failures by cause:
   - Steering, the understeer map is the limit (decision D1): Porsche COTA, Barcelona #91, BMW Hybrid Daytona, Ferrari RA i5 steer.
-  - GT3 brake I5 on Fuji-type stops (D2): Porsche Fuji 3.6, BMW M4 Fuji 10/15 4.3, 10/19 4.2.
-  - Data-limited files (D3): Ferrari RA (no coasting at all), Barcelona #91 (4 laps, brake offset, part throttle 11.6), Barcelona 10/26 a (I2 R2 0.89999 against 0.90), Road Atlanta 10/27 (even-lap steering split).
-  - Not covered by D1-D3: Barcelona 10/26 b I1 brake (R2 0.932, RMS 4.14); the investigation expected 0.950 / 3.45 (pass). Not investigated yet.
+  - GT3 brake I5 on Fuji-type stops (D2): BMW M4 Fuji 10/15 3.7, 10/19 3.6, Porsche RA 10/27 3.6 (Porsche Fuji now passes at 3.0).
+  - Data-limited files (D3): Ferrari RA (no coasting at all), Barcelona #91 (4 laps, brake offset, part throttle 11.6), Barcelona 10/26 a (I2 R2 0.89999 against 0.90), Road Atlanta 10/27 (even-lap steering split), BMW M4 Imola 10/22 (I1 R2 0.928 against 0.93 with RMS 3.20 inside its limit; the owner recommends gating I1 on RMS alone and reporting R2, or counting Imola as a pass; the margin is not widened).
+  - Resolved: Barcelona 10/26 b I1 brake (was R2 0.932 / RMS 4.14) passes after R29 (above).
 - OPEN: D1-D3 await the user; the UI (design step 9) stays gated until then.

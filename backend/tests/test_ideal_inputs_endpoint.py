@@ -215,18 +215,63 @@ def test_reproduce_failure_drops_the_trace_keeps_map_and_rms(session):
     assert "map does not reproduce your lap: brake" in b["reason"]
 
 
+def _spin(raw):
+    """Steering pinned at +-1 (sawing) for 3 s a third into the lap."""
+    st = np.asarray(raw["steer"], float).copy()
+    k0 = len(st) // 3
+    k1 = k0 + int(3 * GRID_HZ)
+    st[k0:k1] = np.where(np.arange(k1 - k0) % 50 < 25, 1.0, -1.0)
+    raw["steer"] = st
+
+
 def test_spin_lap_never_500(session):
     """Review Focus 1: steering pinned at +-1 for 3 s on the analysed lap."""
-    def spin(raw):
-        st = np.asarray(raw["steer"], float).copy()
-        k0 = len(st) // 3
-        k1 = k0 + int(3 * GRID_HZ)
-        st[k0:k1] = np.where(np.arange(k1 - k0) % 50 < 25, 1.0, -1.0)
-        raw["steer"] = st
-    b = _analyse(session, hand_maps(), spin)
+    b = _analyse(session, hand_maps(), _spin)
     assert set(b) == INPUTS and b["status"] in ("ok", "partial", "insufficient_data")
     assert not b["reason"] or not b["reason"].startswith("ideal inputs failed")
     json.dumps(b, allow_nan=False)
+
+
+def ring_steer_map(path):
+    """A steering map hand-set to the ring's own steering: least squares of the
+    analysed lap's 0.2 s smoothed Steering Pos on k = yaw / v and gy (us = [1, 0],
+    so b multiplies gy), lag 0, over v > 12 m/s. (fit_steer_map on the ring
+    serves the US form at R2 0.54: the ring's slip ramps along the corner while gy
+    stays put, so the real fit does not reproduce the ring.)"""
+    raw = lap_raw(_ring_lap(path))
+    sm_ = lambda a: II.smooth(np.asarray(a, float), II.SMOOTH_N)   # noqa: E731
+    v, yaw, st = sm_(raw["v"]), sm_(raw["yaw"]), sm_(raw["steer"])
+    k = yaw / np.maximum(v, 5.0)
+    gy = yaw * v / II.G
+    m = (v > II.REPRO_V_MIN) & np.isfinite(k) & np.isfinite(st)
+    a, b, c0 = np.linalg.lstsq(np.c_[k, gy, np.ones(len(k))][m], st[m], rcond=None)[0]
+    return II.SteerMap(a=float(a), b=float(b), c0=float(c0), us=[1.0, 0.0],
+                       lock_p995=float(np.percentile(np.abs(raw["steer"]), 99.5)), lag_s=0.0, r2_measured=0.99,
+                       r2_us=0.99, n=int(m.sum()), scope="file")
+
+
+def test_spin_refuses_steering_only(session):
+    """Review Focus 1 (final review Important 3): with a steering map that
+    REPRODUCES the clean ring lap (fitted on the ring itself), the spin lap
+    refuses steering with a reason and leaves the pedal traces alone.
+    PREVIOUSLY the hand-set steer_any() map already failed reproduce on the
+    clean lap (16 % of lock), so the old test could not tell a spin apart.
+    (At the time of writing: 10.4 % of lock clean, 104 % with the spin; the
+    LMGT3 limit is 13.)"""
+    maps = hand_maps()
+    maps.steer = ring_steer_map(session)
+    base = _analyse(session, maps)
+    assert base["reproduce"]["pass"]["steer"] is True
+    assert base["trace"]["steer_ideal"] is not None and "steer" not in (base["reproduce"]["refused"] or {})
+    spun = _analyse(session, maps, _spin)
+    assert spun["reproduce"]["pass"]["steer"] is False
+    assert spun["trace"]["steer_ideal"] is None
+    assert spun["reproduce"]["refused"]["steer"].startswith("map does not reproduce your lap: steer RMS")
+    assert "steer" in spun["reason"]
+    # the pedals do not depend on the steering
+    assert spun["trace"]["brk_ideal"] == base["trace"]["brk_ideal"] and base["trace"]["brk_ideal"] is not None
+    assert spun["trace"]["thr_ideal"] == base["trace"]["thr_ideal"] and base["trace"]["thr_ideal"] is not None
+    json.dumps(spun, allow_nan=False)
 
 
 def test_json_has_no_nan(session):

@@ -758,3 +758,9 @@ def test_steer_map_refuses_without_a_heldout_score():
             for key, val in r.items()}
     got = I.fit_steer_map([states[0], lap_state(thin)])
     assert isinstance(got, str) and "held-out" in got
+
+
+def test_steer_map_without_laps_says_so():
+    """Final review minor: an empty list is "no laps", not "no Yaw Rate"."""
+    got = I.fit_steer_map([])
+    assert isinstance(got, str) and got.startswith("no laps") and "Yaw Rate" not in got
