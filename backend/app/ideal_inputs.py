@@ -15,7 +15,7 @@ the same lap (task 9, ruling R29, see _abs_near).
 """
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field, fields
 
 import numpy as np
 
@@ -23,7 +23,9 @@ from .ideal_state import GRID_HZ, LRU, SMOOTH_N, G, State, smooth
 
 # 2 (task 9, 12/1/2026): the coast law is -drag(v) + c0, the brake mask has the
 # ABS margin, the steering map has its own served lag. Cached maps change.
-INPUTS_VERSION = 2
+# 3 (task 11, 12/4/2026, user decision D1 = C5): the served steering adds the
+# per-Lap-Dist residual r(LD) of the file's other laps.
+INPUTS_VERSION = 3
 BRAKE_MIN_N = 200            # braking samples (4 s at 50 Hz) for a brake map
 BRK_ON, THR_OFF = 3.0, 5.0   # % pedal: braking, and not on the throttle (§2.1)
 ABS_OFF = 0.5
@@ -401,6 +403,24 @@ STEER_V_MIN, STEER_GY_MIN = 12.0, 0.05
 STEER_LAG_MAX = 15                  # samples (0.30 s at 50 Hz) of steering lead searched
 STEER_MIN_N = 200                   # steering samples (4 s); a held-out half needs half of it
 
+# C5 (user decision D1, 12/3/2026; gate investigation "D1: steering computation
+# under the strict limits"): the served steering is
+#     steer = a k + b US(gy) + c0 + r(LD),  all at the lagged point s + lag_s v,
+# r = the per-place residual of that base map on the file's OTHER qualifying laps
+# (never the lap being reproduced or analysed): per lap the mean of (steering
+# delayed by the served lag - base map at the lap's own state) in RESID_BIN_M
+# bins of unwrapped Lap Dist (samples v > STEER_V_MIN); per bin the median over
+# laps, 0 where fewer than RESID_MIN_LAPS laps have the bin; then a circular
+# moving average over RESID_SMOOTH_BINS bins (10 m). It carries what repeats at
+# the same place lap after lap (camber, banking, kerbs, the usual line) and is
+# not a function of gy. Rows come only from laps of the same track and layout.
+RESID_BIN_M = 2.0
+RESID_MIN_LAPS = 2
+RESID_SMOOTH_BINS = 5
+RESID_FIELDS = ("resid_rows", "resid_keys", "resid_len", "resid_ds", "resid_note")
+RESID_NO_LD = "no Lap Dist on the laps: steering reference without the per-place residual (r = 0)"
+RESID_NO_LD_LINE = "no Lap Dist on this lap: steering reference without the per-place residual (r = 0)"
+
 
 @dataclass
 class SteerMap:
@@ -411,7 +431,13 @@ class SteerMap:
     us are fitted on all laps and r2_us is scored. Both R2 are HELD OUT: fit even
     laps, score odd ones. No held-out r2_measured is a refusal (the gate cannot
     pass), so it is always a number here; r2_us is None only if its refit fails.
-    lock_p995 = p99.5 of |steer| (raw, all samples): "full lock" for % of lock."""
+    lock_p995 = p99.5 of |steer| (raw, all samples): "full lock" for % of lock.
+    C5 residual (RESID_FIELDS): resid_rows[i] = lap resid_keys[i]'s mean
+    residual per bin (float32, NaN = no sample), bins of resid_ds over the lap
+    length resid_len (circular); keys: the lap number for the file's own laps,
+    "<file>#<lap>" for a group file's (never the analysed lap). They stay in
+    the in-memory map cache: to_dict carries only the summary, and they are not
+    part of ==."""
     a: float
     b: float
     c0: float
@@ -423,6 +449,11 @@ class SteerMap:
     n: int
     scope: str
     gate_lag_s: float = 0.0
+    resid_rows: np.ndarray | None = field(default=None, repr=False, compare=False)
+    resid_keys: tuple = field(default=(), repr=False, compare=False)
+    resid_len: float = field(default=0.0, repr=False, compare=False)
+    resid_ds: float = field(default=RESID_BIN_M, repr=False, compare=False)
+    resid_note: str | None = field(default=None, repr=False, compare=False)
 
     def us_rad(self, gy) -> np.ndarray:
         """alpha_f - alpha_r (rad) the understeer map gives at lateral g gy."""
@@ -430,20 +461,84 @@ class SteerMap:
         return self.us[0] * gy + self.us[1] * gy * np.abs(gy)
 
     def steer(self, k, gy) -> np.ndarray:
-        """Steering (recorded unit) at curvature k (1/m) and lateral g gy."""
+        """Base steering (recorded unit) at curvature k (1/m) and lateral g gy;
+        the served reference adds resid() at the same point."""
         return self.a * np.asarray(k, float) + self.b * self.us_rad(gy) + self.c0
 
+    def _resid_rows_for(self, exclude_lap=None) -> np.ndarray:
+        """The rows the residual of lap `exclude_lap` may use: every row but that
+        lap's own (an int key; a group file's "<file>#<lap>" key never matches)."""
+        if self.resid_rows is None or not len(self.resid_keys):
+            return np.zeros((0, 0), np.float32)
+        keep = [i for i, k in enumerate(self.resid_keys)
+                if exclude_lap is None or not (isinstance(k, (int, np.integer)) and int(k) == int(exclude_lap))]
+        return np.asarray(self.resid_rows)[keep]
+
+    def resid_bins(self, exclude_lap=None) -> np.ndarray | None:
+        """r per bin (median over the other laps, RESID_MIN_LAPS per bin else 0,
+        circular moving average over RESID_SMOOTH_BINS), or None without rows."""
+        P = self._resid_rows_for(exclude_lap).astype(float)
+        if P.shape[0] < RESID_MIN_LAPS or P.shape[1] == 0:
+            return None
+        cnt = np.sum(np.isfinite(P), axis=0)
+        med = np.zeros(P.shape[1])
+        ok = cnt >= RESID_MIN_LAPS
+        if not ok.any():                    # no bin has two laps: no residual at all
+            return None
+        med[ok] = np.nanmedian(P[:, ok], axis=0)
+        w = RESID_SMOOTH_BINS
+        h = w // 2
+        # circular: the bins either side of the line are neighbours
+        return np.convolve(np.pad(med, (h, w - 1 - h), mode="wrap"), np.ones(w) / w, mode="valid")
+
+    def resid(self, ld, exclude_lap=None) -> np.ndarray:
+        """r at unwrapped Lap Dist `ld` (any lap: taken modulo resid_len), for lap
+        `exclude_lap` (its own row left out; None = all rows). 0 where there is
+        no residual or ld is not finite: never NaN."""
+        ld = np.asarray(ld, float)
+        r = self.resid_bins(exclude_lap)
+        if r is None or not self.resid_len > 0:
+            return np.zeros(ld.shape)
+        fin = np.isfinite(ld)
+        out = np.zeros(ld.shape)
+        c = (np.arange(len(r)) + 0.5) * self.resid_ds
+        out[fin] = np.interp(np.mod(ld[fin], self.resid_len), c, r, period=self.resid_len)
+        return out
+
+    def resid_reason(self, exclude_lap=None) -> str | None:
+        """Why lap `exclude_lap` gets no residual (r = 0), or None when it has one."""
+        if self.resid_bins(exclude_lap) is not None:
+            return None
+        return self.resid_note or (f"fewer than {RESID_MIN_LAPS} other laps of this layout per place: "
+                                   "steering reference without the per-place residual (r = 0)")
+
+    def residual_summary(self) -> dict:
+        """The compact /ideal-lap summary: bins, laps (rows), rms (% of lock, the
+        all-laps r over the bins) and the note when there is none."""
+        r = self.resid_bins(None)
+        rows = 0 if self.resid_rows is None else int(len(self.resid_keys))
+        rms = (float(100.0 * np.sqrt(np.mean(r * r)) / self.lock_p995)
+               if r is not None and self.lock_p995 > 0 else None)
+        note = self.resid_reason(None)
+        return {"bins": 0 if self.resid_rows is None else int(np.asarray(self.resid_rows).shape[1]),
+                "laps": rows, "rms": rms if rms is None or np.isfinite(rms) else None, "note": note}
+
     def to_dict(self) -> dict:
-        d = asdict(self)
+        # PREVIOUSLY asdict(self): every field went out. The C5 rows (COTA: 20
+        # laps x ~2750 bins) must not grow the /ideal-lap response. Fix: the
+        # rows stay in the map cache, the API gets residual_summary().
+        d = {f.name: getattr(self, f.name) for f in fields(self) if f.name not in RESID_FIELDS}
         d["us"] = [float(x) for x in self.us]
+        d["residual"] = self.residual_summary()
         return d
 
     @classmethod
     def from_dict(cls, d: dict) -> "SteerMap":
-        # INPUTS_VERSION 1 dicts have one lag for both jobs: it was the gate's
+        # INPUTS_VERSION 1 dicts have one lag for both jobs: it was the gate's.
+        # The residual rows are not in a dict (to_dict leaves them out): none.
         kw = dict(d)
         kw.setdefault("gate_lag_s", kw["lag_s"])
-        return cls(**{k: kw[k] for k in cls.__dataclass_fields__})
+        return cls(**{k: kw[k] for k in cls.__dataclass_fields__ if k not in RESID_FIELDS})
 
 
 def _steer_arrays(states: list[State], lag: int = 0) -> dict:
@@ -515,12 +610,61 @@ def steer_lag_search(states: list[State], form: str):
     return (best, None) if best is not None else (None, first_refusal)
 
 
-def fit_steer_map(states: list[State], scope: str = "file") -> SteerMap | str:
+def _lap_ld(s: State) -> np.ndarray | None:
+    """The lap's unwrapped Lap Dist on its own samples (NaN past a short ld), or
+    None when it has none or no finite value."""
+    if getattr(s, "ld", None) is None:
+        return None
+    n = len(s.v)
+    ld = np.asarray(s.ld, float)[:n]
+    if len(ld) < n:
+        ld = np.r_[ld, np.full(n - len(ld), np.nan)]
+    return ld if np.isfinite(ld).any() else None
+
+
+def layout_len(states: list[State]) -> float | None:
+    """The layout length the laps' Lap Dist spans: the median over laps of their
+    largest unwrapped Lap Dist (unwrap_lap_dist's own default L), or None."""
+    tops = [float(np.nanmax(ld)) for ld in (_lap_ld(s) for s in states) if ld is not None]
+    tops = [t for t in tops if np.isfinite(t) and t > 0]
+    return float(np.median(tops)) if tops else None
+
+
+def _steer_resid_rows(states: list[State], keys: list, sm: SteerMap, lag: int) -> tuple:
+    """C5 rows (see RESID_BIN_M): (rows float32 [laps, bins], keys, L, ds, note).
+    Only the laps whose key is not None and that carry Lap Dist; L from them,
+    bins = round(L / RESID_BIN_M) of ds = L / bins (whole bins round the lap)."""
+    use = [(s, k, _lap_ld(s)) for s, k in zip(states, keys) if k is not None]
+    use = [(s, k, ld) for s, k, ld in use if ld is not None]
+    if not use:
+        return None, (), 0.0, RESID_BIN_M, RESID_NO_LD
+    L = layout_len([s for s, _, _ in use])
+    if L is None:
+        return None, (), 0.0, RESID_BIN_M, RESID_NO_LD
+    nb = max(1, int(round(L / RESID_BIN_M)))
+    ds = L / nb
+    rows, out_keys = [], []
+    for s, k, ld in use:
+        d = _steer_arrays([s], lag)
+        r = d["s"] - sm.steer(d["k"], d["gy"])          # the base map at the lap's own state
+        m = np.isfinite(r) & np.isfinite(ld) & (d["v"] > STEER_V_MIN)
+        b = np.minimum((np.mod(ld[m], L) / ds).astype(int), nb - 1)
+        acc, cnt = np.zeros(nb), np.zeros(nb)
+        np.add.at(acc, b, r[m])
+        np.add.at(cnt, b, 1)
+        rows.append(np.where(cnt > 0, acc / np.maximum(cnt, 1), np.nan))
+        out_keys.append(k)
+    return np.asarray(rows, np.float32), tuple(out_keys), float(L), float(ds), None
+
+
+def fit_steer_map(states: list[State], scope: str = "file", resid_keys: list | None = None) -> SteerMap | str:
     """The file's steering map (§2.3), or the refusal reason. Two lags
     (0-0.30 s), each the best R2 of its own form on the even laps: the gate lag
     (measured-slip form; I3 = r2_measured is scored there) and the served lag
     (US-map form; a, b, c0, us, r2_us at it). The gate does not re-check R2 at
-    the served lag."""
+    the served lag. resid_keys (one per state; None = not used for C5, e.g. a
+    group file of another layout): the C5 residual rows' keys, default each
+    lap's number (all laps of one file)."""
     # PREVIOUSLY an empty list fell into the loop below and read "no Yaw Rate in
     # the recording" (final review minor). Fix: its own reason.
     if not states:
@@ -568,9 +712,14 @@ def fit_steer_map(states: list[State], scope: str = "file") -> SteerMap | str:
         r2u = _heldout_r2(dos["s"][dos["m"]], (_X_us(dos, half_s[1]) @ half_s[2])[dos["m"]], STEER_MIN_N // 2)
     raw = np.abs(_cat(states, lambda s: s.steer))
     lock = float(np.percentile(raw[np.isfinite(raw)], 99.5))
-    return SteerMap(a=float(cob[0]), b=float(cob[1]), c0=float(cob[2]), us=[float(x) for x in uco],
-                    lock_p995=lock, lag_s=ls / GRID_HZ, r2_measured=r2m, r2_us=r2u, n=int(d["m"].sum()),
-                    scope=scope, gate_lag_s=lg / GRID_HZ)
+    sm = SteerMap(a=float(cob[0]), b=float(cob[1]), c0=float(cob[2]), us=[float(x) for x in uco],
+                  lock_p995=lock, lag_s=ls / GRID_HZ, r2_measured=r2m, r2_us=r2u, n=int(d["m"].sum()),
+                  scope=scope, gate_lag_s=lg / GRID_HZ)
+    # C5 (D1): the per-lap residual rows of the served map at the served lag
+    keys = [s.lap_number for s in states] if resid_keys is None else list(resid_keys)
+    rows, rk, rl, rds, note = _steer_resid_rows(states, keys, sm, ls)
+    sm.resid_rows, sm.resid_keys, sm.resid_len, sm.resid_ds, sm.resid_note = rows, rk, rl, rds, note
+    return sm
 
 
 # ---------------------------------------------------------------------------
@@ -654,7 +803,7 @@ def _thr_abs(tm: ThrottleMap, car, v, gxt, gy, poff) -> np.ndarray:
 
 
 def inputs_on_line(car, ln: dict, v, gxt, code, maps: InputMaps, ref: dict | None,
-                   absolute: bool = False, smooth_pedals: bool = True) -> dict:
+                   absolute: bool = False, smooth_pedals: bool = True, lap_number=None) -> dict:
     """Ideal inputs of profile (v, gxt) on the line (§2.1-§2.4). `code`: binding
     code per point (object array; None = no code rules). `ref`: driven_on_line
     of your lap on this line (thr_ref for the delta form, k_line for steering).
@@ -663,8 +812,11 @@ def inputs_on_line(car, ln: dict, v, gxt, code, maps: InputMaps, ref: dict | Non
     ALREADY 0.2 s smoothed (the driven ln["v"] of line_of): the maps were fitted
     on smoothed pedals against smoothed states, so the map at that state is
     already the smoothed pedal, and smoothing again would blur it twice.
+    lap_number: the analysed / reproduced lap; its own row is left out of the
+    steering residual (C5; None = every row, for a lap not among the map's).
     Returns brk, thr, steer (None where the map is missing), mode (-1 brake,
-    0 coast, 1 drive: the ideal state's, §2.4), abs and tc (bool)."""
+    0 coast, 1 drive: the ideal state's, §2.4), abs and tc (bool), and
+    steer_residual {applied, note} (None without a steering map)."""
     s, ds = np.asarray(ln["s"], float), float(ln["ds"])
     n, L = len(s), len(s) * float(ln["ds"])
     v, gxt = np.asarray(v, float), np.asarray(gxt, float)
@@ -674,7 +826,8 @@ def inputs_on_line(car, ln: dict, v, gxt, code, maps: InputMaps, ref: dict | Non
     sm_t = (lambda a, vv: _smooth_time(a, vv, ds)) if smooth_pedals else (lambda a, vv: np.asarray(a, float))  # noqa: E731
     brake, drive = _modes(maps, car, v, gxt, gy)
     mode = np.where(brake, -1, np.where(drive, 1, 0)).astype(int)
-    out = dict(brk=None, thr=None, steer=None, mode=mode, abs=np.zeros(n, bool), tc=np.zeros(n, bool))
+    out = dict(brk=None, thr=None, steer=None, mode=mode, abs=np.zeros(n, bool), tc=np.zeros(n, bool),
+               steer_residual=None)
     brk_raw = thr_raw = None
     if maps.brake is not None:
         # §2.1: absolute, clipped to the cap; abs where the map needs more than the cap. Lag 0.
@@ -724,19 +877,38 @@ def inputs_on_line(car, ln: dict, v, gxt, code, maps: InputMaps, ref: dict | Non
         sm = maps.steer
         k = ref.get("k_line") if ref is not None else None
         k = np.asarray(ln["ks"], float) if k is None else np.asarray(k, float)
-        out["steer"] = sm.steer(_ahead(k, s, v, sm.lag_s, L), _ahead(gy, s, v, sm.lag_s, L))
+        steer = sm.steer(_ahead(k, s, v, sm.lag_s, L), _ahead(gy, s, v, sm.lag_s, L))
+        # PREVIOUSLY the base map alone: it cannot carry what repeats at one place
+        # of the track (camber, kerbs, the usual line), and 4 of 17 files failed
+        # the strict steering limits on it. Fix (D1 = C5): + r(Lap Dist) of the
+        # OTHER laps (lap_number's own row left out), at the same lagged point.
+        # Lap Dist advances at the speed, so the point lag_s ahead is ld + lag_s v
+        # (not _ahead: interpolating the unwrapped ld round the closed line would
+        # blend L and 0 in the last grid step).
+        note = sm.resid_reason(lap_number)
+        ld = ln.get("lap_dist")
+        ld = None if ld is None else np.asarray(ld, float)
+        if note is None and (ld is None or len(ld) != n or not np.isfinite(ld).any()):
+            note = RESID_NO_LD_LINE
+        applied = note is None
+        if applied:
+            steer = steer + sm.resid(ld + sm.lag_s * v, exclude_lap=lap_number)
+        out["steer"] = steer
+        out["steer_residual"] = {"applied": applied, "note": note}
     return out
 
 
-def reproduce_inputs(car, ln: dict, gxt_ref, maps: InputMaps, ref: dict) -> dict:
+def reproduce_inputs(car, ln: dict, gxt_ref, maps: InputMaps, ref: dict, lap_number=None) -> dict:
     """The inputs `reproduce` scores: your driven profile through the ABSOLUTE
     maps (inputs_on_line, absolute=True), plus the TC rule on YOUR recorded TC
     (controller ruling R15): where ln["tc"] >= 0.5 in drive mode the pedal is
     100 % and tc True. The rule blends to 100 by the TC share smoothed 0.2 s in
     time, like your pedal (§2.4): exactly 100 inside a TC run, the plain
-    absolute map away from TC. No binding codes are used (your lap has none)."""
+    absolute map away from TC. No binding codes are used (your lap has none).
+    lap_number: your lap; the steering residual leaves its own row out (C5)."""
     # ln["v"] is your 0.2 s smoothed speed: no second smoothing (see inputs_on_line).
-    got = inputs_on_line(car, ln, ln["v"], gxt_ref, None, maps, ref, absolute=True, smooth_pedals=False)
+    got = inputs_on_line(car, ln, ln["v"], gxt_ref, None, maps, ref, absolute=True, smooth_pedals=False,
+                         lap_number=lap_number)
     if got["thr"] is not None and ln.get("tc") is not None:
         # WHY (§1.2, §2.2, §10 Q2 "flat, let TC work", answered 11/24/2026): while
         # TC cuts, drivers hold the pedal flat (p50 97-99 %), so the pedal no longer
@@ -784,7 +956,7 @@ def throttle_gate(n_left: int, excluded_share: float) -> str | None:
             f"(excluded {100 * excluded_share:.0f} %, {n_left} points left)")
 
 
-def reproduce(car, ln: dict, gxt_ref, maps: InputMaps, ref: dict, car_class: str) -> dict:
+def reproduce(car, ln: dict, gxt_ref, maps: InputMaps, ref: dict, car_class: str, lap_number=None) -> dict:
     """§3.1 "reproduce your lap": your driven profile (ln["v"], its kinematic
     gxt) through the ABSOLUTE maps (with the TC rule, reproduce_inputs) against
     your smoothed inputs. RMS: brake over
@@ -792,8 +964,11 @@ def reproduce(car, ln: dict, gxt_ref, maps: InputMaps, ref: dict, car_class: str
     0.2 s from your TC (R17; `throttle_excluded_share` = drive points left out,
     `throttle_points_left` = the rest; refused by throttle_gate), steering
     over v > 12 m/s in % of lock_p995. An input with no map or no samples has
-    rms None, pass False and its reason in `refused` (never a NaN number)."""
-    got = reproduce_inputs(car, ln, gxt_ref, maps, ref)
+    rms None, pass False and its reason in `refused` (never a NaN number).
+    lap_number: your lap. The steering is the served reference (C5), whose
+    residual must NOT be learned from the lap it reproduces: its row is left
+    out (`steer_residual` says whether a residual was applied, and why not)."""
+    got = reproduce_inputs(car, ln, gxt_ref, maps, ref, lap_number=lap_number)
     refused = {k: r for k, r in maps.refused.items() if k in ("brake", "throttle", "steer")}
     brk_ref, thr_ref = np.asarray(ref["brk_ref"], float), np.asarray(ref["thr_ref"], float)
 
@@ -834,7 +1009,7 @@ def reproduce(car, ln: dict, gxt_ref, maps: InputMaps, ref: dict, car_class: str
     lim_s = LIMITS["steer_hypercar"] if car_class == "Hypercar" else LIMITS["steer_other"]
     ok = lambda x, lim: x is not None and x <= lim  # noqa: E731
     return {"brake_rms": b, "throttle_rms": t, "throttle_excluded_share": excl, "throttle_points_left": n_left,
-            "steer_rms_pct_lock": st,
+            "steer_rms_pct_lock": st, "steer_residual": got.get("steer_residual"),
             "pass": {"brake": ok(b, LIMITS["brake"]), "throttle": ok(t, LIMITS["throttle"]), "steer": ok(st, lim_s)},
             "refused": refused}
 
@@ -1151,12 +1326,41 @@ def _ident(r) -> tuple:
     return (getattr(r, "file", None), getattr(r, "mtime", None), getattr(r, "size", None))
 
 
+def _resid_keys(own, reds: list) -> list:
+    """C5 residual key per state of `reds` (in order), None where the lap may
+    not give a row. Own laps (and, for a kept file, its original's laps: the
+    kept lap keeps its lap number there) are keyed by lap number, so the
+    analysed lap's own row can be left out; a group file's laps by
+    "<file>#<lap>", and only when it is the same track and layout as `own`
+    (layout length within ideal_store.LAYOUT_TOLERANCE): Lap Dist of another
+    layout is another place. Without a layout length for `own`, own laps only."""
+    from .ideal_store import LAYOUT_TOLERANCE          # local: ideal_store imports the fit modules
+    name = getattr(own, "file", None)
+    origin = (getattr(own, "meta", None) or {}).get("KeptFromFile")
+    track = getattr(own, "track", None)
+    L0 = layout_len(list(getattr(own, "laps", None) or []))
+    out = []
+    for r in reds:
+        rname = getattr(r, "file", None)
+        laps = list(getattr(r, "laps", None) or [])
+        if r is own or rname == name or (origin and rname == origin):
+            out += [s.lap_number for s in laps]
+            continue
+        L1 = layout_len(laps)
+        same = (L0 is not None and L1 is not None and getattr(r, "track", None) == track
+                and abs(L1 - L0) <= LAYOUT_TOLERANCE * min(L0, L1))
+        out += [f"{rname}#{s.lap_number}" if same else None for s in laps]
+    return out
+
+
 def fit_input_maps(own, group: list, car, car_key=None) -> InputMaps:
     """The three maps of `own` (a FileReduction): its own qualifying laps with
     >= MIN_FILE_LAPS of them (scope "file"), else pooled with the other files of
     `group` (scope "group"). Each fit's refusal or failure is its reason in
     `refused`; never raises for data reasons. car_key: what identifies `car`
-    (the fit fingerprint and path): the pedal maps depend on its drag / power."""
+    (the fit fingerprint and path): the pedal maps depend on its drag / power.
+    The steering residual (C5) takes rows only from laps of the same track and
+    layout (_resid_keys)."""
     own_laps = list(getattr(own, "laps", None) or [])
     if len(own_laps) >= MIN_FILE_LAPS:
         reds = [own]
@@ -1185,7 +1389,7 @@ def fit_input_maps(own, group: list, car, car_key=None) -> InputMaps:
     got, refused = {}, {}
     for k, fit in (("brake", lambda: fit_brake_map(states, car, scope=scope)),
                    ("throttle", lambda: fit_throttle_map(states, car, scope=scope)),
-                   ("steer", lambda: fit_steer_map(states, scope=scope))):
+                   ("steer", lambda: fit_steer_map(states, scope=scope, resid_keys=_resid_keys(own, reds)))):
         try:
             m = fit()
         except Exception as exc:              # one odd fit must not take the others with it
@@ -1243,8 +1447,13 @@ def _inputs_block(car, ln, raw, v_i, gxt_i, code, maps, corners, L, car_class, p
     # your profile's kinematic gxt, as ideal_lap._kinematic_gxt
     gxt_ref = (np.roll(v_ref, -1) ** 2 - v_ref ** 2) / (2 * G * float(ln["ds"])) + np.asarray(ln["grade"], float) \
         + car.drag(v_ref)
-    rep = reproduce(car, ln, gxt_ref, maps, ref, car_class)
-    ideal = inputs_on_line(car, ln, v_i, gxt_i, code, maps, ref)
+    # C5: the analysed lap's own row is left out of the steering residual, in
+    # the reproduce check and in the ideal's steering alike (a kept lap leaves
+    # out its copy in the original; a group file's rows have "<file>#<lap>"
+    # keys and are never left out; see fit_input_maps)
+    me = int(raw.get("n", -1))
+    rep = reproduce(car, ln, gxt_ref, maps, ref, car_class, lap_number=me)
+    ideal = inputs_on_line(car, ln, v_i, gxt_i, code, maps, ref, lap_number=me)
     rms = {"brake": rep["brake_rms"], "throttle": rep["throttle_rms"], "steer": rep["steer_rms_pct_lock"]}
     out_key = {"brake": "brk", "throttle": "thr", "steer": "steer"}
     why, keep = {}, {}
@@ -1279,7 +1488,6 @@ def _inputs_block(car, ln, raw, v_i, gxt_i, code, maps, corners, L, car_class, p
         a = np.abs(np.asarray(steer_you, float))
         a = a[np.isfinite(a)]
         lock = float(np.percentile(a, 99.5)) if len(a) else None
-    me = int(raw.get("n", -1))
     rest = [o for o in (others or []) if int(getattr(o, "lap_number", -2)) != me
             and getattr(o, "steer", None) is not None and getattr(o, "ld", None) is not None]
     corr = {}

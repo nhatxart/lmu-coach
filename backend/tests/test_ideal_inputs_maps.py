@@ -694,7 +694,7 @@ def test_steer_map_from_an_old_dict_takes_its_lag_as_the_gate_lag():
     sets gate_lag_s = lag_s (tolerant of old dicts)."""
     _, states = steer_states(SEEDS[0])
     d = _steer_fit(states).to_dict()
-    assert "gate_lag_s" in d and I.INPUTS_VERSION == 2
+    assert "gate_lag_s" in d and I.INPUTS_VERSION == 3        # 3: + the C5 residual (task 11)
     old = {k: v for k, v in d.items() if k != "gate_lag_s"}
     old["lag_s"] = 0.12
     back = I.SteerMap.from_dict(old)

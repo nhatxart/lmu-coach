@@ -36,8 +36,10 @@ fitted on its even laps (held out) and on all laps (as the app); test laps = its
   I1 brake map held out: gated on RMS <= 3.5 % pts; R2 (>= 0.93) reported, not gated (user D3)
   I2 throttle: gxa R2 >= 0.90, part RMS <= 10
   I3 steering (measured slips) held-out R2 >= 0.95 at the gate lag (the served map has its own lag)
-  I4 reproduce your lap (§3.1) per test lap
-  I5 another lap (inp_p3 method): brake absolute, throttle delta, steering absolute, RMS where
+  I4 reproduce your lap (§3.1) per test lap; steering is the served C5 reference (user D1:
+     base map + the per-Lap-Dist residual of the file's OTHER laps, never the reproduced lap)
+  I5 another lap (inp_p3 method): brake absolute, throttle delta, steering absolute (C5, the
+     residual from the even (fit) laps only), RMS where
      the laps differ by > 2 km/h <= brake 3.5 (Hypercar) / 4.5 (other classes, user D2), throttle
      14, steering 10 (Hypercar) or 13 % of lock. The brake map is the app's fit, so it leaves out
      samples within +-SMOOTH_N // 2 of ABS (task 9); at the target lap's ABS points (the same
@@ -448,8 +450,6 @@ def _another_lap_arrays(car, maps, s) -> dict:
         d["p_thr"] = np.where(drive, np.clip(tm.pedal(tm.fraction(gxa, v, gy, car.power(v, gy))), 0, 100), 0.0)
     else:
         d["p_thr"] = None
-    d["p_steer"] = (maps.steer.steer(s.yaw / np.maximum(v, 5.0), gy)
-                    if maps.steer is not None and s.yaw is not None else None)
     d["abs_pts"] = _abs_points(s.abs).astype(float)                    # D2: one-sided brake points
     if s.ld is not None:
         ld = np.asarray(s.ld, float)[:n]
@@ -457,6 +457,17 @@ def _another_lap_arrays(car, maps, s) -> dict:
     else:
         ld = np.concatenate([[0.0], np.cumsum(0.5 * (v[1:] + v[:-1]) / GRID_HZ)])
     d["ld"] = ld
+    d["p_steer"] = None
+    if maps.steer is not None and s.yaw is not None:
+        # PREVIOUSLY the base map alone. Fix (user D1 = C5): + r(Lap Dist) as the
+        # app serves it. `maps` here is the even-lap map, so its residual rows are
+        # the fit laps' only; the test lap's own row is left out all the same.
+        # The residual is looked up at the sample's OWN Lap Dist: the target is the
+        # steering delayed by the lag against the state at t, as the rows were
+        # binned. Without a recorded Lap Dist (the cumsum stand-in above) r = 0.
+        d["p_steer"] = maps.steer.steer(s.yaw / np.maximum(v, 5.0), gy)
+        if s.ld is not None:
+            d["p_steer"] = d["p_steer"] + maps.steer.resid(ld, exclude_lap=s.lap_number)
     return d
 
 
@@ -764,6 +775,9 @@ def probe_block(maps_fit, even_states: list, odd_states: list, car) -> dict:
             out["steer_served"] = {"a": float(cob[0]), "b": float(cob[1]), "c0": float(cob[2]),
                                    "us": [float(x) for x in uco], "lag_s": served[1] / GRID_HZ,
                                    "r2_fit": served[0]}
+        # C5 (user D1): the even-lap map's per-Lap-Dist residual, summarised
+        if maps_fit.steer is not None:
+            out["steer_residual"] = maps_fit.steer.residual_summary()
         # inp_p2 itself fitted at a FIXED 0.10 s (5 samples): the like-with-like numbers,
         # with its held-out R2 (fit even, score odd) at that lag
         d = II._steer_arrays(even_states, 5)

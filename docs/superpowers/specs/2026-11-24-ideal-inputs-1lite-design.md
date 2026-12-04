@@ -361,3 +361,19 @@ Answers to D1-D3 of the gate investigation. They change the §7 validation proto
   - I1 is gated on RMS <= 3.5 only; its R2 is reported with whether it would pass 0.93, for every file.
   - A failure with a measured number over its limit is still fail. For steering, that includes the served (all-lap) map refused by its R2 gate ("R2 ... < 0.95"): I3, I4 and I5 steering are fail. An R2 refusal of the report's even-lap half while the served map is fine is a data limit.
   - The run summary counts pass / data_limited / fail / excluded; the UI gate passes when no file is `fail`.
+
+
+## User decisions 12/3/2026 (continued): D1 = C5, D1b (built 12/4/2026, Task 11)
+
+These replace the "Pending" of D1 above. They change the app's steering reference (§2.3) and the report tool's I4 / I5 steering; the limits do not change.
+
+- **D1 = C5, the served steering reference:**
+  - `steer(s) = a k(s') + b US(gy(s')) + c0 + r(LD(s'))`, `s' = s + lag_s v(s)`. a, b, c0, US and the served lag are unchanged; I3 is unchanged.
+  - `r` = the per-place residual of the base map `a k + b US(gy) + c0` on the file's OTHER qualifying laps: per lap the mean of (steering delayed by the served lag − base map at that lap's own state) in 2 m bins of unwrapped game Lap Dist (samples v > 12 m/s); per bin the median over laps; a bin with fewer than 2 laps gives 0; then a moving average over 5 bins (10 m), circular over the lap. Constants `RESID_BIN_M`, `RESID_MIN_LAPS`, `RESID_SMOOTH_BINS`.
+  - Never learned from the lap being reproduced or analysed: its row is left out by lap number (`SteerMap.resid(ld, exclude_lap)`). A kept lap leaves out its copy in its original. A group file's laps are keyed `<file>#<lap>` and never left out.
+  - Scope: rows only from laps of the same track and layout (the file's own qualifying laps; in group scope also group files of the same track with a layout length within `ideal_store.LAYOUT_TOLERANCE`). Otherwise r = 0.
+  - No Lap Dist (on the laps or on the analysed lap's line): r = 0 with a note; never NaN.
+  - Storage: the per-lap rows stay in the in-memory map cache; `maps.steer` in the API carries only `residual {bins, laps, rms, note}` (rms in % of lock). `reproduce` carries `steer_residual {applied, note}`. `INPUTS_VERSION` = 3.
+  - Report tool: I4 uses the app path (the reproduced lap left out); I5 uses the even (fit) laps' residual, looked up at each test sample's own Lap Dist; PROBE reports `steer_residual`.
+  - What it means: the reference is "the map plus how this car is usually steered at this point of the track (your other laps)". On your own line, the ideal differs from you only by b (US(gy_ideal) − US(gy_you)); r is the same for both. Needs at least 3 qualifying laps on the layout (2 others per bin).
+- **D1b:** keep the measure. Daytona (BMW Hybrid) stays a fail: its two test laps each contain a slide with countersteer, which no car-and-track model reproduces. No slide windows are left out of I4 / I5.
