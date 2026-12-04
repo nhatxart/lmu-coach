@@ -223,6 +223,16 @@ def test_i2_r2_within_a_thousandth_is_data_limited_only_with_rms_passing(r2, rms
     assert out["status"] == status, out
 
 
+@pytest.mark.parametrize("r2,status", [(0.70, "fail"), (0.8985, "fail"),
+                                       (0.8995, "data_limited"), (0.95, "data_limited")])
+def test_i2_measured_r2_without_part_rms_is_not_hidden(r2, status):
+    """Fix round 2: score_throttle returns (r2, None) when the held-out half has too
+    few part-throttle samples; a measured R2 below its limit (beyond the slack) is
+    still fail, only a passing (or within-slack) R2 is a thin-half data limit."""
+    out = R._map_rows(_maps(throttle=_M(r2=r2, rms_pct_part=None)), False)["i2"]
+    assert out["status"] == status, out
+
+
 def test_i2_refused_throttle_is_data_limited():
     out = R._map_rows(_maps(refused={"throttle": "throttle map: fewer than 5 coast samples"}), False)["i2"]
     assert out["status"] == "data_limited" and "coast" in out["data_limits"][0]
@@ -327,12 +337,45 @@ def test_gate_skips_i3_when_steering_not_gated():
 
 def test_run_summary_counts_and_verdict():
     res = [{"inputs": {"gate": {"status": "pass"}}}, {"inputs": {"gate": {"status": "data_limited"}}},
-           {"inputs": {"excluded": "2 qualifying laps (< 3)"}}, None]
+           {"inputs": {"excluded": "2 qualifying laps (< 3)"}}]
     s = R.summarize_inputs(res)
-    assert s["counts"] == {"pass": 1, "data_limited": 1, "fail": 0, "excluded": 1, "no_result": 1}
-    assert s["ui_gate_pass"] is True
+    assert s["counts"] == {"pass": 1, "data_limited": 1, "fail": 0, "excluded": 1, "no_result": 0}
+    assert s["ui_gate_pass"] is True and s["provisional"] is None
     s = R.summarize_inputs(res + [{"inputs": {"gate": {"status": "fail"}}}])
     assert s["counts"]["fail"] == 1 and s["ui_gate_pass"] is False
+
+
+def test_run_summary_is_provisional_with_a_missing_result():
+    """Fix round 2 (minor 1): a file without a result (a crash) must not read as a
+    UI-gate PASS: the verdict is provisional and ui_gate_pass is None."""
+    s = R.summarize_inputs([{"inputs": {"gate": {"status": "pass"}}}, None])
+    assert s["counts"]["no_result"] == 1 and s["ui_gate_pass"] is None
+    assert s["provisional"] == "PROVISIONAL: 1 file(s) without a result"
+    assert "PROVISIONAL" in R.summary_line(s) and "UI gate PASS" not in R.summary_line(s)
+    s = R.summarize_inputs([{"inputs": {"gate": {"status": "fail"}}}, None])
+    assert s["ui_gate_pass"] is False                    # a fail is a fail whatever is missing
+    assert "UI gate PASS" in R.summary_line(R.summarize_inputs([{"inputs": {"gate": {"status": "pass"}}}]))
+
+
+def _i5_lap(abs_on: bool) -> dict:
+    """One _another_lap_arrays-shaped lap: recorded brake 60, map pedal 50 (the map
+    reads 10 pts low), steady speed, ABS on everywhere or nowhere."""
+    n = 200
+    return {"v": np.full(n, 40.0), "ld": np.arange(n) * 2.0, "brk": np.full(n, 60.0), "p_brk": np.full(n, 50.0),
+            "thr": np.zeros(n), "p_thr": None, "steer": None, "p_steer": None, "mode": np.full(n, -1.0),
+            "abs_pts": np.full(n, 1.0 if abs_on else 0.0)}
+
+
+def test_i5_one_sided_uses_the_lap_playing_the_ideal_not_the_reference():
+    """Fix round 2 (minor 3): A = lap i (the reference), B = lap j (playing the ideal).
+    ABS on the reference only: no forgiveness; ABS on lap j only: forgiven. Swapping
+    A and B in the code fails this test."""
+    ref_abs = R._i5_pair(_i5_lap(True), _i5_lap(False), lock=None)
+    e, one = ref_abs["brake"][0], ref_abs["brake"][2]
+    assert not one.any() and np.allclose(e, -10.0)
+    ideal_abs = R._i5_pair(_i5_lap(False), _i5_lap(True), lock=None)
+    e, one = ideal_abs["brake"][0], ideal_abs["brake"][2]
+    assert one.all() and np.allclose(e, 0.0)
 
 
 def test_inputs_rows_carry_status_and_gate_status():

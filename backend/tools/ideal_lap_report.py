@@ -1,5 +1,5 @@
 """
-Ideal lap validation (design docs/superpowers/specs/2026-11-10-ideal-lap-design.md §9).
+Ideal lap validation (design docs/superpowers/specs/2026-11-10-ideal-lap-design.md Â§9).
 
 One PAIR = (fit set, test laps); the test laps are never in the fit.
   --holdout odd  : fit on the even qualifying laps of --sim (plus any other --fit
@@ -9,18 +9,18 @@ One PAIR = (fit set, test laps); the test laps are never in the fit.
 Default: odd when --sim is among --fit, else file. Test laps = the 3 fastest
 qualifying laps of the test set (--laps).
 
-Prints one line per test lap with the §9 metrics, then the pair's summary:
+Prints one line per test lap with the Â§9 metrics, then the pair's summary:
   V1  load model R2 per wheel (test file) and axle-mean lam bias in hard cornering
-  GATE the pair's gate row (§15 V5, §15.x 3): main | low_confidence (still in the gate) |
+  GATE the pair's gate row (Â§15 V5, Â§15.x 3): main | low_confidence (still in the gate) |
       excluded_few_laps (any class with < 3 fit laps); the fit set's self-check (C3 gives `low` above sd 0.075)
   V2  level: 0.75 quantile of log(observed / predicted) on the held-out saturated samples (per
-      axle, pooled; the calibration's own statistic, §15 V5), the median printed after it
+      axle, pooled; the calibration's own statistic, Â§15 V5), the median printed after it
   V3  spread: log sd of the same
   V4  V2 inside the fit's beta (per pair; the share over pairs is the summary's job)
   V5  plain model (unclamped) at level x 1.10: share of the lap > 2 km/h under driven, worst km/h
-  V6  unclamped envelope time over the test laps (spread %), clamped reported; report only (§15 V5)
+  V6  unclamped envelope time over the test laps (spread %), clamped reported; report only (Â§15 V5)
   V6b fit on the even / odd / all laps of the fit set, plain model (no clamp, no measured power) on
-      the first test lap's line: spread % (report only; its limit comes from the first run, §15.x 4)
+      the first test lap's line: spread % (report only; its limit comes from the first run, Â§15.x 4)
   V7  (file holdout) ideal time fitted without vs with the test file (%)
   V8  (no tyre forces) ideal time for drag d2 x 0.7 / x 1.3 (s)
   V9  gain for laps within 1 % of the file's best: 0..3 % of the lap, gain_min > 0
@@ -31,12 +31,12 @@ Prints one line per test lap with the §9 metrics, then the pair's summary:
       taken from its even laps; setup_differs of the test file against the fit files
   V15 public lap times: driven %, ideal %, public_check (needs public_laptimes.json)
 
---inputs (ideal inputs, design 2026-11-24-ideal-inputs-1lite §7; --holdout odd): maps per FILE,
+--inputs (ideal inputs, design 2026-11-24-ideal-inputs-1lite Â§7; --holdout odd): maps per FILE,
 fitted on its even laps (held out) and on all laps (as the app); test laps = its odd laps.
   I1 brake map held out: gated on RMS <= 3.5 % pts; R2 (>= 0.93) reported, not gated (user D3)
   I2 throttle: gxa R2 >= 0.90, part RMS <= 10
   I3 steering (measured slips) held-out R2 >= 0.95 at the gate lag (the served map has its own lag)
-  I4 reproduce your lap (§3.1) per test lap
+  I4 reproduce your lap (Â§3.1) per test lap
   I5 another lap (inp_p3 method): brake absolute, throttle delta, steering absolute, RMS where
      the laps differ by > 2 km/h <= brake 3.5 (Hypercar) / 4.5 (other classes, user D2), throttle
      14, steering 10 (Hypercar) or 13 % of lock. The brake map is the app's fit, so it leaves out
@@ -48,7 +48,7 @@ fitted on its even laps (held out) and on all laps (as the app); test laps = its
 --summary JSON... : counts pass / data_limited / fail / excluded over --json outputs, and the verdict.
   I6 spread of the ideal's brake point / throttle pick-up per corner (median <= 6 m / 0.15 s)
   I7 plausibility violations (0)   I8 run time added (<= 0.5 s)   I6-I8 report only.
-  PROBE the even-lap maps in the probes' form (spec §1.1-§1.3). < 3 qualifying laps: excluded.
+  PROBE the even-lap maps in the probes' form (spec Â§1.1-Â§1.3). < 3 qualifying laps: excluded.
 
 Read-only on the recordings. Reductions are cached in --cache (default
 %TEMP%/ideal_lap_cache), never under data/.
@@ -122,7 +122,7 @@ def level_stats(car, axles, states) -> dict:
 
 
 def _stat(x) -> dict:
-    """V2 shift = the 0.75 quantile, the level's own statistic (design §15 V5;
+    """V2 shift = the 0.75 quantile, the level's own statistic (design Â§15 V5;
     PREVIOUSLY the median, which a q 0.75 calibration puts ~0.67 sd below 0);
     the median is reported next to it."""
     if not len(x):
@@ -174,7 +174,7 @@ def legacy_recorder(meta: dict) -> bool:
 
 
 def gate_row(car_class: str, n_fit: int, confidence: str, legacy: bool = False) -> dict:
-    """Design §15 V5 with §15.x 3: the gate takes every pair (Hypercar and
+    """Design Â§15 V5 with Â§15.x 3: the gate takes every pair (Hypercar and
     LMGT3) whose fit set has >= 3 qualifying laps. Low-confidence pairs
     (C3 or default terms) stay IN the gate (excluding them would make V3
     tautological) and are reported in their own row.
@@ -182,7 +182,7 @@ def gate_row(car_class: str, n_fit: int, confidence: str, legacy: bool = False) 
     1-2-lap Hypercar fits (Genesis Sarthe, Ferrari Road Atlanta, Valkyrie,
     Aston 2to1) were labelled main / low_confidence and counted in the gate.
     Fix: they are `excluded_few_laps`, whatever the class.
-    Gate decision 11/23/2026 (design §16): a pair with any file from the old
+    Gate decision 11/23/2026 (design Â§16): a pair with any file from the old
     recorder (`legacy`, see legacy_recorder) is `excluded_legacy_recorder`; such
     files stay low confidence in the app (the C3 rule), they are not gated."""
     if legacy:
@@ -195,7 +195,7 @@ def gate_row(car_class: str, n_fit: int, confidence: str, legacy: bool = False) 
 
 
 def v6b(fit_reds: list, car_class: str, lm, raw_line: dict) -> dict:
-    """Design §15 V4 C2 / §15.x 4 (report only, no limit yet): the fit on the
+    """Design Â§15 V4 C2 / Â§15.x 4 (report only, no limit yet): the fit on the
     even / odd / all laps of the fit set, each car's plain model (no clamp, no
     measured power) on the first test lap's line; spread = (max - min) / mean."""
     out = {}
@@ -214,7 +214,7 @@ def v6b(fit_reds: list, car_class: str, lm, raw_line: dict) -> dict:
     return out
 
 
-# ── --inputs: ideal inputs validation (design 2026-11-24-ideal-inputs-1lite §7) ──
+# â”€â”€ --inputs: ideal inputs validation (design 2026-11-24-ideal-inputs-1lite Â§7) â”€â”€
 # Inputs are per FILE, whatever --holdout says: maps fitted on the even qualifying
 # laps of --sim are the held-out maps (I4-I7 run on its odd laps with them); maps
 # fitted on all its laps are what the app serves (I1-I3 read their stored
@@ -312,8 +312,15 @@ def _map_rows(maps_app, has_steer: bool) -> dict:
                       and i2["rms_part"] <= I_LIMITS["i2"]["rms"])
     lim2 = []
     if not i2["pass"]:
-        if i2["r2"] is None or i2["rms_part"] is None:
+        # PREVIOUSLY any missing number was a thin half, but score_throttle returns
+        # (r2, None) when the half has a valid R2 and too few part-throttle samples: a
+        # measured R2 of 0.70 was hidden as data_limited (review, fix round 2). Fix: a
+        # missing part RMS is a data limit only with R2 passing or within the slack.
+        if i2["r2"] is None or (i2["rms_part"] is None
+                                and i2["r2"] >= I_LIMITS["i2"]["r2"] - I2_R2_SLACK):
             lim2 = [i2["reason"] or "I2: " + THIN_HALF]
+        elif i2["rms_part"] is None:
+            lim2 = []                          # a measured R2 under its limit: fail
         elif (i2["rms_part"] <= I_LIMITS["i2"]["rms"]
               and I_LIMITS["i2"]["r2"] - i2["r2"] < I2_R2_SLACK):
             lim2 = [f"I2 R2 {i2['r2']:.4f} below {I_LIMITS['i2']['r2']} by < {I2_R2_SLACK} with part RMS "
@@ -338,7 +345,7 @@ def _map_rows(maps_app, has_steer: bool) -> dict:
 
 
 def _i4(laps: list, car_class: str, has_steer: bool) -> dict:
-    """I4: "reproduce your lap" (§3.1) per test lap and input; a refused input
+    """I4: "reproduce your lap" (Â§3.1) per test lap and input; a refused input
     (e.g. the throttle TC-zone gate) has no number and does not pass."""
     from app import ideal_inputs as II
     lim_s = II.LIMITS["steer_hypercar"] if car_class == "Hypercar" else II.LIMITS["steer_other"]
@@ -453,6 +460,38 @@ def _another_lap_arrays(car, maps, s) -> dict:
     return d
 
 
+def _i5_pair(A: dict, B: dict, lock) -> dict | None:
+    """One ordered I5 pair: A = lap i (the reference), B = lap j (plays the ideal;
+    its inputs are predicted). None when the laps share < 2 points of the 2 m grid;
+    else {"diff": mask where the laps differ by > 2 km/h, k: (e, e0, one_sided or None)}
+    for each input both laps carry."""
+    grid = np.arange(max(A["ld"][0], B["ld"][0]) + 5, min(A["ld"][-1], B["ld"][-1]) - 5, 2.0)
+    if len(grid) < 2:
+        return None
+    on = lambda d, a: np.interp(grid, d["ld"], a)             # noqa: E731
+    out = {"diff": np.abs(on(B, B["v"]) - on(A, A["v"])) > DIFFER_MS}
+    for k, inp, pk in (("brake", "brk", "p_brk"), ("throttle", "thr", "p_thr"), ("steer", "steer", "p_steer")):
+        if A[pk] is None or B[pk] is None or A[inp] is None or B[inp] is None:
+            continue
+        if k == "steer" and not lock:
+            continue
+        ya, yb, pa, pb = on(A, A[inp]), on(B, B[inp]), on(A, A[pk]), on(B, B[pk])
+        if k == "throttle":
+            same = on(A, A["mode"]) == on(B, B["mode"])
+            pred = np.clip(np.where(same, ya + (pb - pa), pb), 0, 100)
+        else:
+            pred = pb
+        sc = 100.0 / lock if k == "steer" else 1.0
+        e, e0, os_ = sc * (pred - yb), sc * (ya - yb), None
+        if k == "brake":
+            # D2: lap j (B) plays the ideal; at ITS ABS points (margin mask, taken on
+            # the grid from the nearest sample) the error is one-sided. The "same as
+            # your lap" context (e0) stays the plain signed error.
+            e, os_ = _brake_error(pred, yb, on(B, B["abs_pts"]) >= 0.5)
+        out[k] = (e, e0, os_)
+    return out
+
+
 def another_lap(car, maps, test_states: list, car_class: str, has_steer: bool,
                 served_refused: dict | None = None) -> dict:
     """I5, ported from spikes/ideal-lap/inp_p3_delta.py: over all ordered pairs
@@ -471,31 +510,16 @@ def another_lap(car, maps, test_states: list, car_class: str, has_steer: bool,
         for j in range(len(L)):
             if i == j:
                 continue
-            A, B = L[i], L[j]
-            grid = np.arange(max(A["ld"][0], B["ld"][0]) + 5, min(A["ld"][-1], B["ld"][-1]) - 5, 2.0)
-            if len(grid) < 2:
+            pr = _i5_pair(L[i], L[j], lock)
+            if pr is None:
                 continue
             pairs += 1
-            on = lambda d, a: np.interp(grid, d["ld"], a)             # noqa: E731
-            diff = np.abs(on(B, B["v"]) - on(A, A["v"])) > DIFFER_MS
-            for k, inp, pk in (("brake", "brk", "p_brk"), ("throttle", "thr", "p_thr"), ("steer", "steer", "p_steer")):
-                if A[pk] is None or B[pk] is None or A[inp] is None or B[inp] is None:
+            diff = pr["diff"]
+            for k in ("brake", "throttle", "steer"):
+                if k not in pr:
                     continue
-                if k == "steer" and not lock:
-                    continue
-                ya, yb, pa, pb = on(A, A[inp]), on(B, B[inp]), on(A, A[pk]), on(B, B[pk])
-                if k == "throttle":
-                    same = on(A, A["mode"]) == on(B, B["mode"])
-                    pred = np.clip(np.where(same, ya + (pb - pa), pb), 0, 100)
-                else:
-                    pred = pb
-                sc = 100.0 / lock if k == "steer" else 1.0
-                e, e0 = sc * (pred - yb), sc * (ya - yb)
-                if k == "brake":
-                    # D2: lap j (B) plays the ideal; at its ABS points (margin mask, taken
-                    # on the grid from the nearest sample) the error is one-sided. The
-                    # "same as your lap" context (e0) stays the plain signed error.
-                    e, os_ = _brake_error(pred, yb, on(B, B["abs_pts"]) >= 0.5)
+                e, e0, os_ = pr[k]
+                if os_ is not None:
                     one["all"].append(os_)
                     one["d"].append(os_[diff])
                 acc[k]["pred"].append(e)
@@ -583,7 +607,7 @@ def _i6(laps: list) -> dict:
 
 def _i7(laps: list) -> dict:
     """I7 plausibility, per test lap: ideal brake above the map's cap; ideal
-    throttle outside 0..100; the ideal brakes >= 4 m (the §4 resolution) before
+    throttle outside 0..100; the ideal brakes >= 4 m (the Â§4 resolution) before
     you in a corner where its entry is faster: a higher minimum speed than
     yours while it arrives no faster at its own brake point (braking earlier
     from no more speed to carry more speed through is not plausible). Report only."""
@@ -636,14 +660,14 @@ def _i8(laps: list, fit_s: float) -> dict:
 
 def inputs_rows(car, car_class: str, maps_fit, maps_app, test_states: list, laps: list, fit_s: float,
                 steer_gated: bool = True, laps_heldout: list | None = None) -> dict:
-    """The I1-I8 rows of one file (design 2026-11-24 §7). maps_fit: fitted on
+    """The I1-I8 rows of one file (design 2026-11-24 Â§7). maps_fit: fitted on
     the even laps (held out: I5); maps_app: fitted on all laps (the app's: I1-I3
     read its held-out scores). laps: lap_inputs(...) of each test lap analysed
-    with maps_app, as the app does it (I4 is §3.1's per-request check; I6-I8);
+    with maps_app, as the app does it (I4 is Â§3.1's per-request check; I6-I8);
     laps_heldout: the same with maps_fit, I4 reported as `i4_heldout` (not gated).
     Every row has its threshold and a pass bool; `gate` = I1-I5.
     Steering rows apply when the laps carry steering, yaw and slips; they are
-    gated only with steer_gated (§7: old-recorder files are gated on brake and
+    gated only with steer_gated (Â§7: old-recorder files are gated on brake and
     throttle only, even where they recorded yaw and slips)."""
     has_steer = _has_steering(test_states)
     out = _map_rows(maps_app, has_steer)
@@ -691,11 +715,25 @@ def summarize_inputs(results: list) -> dict:
         else:                                 # a JSON from before D3 has no status: its pass bool
             g = inp["gate"]
             counts[g.get("status") or ("pass" if g.get("pass") else "fail")] += 1
-    return {"counts": counts, "ui_gate_pass": counts["fail"] == 0}
+    # Fix round 2: a file without a result (a crash) leaves the verdict open, not PASS:
+    # ui_gate_pass is None then (False whenever a file fails).
+    nr = counts["no_result"]
+    verdict = False if counts["fail"] else (None if nr else True)
+    return {"counts": counts, "ui_gate_pass": verdict,
+            "provisional": f"PROVISIONAL: {nr} file(s) without a result" if nr else None}
+
+
+def summary_line(s: dict) -> str:
+    """The printed run summary of summarize_inputs."""
+    c = s["counts"]
+    v = {True: "UI gate PASS (no fail)", False: "UI gate FAIL", None: "UI gate open"}[s["ui_gate_pass"]]
+    return (f"INPUTS SUMMARY pass {c['pass']} | data_limited {c['data_limited']} | fail {c['fail']} | "
+            f"excluded {c['excluded']} | no result {c['no_result']} | {v}"
+            + (f" | {s['provisional']}" if s["provisional"] else ""))
 
 
 def probe_block(maps_fit, even_states: list, odd_states: list, car) -> dict:
-    """Step 3 of the plan: the even-lap maps against the probes (spec §1.1-§1.3),
+    """Step 3 of the plan: the even-lap maps against the probes (spec Â§1.1-Â§1.3),
     like with like: brake a, e1, e0 and its even -> odd R2; the throttle table;
     the MEASURED-slip steering a, b (the probes' form; the app serves the
     understeer-map form) at the lag that fits the even laps best (the gate lag),
@@ -798,15 +836,11 @@ def main() -> int:
     ap.add_argument("--cache", type=Path, default=Path(os.environ.get("TEMP", tempfile.gettempdir())) / "ideal_lap_cache")
     ap.add_argument("--json", type=Path)
     ap.add_argument("--inputs", action="store_true",
-                    help="ideal inputs rows I1-I8 (design 2026-11-24 §7); needs --holdout odd")
+                    help="ideal inputs rows I1-I8 (design 2026-11-24 Â§7); needs --holdout odd")
     a = ap.parse_args()
     if a.summary:
         res = [json.loads(p.read_text(encoding="utf-8")) if p.is_file() else None for p in a.summary]
-        s = summarize_inputs(res)
-        c = s["counts"]
-        print(f"INPUTS SUMMARY pass {c['pass']} | data_limited {c['data_limited']} | fail {c['fail']} | "
-              f"excluded {c['excluded']}" + (f" | no result {c['no_result']}" if c["no_result"] else "")
-              + f" | UI gate {'PASS' if s['ui_gate_pass'] else 'FAIL'} (no fail)")
+        print(summary_line(summarize_inputs(res)))
         return 0
     if not a.fit or not a.sim:
         ap.error("--fit and --sim are required (or --summary)")
@@ -826,7 +860,7 @@ def main() -> int:
     else:
         fit_reds = [reds[p.name] for p in fits if p != sim]
         test_states = q
-    if a.inputs and len(q) < 3:                  # §7: reported as excluded, not run
+    if a.inputs and len(q) < 3:                  # Â§7: reported as excluded, not run
         print(f"PAIR {sim.name[-40:-7]} | {sim_red.car_model} | INPUTS excluded: {len(q)} qualifying laps (< 3)")
         if a.json:
             a.json.write_text(json.dumps({"pair": {"sim": sim.name}, "inputs": {"excluded": f"{len(q)} qualifying laps (< 3)"}}))
@@ -883,7 +917,7 @@ def main() -> int:
     entry = file_entry(sim, "sessions")
     rows = []
     # --inputs: maps per FILE (even laps held out, all laps as the app); a file
-    # with < 3 qualifying laps is reported as excluded, not run (§7)
+    # with < 3 qualifying laps is reported as excluded, not run (Â§7)
     inputs_out = probe = None
     maps_fit = maps_app = None
     inputs_laps, inputs_heldout, fit_s = [], [], 0.0
@@ -978,7 +1012,7 @@ def main() -> int:
           f" | V4 in beta {rows[0]['v4_in_beta'] if rows else None}"
           + (f" | V6 unclamped {v6['unclamped_pct']:.2f}% clamped {v6['clamped_pct']:.2f}% (report only)" if v6 else "")
           + f" | V6b {v6b_txt} (report only, no limit yet)")
-    ktf = info["kappa_trac"]                                           # §15.z2 guard
+    ktf = info["kappa_trac"]                                           # Â§15.z2 guard
     print(f"  V10 status {[x.status for x in axles]} terms {[x.terms for x in axles]} knee {[x.knee_deg for x in axles]} "
           f"knee_vs_v3 {[x.knee_vs_v3 for x in axles]} binding {rows[0]['v10']['binding'] if rows else None}"
           f" | kt {ktf['value']:.3f} {ktf['status']} envelope_ratio "
