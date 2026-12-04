@@ -668,6 +668,16 @@ def test_steer_map_from_an_old_dict_takes_its_lag_as_the_gate_lag():
     assert back.gate_lag_s == 0.12 and back.lag_s == 0.12
 
 
+def test_steer_map_round_trips_two_different_lags():
+    """Task 9 item 4: gate_lag_s survives to_dict -> JSON -> from_dict when it
+    differs from lag_s (the round-trip test above has equal lags, where the old-
+    dict fallback alone would restore it)."""
+    _, states = steer_states(SEEDS[0])
+    sm = replace(_steer_fit(states), gate_lag_s=0.0, lag_s=0.1)
+    back = I.SteerMap.from_dict(json.loads(json.dumps(sm.to_dict())))
+    assert back.gate_lag_s == 0.0 and back.lag_s == 0.1 and back == sm
+
+
 def test_steer_map_refuses_when_gy_has_no_spread():
     """The US map over [gy, gy|gy|] with one gy value is rank deficient: refusal, not numbers."""
     raws, _ = steer_states(SEEDS[0])
