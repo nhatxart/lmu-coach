@@ -809,10 +809,30 @@ def gate_failures(inp: dict) -> list:
     return out
 
 
+def _pair_error(inp: dict, row: str, k: str) -> str | None:
+    """The code exception behind a failing (row, input), else None: I1-I3 the row's `error`,
+    I4 the input's `errors`, I5 the input's `error`."""
+    r = inp.get(row) or {}
+    if row in _ROW_INPUT:
+        return r.get("error")
+    sub = r.get(k) or {}
+    return (sub.get("errors") or [None])[0] or sub.get("error")
+
+
 def uncovered_failures(name: str | None, inp: dict) -> list:
-    """The failures of a listed file that its KNOWN_EXCEPTIONS entry does not cover, as "i1 brake"."""
+    """The failures of a listed file that its KNOWN_EXCEPTIONS entry does not cover, as "i1 brake".
+    Ruling R37: an ERRORED (row, input) (a code exception) is never covered, whatever the entry
+    lists: the entry accepts a measured driving limit, not a crash. PREVIOUSLY a crash in Daytona's
+    i4/i5 steer counted as its known exception and the UI gate passed."""
     rows = (_known_entry(name) or {}).get("rows") or {}
-    return [f"{r} {k}" for r, k in gate_failures(inp) if k not in rows.get(r, [])]
+    out = []
+    for r, k in gate_failures(inp):
+        err = _pair_error(inp, r, k)
+        if err:
+            out.append(f"{r} {k} (error: {err})")
+        elif k not in rows.get(r, []):
+            out.append(f"{r} {k}")
+    return out
 
 
 def known_exception_note(name: str | None, inp: dict) -> str | None:

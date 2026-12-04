@@ -460,6 +460,39 @@ def test_e2_listed_file_with_an_uncovered_failure_fails(fails, uncovered):
     assert "UI gate FAIL" in line and uncovered in line and "not covered" in line
 
 
+@pytest.mark.parametrize("row", ["i4", "i5"])
+def test_e2_errored_steer_is_never_covered_by_a_known_exception(row):
+    """R37: a crash in a covered row/input is a bug, not the accepted driving limit."""
+    err = "steer map failed: ValueError: bad shape"
+    res = _res(BMW, "fail", DAYTONA_FAILS)
+    if row == "i4":
+        res["inputs"]["i4"]["steer"]["errors"] = [err]
+    else:
+        res["inputs"]["i5"]["steer"]["error"] = err
+    s = R.summarize_inputs([res, _res("a.duckdb", "pass")])
+    assert s["counts"]["fail"] == 1 and s["counts"]["known_exception"] == 0 and s["ui_gate_pass"] is False
+    line = R.summary_line(s)
+    assert "UI gate FAIL" in line and f"{row} steer" in line and err in line
+    assert R.known_exception_note(BMW, res["inputs"]).startswith("KNOWN EXCEPTION NOT COVERING")
+    # the same rows failing on a measured number stay covered
+    s = R.summarize_inputs([_res(BMW, "fail", DAYTONA_FAILS), _res("a.duckdb", "pass")])
+    assert s["counts"]["known_exception"] == 1 and s["ui_gate_pass"] is True
+
+
+def test_e2_errored_i3_is_never_covered():
+    old = dict(R.KNOWN_EXCEPTIONS)
+    try:
+        R.KNOWN_EXCEPTIONS["_15_LM-2026-10-29T03_48_22Z"] = {"rows": {"i3": ["steer"]}, "reason": "test"}
+        res = _res(BMW, "fail", {"i3": ["steer"]})
+        assert R.summarize_inputs([res])["counts"]["known_exception"] == 1
+        res["inputs"]["i3"]["error"] = "steer map failed: KeyError: 'x'"
+        s = R.summarize_inputs([res])
+        assert s["counts"]["fail"] == 1 and s["ui_gate_pass"] is False
+    finally:
+        R.KNOWN_EXCEPTIONS.clear()
+        R.KNOWN_EXCEPTIONS.update(old)
+
+
 def test_e2_fail_without_row_detail_is_not_covered():
     """A JSON whose failing rows cannot be read is not excused (nothing proves coverage)."""
     s = R.summarize_inputs([{"pair": {"sim": BMW}, "inputs": {"gate": {"status": "fail"}}}])
