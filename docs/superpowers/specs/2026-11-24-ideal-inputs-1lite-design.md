@@ -334,3 +334,14 @@ Keep the code base's habits ("PREVIOUSLY / Fix" comments, DevNotes entry, HANDOF
 
 
 **Answered 11/24/2026 (user accepted every recommendation):** Q1 steering = reference trace only, no advice (corrections flag instead); Q2 traction-limited exits = flat throttle with the TC band; Q3 yes, add brake bias, steering range and brake pressure to the recorder; Q4 one pedal per metre in this phase; Q5 HUD marker later; Q6 thresholds kept (brake point 4 m, pressure 5 points, throttle 0.1 s).
+
+
+## Errata 12/3/2026 (gate follow-up)
+
+Found by the gate investigation of 12/1/2026 and built in Task 9 (commits f7f4b30, d98c65e, 937f3fa). The text above is left as written; these notes replace it where they differ.
+
+- **§1.2 / §3.1:** the BMW table and the "BMW 49 %" full-throttle misread were the coast law extrapolating, not a pedal misread that the power rule fixes. The fitted coast law (least squares over [1, v, v², gy²]) was fed only corner samples, its v² term came out positive, and coast rose above the engine curve on the Fuji straight.
+- **§1.3 / §2.3:** steering has two lags. The gate lag (best in-sample fit of the measured-slip form, used for I3) is 0 s on these files; the served lag (best in-sample R² of the understeer-map form on the even laps, which the ideal trace uses) is its own, 0.08-0.20 s in the 12/3 run. `SteerMap.gate_lag_s` holds the first, `lag_s` the second.
+- **§2.1:** "ABS off" means no ABS sample within ±`SMOOTH_N // 2` samples (0.2 s window) on the same lap, in the brake fit, the brake score and the report tool's I5 brake. `abs_share` stays on the plain flag.
+- **§2.2:** the coast law is `coast(v) = -drag(v) + c0`, `c0 = min(0, median(gxa + drag(v)))` over the coast samples (throttle < 2 %, brake < 1 %, TC off, v > 8 m/s), stored as `coast = [c0 - d0, 0, -d2, 0]` over [1, v, v², gy²]. The floor is `THR_COAST_MIN_N` = 5 samples (was 200; the refusal names the count). When the even laps refuse at every lag, the throttle lag is searched on all laps; the held-out score stays even -> odd (None when the even half cannot fit). `INPUTS_VERSION` = 2.
+- **§7:** the v4 files do carry yaw, slips and steering (the run fits and reports steering on them; it is reported, not gated, there).

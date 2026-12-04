@@ -384,3 +384,45 @@ Held-out R2 (MF / v2 slip-binned), cornering cells; leave-one-file-out (Ferrari,
 - I6 (report only): median spread of the ideal's brake point 0.9-9.9 m, throttle pick-up 0.16-0.70 s (limit 6 m / 0.15 s) where a throttle map exists. I7: 0 violations on every file. I8: first request (map fit + block) 0.01-0.30 s.
 - The tool's corner matching across laps is by window position: the corner windows are numbered per lap, and a lap that misses one window renumbers the rest (Ferrari COTA 10/27).
 - OPEN: the UI (design step 9) waits on this report: the gate failed, so the owner decides. The recorder's `Brake Pressure` / `Rear Brake Bias` / `Steering Wheel Range` channels (11/26) are not used by the maps yet (no in-game recording has them). Intermittent on Windows: `PermissionError` in `IdealStore.save_profile` under `test_concurrent_saves_use_their_own_tmp_files` (a concurrent save can lose the rename; pre-existing, seen as a thread warning in the test run).
+
+### 12/3/2026
+Ideal inputs 1-lite, gate follow-up (Task 9, branch `ideal-inputs`; the build defects from the 12/1 gate investigation; no threshold, limit or protocol changed):
+- Coast law (f7f4b30): coast = -drag(v) + c0, c0 = min(0, median(gxa + drag(v))) over the coast samples; floor `THR_COAST_MIN_N` 200 -> 5. Why: drivers coast only in corners, so the old 4-term least squares got a positive v² term and coast rose above the engine curve on the Fuji straight (the "BMW 49 %" misread) or was refused for too few samples.
+- Throttle lag search falls back to all laps when the even half refuses at every lag (f7f4b30). Why: 4 files had no even-lap map at all; the held-out score stays even -> odd.
+- Brake ABS margin (f7f4b30): a sample within ±`SMOOTH_N // 2` samples of an ABS sample on the same lap counts as ABS in the brake fit and score. Why: the 0.2 s smoothing carried ABS stops into "ABS off" samples and biased the slope.
+- Steering two lags (f7f4b30, 937f3fa): `gate_lag_s` (measured-slip form, I3) and the served `lag_s` (understeer-map form, even laps). Why: the measured slip follows the wheel, so the gate lag is 0 s while the map the ideal uses lags 0.08-0.20 s. `INPUTS_VERSION` 2 (cached maps refit).
+- Report tool (d98c65e): the probe block and the I3 row show both lags; I5 brake uses the module's ABS mask.
+- Tests: full backend suite 616 passed, 22 skipped (before the branch 487 / 22). Spec errata at the end of `docs/superpowers/specs/2026-11-24-ideal-inputs-1lite-design.md`.
+- Real-file gate (`IDEAL_INPUTS_RUN_ALL.ps1`, 12/3): 12 of 22 run files PASS (before: 2 of 22), 5 excluded (< 3 qualifying laps: Mustang COTA, Genesis Sarthe x2, Aston RA 10/4 c, Lexus RA), 0 warnings.
+
+| file | gate | failed rows (measured) |
+|---|---|---|
+| Porsche COTA 11-09 | FAIL | i4 steer one lap 13.9 (<= 13.0) |
+| Porsche Barcelona 10-18 #91 | FAIL | i1 brake RMS 3.73; i2 R2 0.876 / part 11.6; i4 steer 13.3; i5 steer 13.1 |
+| Porsche Barcelona 10-26 a | FAIL | i2 R2 0.900 (0.89999) / part 9.9 |
+| Porsche Barcelona 10-26 b | FAIL | i1 brake R2 0.932 / RMS 4.14 |
+| Porsche Road Atlanta 10-26 | PASS | - |
+| Porsche Road Atlanta 10-27 | FAIL | i5 steer no score (even-lap steering split) |
+| Porsche Fuji 10-19 | FAIL | i5 brake 3.6 (<= 3.5) |
+| Porsche Sebring 10-15 | PASS | - |
+| BMW M4 Fuji 10-14 | PASS | - |
+| BMW M4 Fuji 10-15 | FAIL | i5 brake 4.3 |
+| BMW M4 Fuji 10-19 | FAIL | i5 brake 4.2 |
+| BMW M4 Imola 10-22 | PASS | - |
+| Ferrari COTA 10-27 | PASS | - |
+| Ferrari COTA 10-30 | PASS | - |
+| Ferrari Road Atlanta 10-18 | FAIL | i2, i4, i5 throttle refused (0 coast samples); i5 steer 10.6 (<= 10.0) |
+| BMW Hybrid Daytona 10-29 | FAIL | i4 steer 10.5 (<= 10.0); i5 steer 13.3 |
+| Valkyrie Sarthe 10-21 | PASS | - |
+| v4 Aston Road Atlanta 10-02 | PASS | (steering reported only) |
+| v4 Aston Road Atlanta 10-04 a | PASS | (steering reported only) |
+| v4 Aston Road Atlanta 10-04 b | PASS | (steering reported only; i4 10.4, i5 10.6) |
+| v4 Cadillac Road Atlanta 10-02 a | PASS | (steering reported only; i4 11.0) |
+| v4 Cadillac Road Atlanta 10-02 b | PASS | (steering reported only; i4 10.2 / 12.0, i5 13.6) |
+
+- Remaining failures by cause:
+  - Steering, the understeer map is the limit (decision D1): Porsche COTA, Barcelona #91, BMW Hybrid Daytona, Ferrari RA i5 steer.
+  - GT3 brake I5 on Fuji-type stops (D2): Porsche Fuji 3.6, BMW M4 Fuji 10/15 4.3, 10/19 4.2.
+  - Data-limited files (D3): Ferrari RA (no coasting at all), Barcelona #91 (4 laps, brake offset, part throttle 11.6), Barcelona 10/26 a (I2 R2 0.89999 against 0.90), Road Atlanta 10/27 (even-lap steering split).
+  - Not covered by D1-D3: Barcelona 10/26 b I1 brake (R2 0.932, RMS 4.14); the investigation expected 0.950 / 3.45 (pass). Not investigated yet.
+- OPEN: D1-D3 await the user; the UI (design step 9) stays gated until then.
