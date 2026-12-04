@@ -355,9 +355,9 @@ Answers to D1-D3 of the gate investigation. They change the §7 validation proto
 - **D2 GT3 brake I5:**
   - At the points where the lap playing the ideal had ABS (the module's ABS margin mask, `_abs_near` with `ABS_MARGIN_N`), the I5 brake error is one-sided: the map cannot see past the ABS limit, so where it reads less pedal than you pressed there is no error (error = max(pred - rec, 0)); where it reads more, the error counts. The normal signed error elsewhere. The share of points scored one-sided is reported.
   - I5 brake limit: 4.5 % pts for LMGT3 and every non-Hypercar class, 3.5 for Hypercar. I1 and I4 brake stay 3.5 for every class.
-  - Open: the task brief stated the opposite direction (min(pred - rec, 0)); the build follows the gate investigation's finding 3 and awaits the user's confirmation.
+  - Why max: at an ABS point the decel is capped by the tyre, so the map returns the pedal that capped decel implies and the recorded pedal exceeds it.
 - **D3 data-limited files:**
   - Every gated row (I1-I5) and the file's gate have a status pass | data_limited | fail. data_limited = the row fails only by a refusal or data limit the app itself shows. The data limits, exactly: a map refused with its reason string; an even/odd split that leaves a held-out half too thin to score (no score); I2 R2 below its limit by < 0.001 with the part-throttle RMS passing.
   - I1 is gated on RMS <= 3.5 only; its R2 is reported with whether it would pass 0.93, for every file.
-  - A failure with a measured number over its limit is still fail.
+  - A failure with a measured number over its limit is still fail. For steering, that includes the served (all-lap) map refused by its R2 gate ("R2 ... < 0.95"): I3, I4 and I5 steering are fail. An R2 refusal of the report's even-lap half while the served map is fine is a data limit.
   - The run summary counts pass / data_limited / fail / excluded; the UI gate passes when no file is `fail`.

@@ -133,10 +133,10 @@ def test_v2_statistic_is_the_075_quantile():
 # ── User decisions 12/3/2026 (gate): D2 one-sided ABS + GT3 brake I5 limit, D3 data limits ──
 
 def test_i5_brake_error_is_one_sided_at_abs_points():
-    """D2: where the lap playing the ideal had ABS (margin mask), the map cannot see
-    past the tyre limit: a map pedal BELOW your recorded one is no error there (any
-    pedal above the limit pedal gives the same decel), one ABOVE it still counts.
-    Elsewhere the normal signed error."""
+    """D2 (R31): where the lap playing the ideal had ABS (margin mask), the decel is
+    capped by the tyre, so the map returns the pedal that capped decel implies and the
+    recorded pedal exceeds it: a map pedal BELOW the recorded one is forgiven (error =
+    max(pred - rec, 0)), one ABOVE it still counts. Elsewhere the normal signed error."""
     pred = np.array([50.0, 50.0, 50.0, 50.0])
     rec = np.array([60.0, 40.0, 60.0, 40.0])
     on_abs = np.array([True, True, False, False])
@@ -228,11 +228,52 @@ def test_i2_refused_throttle_is_data_limited():
     assert out["status"] == "data_limited" and "coast" in out["data_limits"][0]
 
 
-def test_i3_refused_steering_is_data_limited_served_pass():
-    out = R._map_rows(_maps(refused={"steer": "steering map R2 0.912 < 0.95"}), True)["i3"]
-    assert out["status"] == "data_limited" and out["r2_measured"] == pytest.approx(0.912)
+R2_REFUSAL = "steering map R2 0.912 < 0.95"
+
+
+def test_i3_served_steering_refused_by_r2_is_a_fail():
+    """R32: the app's (served, all-lap) steering map refused by its R2 gate is a
+    measured number under its limit: fail, so I3 can fail."""
+    out = R._map_rows(_maps(refused={"steer": R2_REFUSAL}), True)["i3"]
+    assert out["status"] == "fail" and out["r2_measured"] == pytest.approx(0.912) and not out["data_limits"]
     sm = _M(r2_measured=0.97, r2_us=0.96, gate_lag_s=0.0, lag_s=0.1)
     assert R._map_rows(_maps(steer=sm), True)["i3"]["status"] == "pass"
+
+
+@pytest.mark.parametrize("reason", [
+    "no Yaw Rate in the recording (the steering map needs Steering Pos, Yaw Rate and Slip Angle)",
+    "no laps to fit the steering map on",
+    "no held-out steering R2: the odd laps have fewer than 200 steering samples or the even laps do not fit (3 odd samples)"])
+def test_i3_other_steering_refusals_stay_data_limited(reason):
+    out = R._map_rows(_maps(refused={"steer": reason}), True)["i3"]
+    assert out["status"] == "data_limited" and out["data_limits"] == [reason]
+
+
+def test_i5_steer_even_split_refused_by_r2_is_data_limited_only_with_served_map_fine():
+    """R32: the report's even-lap (half split) steering map refused by R2 is a data
+    limit while the served map is not refused; with the served map refused by R2 too,
+    I5 steering is fail."""
+    lims = R._i5_limits("LMGT3")
+    r = {"rms_differ": None, "applies": True}
+    ok = R._i5_input_status("steer", r, lims, {"steer": R2_REFUSAL}, served_refused={})
+    assert ok["status"] == "data_limited"
+    bad = R._i5_input_status("steer", r, lims, {"steer": R2_REFUSAL}, served_refused={"steer": R2_REFUSAL})
+    assert bad["status"] == "fail" and not bad["data_limits"]
+    # a missing channel stays a data limit even when the served map is refused for it
+    miss = "no Slip Angle in the recording (the steering map needs Steering Pos, Yaw Rate and Slip Angle)"
+    assert R._i5_input_status("steer", r, lims, {"steer": miss}, served_refused={"steer": miss})["status"] == "data_limited"
+
+
+def test_i4_steer_with_the_served_map_refused_by_r2_is_a_fail():
+    """R32: I4 uses the served map; its R2 refusal makes the steering row fail."""
+    def lap(reason):
+        rep = {"brake_rms": 2.0, "throttle_rms": 5.0, "steer_rms_pct_lock": None,
+               "pass": {"brake": True, "throttle": True, "steer": False}, "refused": {"steer": reason}}
+        return {"inputs": {"reproduce": rep}}
+    out = R._i4([lap(R2_REFUSAL)], "LMGT3", True)
+    assert out["steer"]["status"] == "fail" and out["status"] == "fail"
+    out = R._i4([lap("no Yaw Rate in the recording")], "LMGT3", True)
+    assert out["steer"]["status"] == "data_limited" and out["status"] == "data_limited"
 
 
 def _i4_lap(brake_rms, brake_pass, reason=None):

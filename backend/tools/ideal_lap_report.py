@@ -285,6 +285,11 @@ def _steer_r2_from_reason(reason: str | None):
     return float(m.group(1)) if m else None
 
 
+def _is_r2_refusal(reason: str | None) -> bool:
+    """A steering refusal by the R2 gate ("steering map R2 0.912 < 0.95"), not by missing data."""
+    return _steer_r2_from_reason(reason) is not None
+
+
 def _map_rows(maps_app, has_steer: bool) -> dict:
     """I1-I3: the app maps' held-out scores (fit even laps, score odd ones)."""
     # D3 (user 12/3/2026): every row has `status` pass | data_limited | fail and `data_limits`
@@ -321,10 +326,13 @@ def _map_rows(maps_app, has_steer: bool) -> dict:
           # task 9: r2_measured is scored at the gate lag, the served map at its own lag
           "gate_lag_s": None if s is None else s.gate_lag_s, "lag_s": None if s is None else s.lag_s}
     i3["pass"] = bool(has_steer and r2 is not None and r2 >= I_LIMITS["i3"]["r2"])
-    # A steering map below R2 0.95 is always refused, so a refused steering map (its reason
-    # names the R2) is data_limited as the brief lists it (RA 10/27's thin even half).
-    lim3 = [] if i3["pass"] or not has_steer else ([i3["reason"]] if i3["reason"] else
-                                                   ([] if r2 is not None else ["I3: " + THIN_HALF]))
+    # R32: maps_app is the SERVED (all-lap) map; its refusal by the R2 gate is a measured
+    # number under the limit, so fail. Other refusals (a missing channel, no laps, a thin
+    # half with no score) stay data limits. PREVIOUSLY every steering refusal was
+    # data_limited, so I3 could never fail.
+    lim3 = [] if i3["pass"] or not has_steer else (
+        [i3["reason"]] if i3["reason"] and not _is_r2_refusal(i3["reason"]) else
+        ([] if i3["reason"] or r2 is not None else ["I3: " + THIN_HALF]))
     i3["data_limits"], i3["status"] = lim3, _status(i3["pass"], lim3)
     return {"i1": i1, "i2": i2, "i3": i3}
 
@@ -351,9 +359,11 @@ def _i4(laps: list, car_class: str, has_steer: bool) -> dict:
                                      for lp in laps]
         # D3: a lap with no number but a reason is a refusal the app shows (data limit);
         # a lap with a number over the limit, or no number and no reason, is fail
+        # R32: I4 runs on the served map, so a steering R2 refusal there is fail
         bad = [p for p in per if not p["pass"]]
         lim = ([f"I4 {k}: {p['reason']}" for p in bad]
-               if bad and all(p["rms"] is None and p["reason"] for p in bad) else [])
+               if bad and all(p["rms"] is None and p["reason"] and not _is_r2_refusal(p["reason"])
+                              for p in bad) else [])
         row["data_limits"], row["status"] = lim, _status(row["pass"], lim)
         out[k] = row
     out["pass"] = all(out[k]["pass"] for k in ("brake", "throttle")) and (out["steer"]["pass"] or not has_steer)
@@ -382,7 +392,9 @@ def _abs_points(a) -> np.ndarray:
 # LIMIT pedal and cannot see how far past it you pressed: a map pedal BELOW your recorded one is
 # no error there, a map pedal ABOVE it still counts (gate investigation finding 3: "an error
 # counts only where the map's pedal is ABOVE yours"; the ABS-near bias was -3 to -6 pts).
-# NOTE the task brief worded it the other way round (min(pred - rec, 0)); see task-10-report.
+# Physics: at an ABS point the decel is capped by the tyre, so the map (decel -> pedal) returns
+# the pedal that capped decel implies, and your recorded pedal exceeds it: a lower prediction is
+# forgiven, error = max(pred - rec, 0). (Ruling R31; the task brief had the sign backwards.)
 def _brake_error(pred, rec, on_abs) -> tuple:
     """(error, one_sided mask): pred - rec, one-sided max(pred - rec, 0) at ABS points."""
     e = np.asarray(pred, float) - np.asarray(rec, float)
@@ -390,11 +402,15 @@ def _brake_error(pred, rec, on_abs) -> tuple:
     return np.where(on_abs, np.maximum(e, 0.0), e), on_abs
 
 
-def _i5_input_status(k: str, r: dict, lims: dict, refused: dict) -> dict:
-    """D3 status of one I5 input: pass on its limit; no score with the map refused =
-    data_limited (the reason); a number over the limit (or no score unexplained) = fail."""
+def _i5_input_status(k: str, r: dict, lims: dict, refused: dict, served_refused: dict | None = None) -> dict:
+    """D3 status of one I5 input: pass on its limit; no score with the (even-lap) map
+    refused = data_limited (the reason); a number over the limit (or no score
+    unexplained) = fail. R32: a steering R2 refusal of the even-lap split is a data
+    limit only while the SERVED (all-lap) map is not refused by its R2 gate too."""
     passed = bool(r["rms_differ"] is not None and r["rms_differ"] <= lims[k])
     lim = [] if passed or r["rms_differ"] is not None or not refused.get(k) else [f"I5 {k}: {refused[k]}"]
+    if lim and k == "steer" and _is_r2_refusal(refused.get(k)) and _is_r2_refusal((served_refused or {}).get(k)):
+        lim = []
     return {"pass": passed, "data_limits": lim, "status": _status(passed, lim)}
 
 
@@ -437,7 +453,8 @@ def _another_lap_arrays(car, maps, s) -> dict:
     return d
 
 
-def another_lap(car, maps, test_states: list, car_class: str, has_steer: bool) -> dict:
+def another_lap(car, maps, test_states: list, car_class: str, has_steer: bool,
+                served_refused: dict | None = None) -> dict:
     """I5, ported from spikes/ideal-lap/inp_p3_delta.py: over all ordered pairs
     (i, j) of the test laps, predict lap j's inputs on the Lap Dist grid (2 m):
     brake ABSOLUTE (the map at j's state), throttle DELTA (lap i's pedal plus
@@ -495,7 +512,7 @@ def another_lap(car, maps, test_states: list, car_class: str, has_steer: bool) -
         if k == "brake":                           # D2: the share of points scored one-sided
             share = lambda xs: float(np.concatenate(xs).mean()) if xs and sum(map(len, xs)) else None  # noqa: E731
             r["one_sided_share"], r["one_sided_share_differ"] = share(one["all"]), share(one["d"])
-        r.update(_i5_input_status(k, r, lims, maps.refused or {}))
+        r.update(_i5_input_status(k, r, lims, maps.refused or {}, served_refused))
         out[k] = r
     _row_status(out, ("brake", "throttle", "steer") if has_steer else ("brake", "throttle"))
     # Fewer than 2 test laps: no pair to score, so I5 is excluded (not gated), not failed
@@ -634,7 +651,7 @@ def inputs_rows(car, car_class: str, maps_fit, maps_app, test_states: list, laps
     if laps_heldout:
         out["i4_heldout"] = _i4(laps_heldout, car_class, has_steer)
         out["i4_heldout"]["report_only"] = True
-    out["i5"] = another_lap(car, maps_fit, test_states, car_class, has_steer)
+    out["i5"] = another_lap(car, maps_fit, test_states, car_class, has_steer, served_refused=maps_app.refused)
     out["i6"], out["i7"], out["i8"] = _i6(laps), _i7(laps), _i8(laps, fit_s)
     gate_steer = has_steer and steer_gated
     if not gate_steer:                    # the gate's view: brake and throttle only
