@@ -339,8 +339,8 @@ def test_run_summary_counts_and_verdict():
     res = [{"inputs": {"gate": {"status": "pass"}}}, {"inputs": {"gate": {"status": "data_limited"}}},
            {"inputs": {"excluded": "2 qualifying laps (< 3)"}}]
     s = R.summarize_inputs(res)
-    assert s["counts"] == {"pass": 1, "data_limited": 1, "fail": 0, "excluded": 1, "known_exception": 0,
-                           "no_result": 0}
+    assert s["counts"] == {"pass": 1, "data_limited": 1, "fail": 0, "excluded_laps": 1, "excluded_fit_laps": 0,
+                           "known_exception": 0, "no_result": 0}
     assert s["ui_gate_pass"] is True and s["provisional"] is None
     s = R.summarize_inputs(res + [{"inputs": {"gate": {"status": "fail"}}}])
     assert s["counts"]["fail"] == 1 and s["ui_gate_pass"] is False
@@ -386,7 +386,8 @@ def test_e1_inputs_rows_with_two_fit_laps_keep_their_rows_and_count_as_excluded(
     assert out["gate"]["status"] == "excluded" and out["gate"]["excluded_reason"] == "2 fit laps (< 3)"
     assert all(k in out for k in ("i1", "i2", "i3", "i4", "i5", "i6", "i7", "i8"))
     s = R.summarize_inputs([{"pair": {"sim": "x.duckdb"}, "inputs": out}])
-    assert s["counts"]["excluded"] == 1 and s["counts"]["pass"] == 0 and s["counts"]["fail"] == 0
+    assert s["counts"]["excluded_fit_laps"] == 1 and s["counts"]["excluded_laps"] == 0
+    assert s["counts"]["pass"] == 0 and s["counts"]["fail"] == 0
     assert _inputs_rows_n_fit(3)["gate"]["status"] != "excluded"
 
 
@@ -407,13 +408,62 @@ def _inputs_rows_n_fit(n):
 BMW = "BMW_Hybrid_15_LM-2026-10-29T03_48_22Z.duckdb"
 
 
-def _res(name, status):
-    return {"pair": {"sim": name}, "inputs": {"gate": {"status": status}}}
+DAYTONA_FAILS = {"i4": ["steer"], "i5": ["steer"]}          # Daytona's real failures (v6 run)
+
+
+def _inp(status, fails=None, fit=None):
+    """An --inputs JSON block: gate `status`; `fails` = {row: [failing inputs]} (I1-I3: the
+    row's own input), each listed input with status fail, the others pass."""
+    fails = fails or {}
+    out = {"gate": {"status": status, "failed": sorted(fails), "steer_gated": True}}
+    for row in ("i4", "i5"):
+        if row in fails:
+            out[row] = {"status": "fail",
+                        **{k: {"status": "fail" if k in fails[row] else "pass"} for k in ("brake", "throttle", "steer")}}
+    for row in ("i1", "i2", "i3"):
+        if row in fails:
+            out[row] = {"status": "fail"}
+    if fit is not None:
+        out["n_laps"] = {"fit": fit}
+    return out
+
+
+def _res(name, status, fails=None, fit=None):
+    if status == "fail" and fails is None:
+        fails = DAYTONA_FAILS
+    return {"pair": {"sim": name}, "inputs": _inp(status, fails, fit)}
 
 
 def test_e2_known_exception_is_listed_once_in_the_tool():
     assert R.known_exception(BMW) is not None and "countersteer" in R.known_exception(BMW)
     assert R.known_exception("Porsche-2026-10-29T03_48_22Z.duckdb") is None
+    # Important 2: the entry lists the rows and inputs it covers
+    assert R.KNOWN_EXCEPTIONS["_15_LM-2026-10-29T03_48_22Z"]["rows"] == DAYTONA_FAILS
+
+
+def test_e2_listed_file_failing_only_covered_rows_is_a_known_exception():
+    s = R.summarize_inputs([_res(BMW, "fail", DAYTONA_FAILS), _res("a.duckdb", "pass")])
+    assert s["counts"]["known_exception"] == 1 and s["counts"]["fail"] == 0 and s["ui_gate_pass"] is True
+    s = R.summarize_inputs([_res(BMW, "fail", {"i4": ["steer"]})])          # a subset is covered too
+    assert s["counts"]["known_exception"] == 1 and s["ui_gate_pass"] is True
+
+
+@pytest.mark.parametrize("fails,uncovered", [
+    ({"i1": ["brake"], "i4": ["steer"], "i5": ["steer"]}, "i1 brake"),
+    ({"i4": ["steer", "brake"], "i5": ["steer"]}, "i4 brake"),
+    ({"i5": ["throttle"]}, "i5 throttle")])
+def test_e2_listed_file_with_an_uncovered_failure_fails(fails, uncovered):
+    s = R.summarize_inputs([_res(BMW, "fail", fails), _res("a.duckdb", "pass")])
+    assert s["counts"]["fail"] == 1 and s["counts"]["known_exception"] == 0 and s["ui_gate_pass"] is False
+    assert s["known_exceptions"] == []
+    line = R.summary_line(s)
+    assert "UI gate FAIL" in line and uncovered in line and "not covered" in line
+
+
+def test_e2_fail_without_row_detail_is_not_covered():
+    """A JSON whose failing rows cannot be read is not excused (nothing proves coverage)."""
+    s = R.summarize_inputs([{"pair": {"sim": BMW}, "inputs": {"gate": {"status": "fail"}}}])
+    assert s["counts"]["fail"] == 1 and s["ui_gate_pass"] is False
 
 
 def test_e2_listed_fail_is_a_known_exception_and_the_verdict_passes():
@@ -439,9 +489,90 @@ def test_e2_listed_file_that_passes_says_the_exception_is_no_longer_needed():
 
 
 def test_e2_file_line_prints_known_exception():
-    assert R.known_exception_note(BMW, "fail").startswith("KNOWN EXCEPTION: ")
-    assert "no longer needed" in R.known_exception_note(BMW, "pass")
-    assert R.known_exception_note("other.duckdb", "fail") is None
+    assert R.known_exception_note(BMW, _inp("fail", DAYTONA_FAILS)).startswith("KNOWN EXCEPTION: ")
+    assert "no longer needed" in R.known_exception_note(BMW, _inp("pass"))
+    assert R.known_exception_note("other.duckdb", _inp("fail", DAYTONA_FAILS)) is None
+    note = R.known_exception_note(BMW, _inp("fail", {"i1": ["brake"], "i4": ["steer"]}))
+    assert note.startswith("KNOWN EXCEPTION NOT COVERING: i1 brake")
+
+
+# Important 3 / cheap (a): the summary splits < 3 qualifying laps from E1 and lists the
+# E1-excluded files that would fail
+def test_summary_splits_excluded_and_lists_e1_files_that_would_fail():
+    bar = "Porsche-_91-2026-10-18.duckdb"
+    res = [{"pair": {"sim": "g.duckdb"}, "inputs": {"excluded": "2 qualifying laps (< 3)"}},
+           {"pair": {"sim": bar}, "inputs": _inp("excluded", {"i1": ["brake"], "i2": ["throttle"]}, fit=2)},
+           {"pair": {"sim": "v.duckdb"}, "inputs": _inp("excluded", fit=2)},
+           _res("a.duckdb", "pass", fit=3)]
+    s = R.summarize_inputs(res)
+    assert s["counts"]["excluded_laps"] == 1 and s["counts"]["excluded_fit_laps"] == 2
+    assert s["counts"]["pass"] == 1 and s["counts"]["fail"] == 0 and s["ui_gate_pass"] is True
+    assert s["e1_would_fail"] == [{"file": bar, "rows": ["i1", "i2"]}]
+    line = R.summary_line(s)
+    assert "excluded_laps 1" in line and "excluded_fit_laps 2" in line
+    assert f"E1-excluded files that would fail: {bar} (i1,i2)" in line
+
+
+@pytest.mark.parametrize("fit,status,want", [(2, "fail", "excluded_fit_laps"), (2, "pass", "excluded_fit_laps"),
+                                             (3, "fail", "fail"), (3, "pass", "pass")])
+def test_summary_applies_e1_to_json_written_before_e1(fit, status, want):
+    """A JSON from before Task 12 has no `excluded` gate status: its n_laps.fit decides."""
+    s = R.summarize_inputs([{"pair": {"sim": "old.duckdb"}, "inputs": _inp(status, {"i1": ["brake"]}
+                                                                          if status == "fail" else None, fit=fit)}])
+    assert s["counts"][want] == 1
+    if want == "excluded_fit_laps" and status == "fail":
+        assert s["e1_would_fail"] == [{"file": "old.duckdb", "rows": ["i1"]}]
+
+
+def test_i2_slack_message_shows_the_gap_not_a_rounded_r2():
+    """Cheap (b): R2 0.89996 printed as "0.9000 below 0.9" hid the gap."""
+    out = R._map_rows(_maps(throttle=_M(r2=0.89996, rms_pct_part=9.0)), False)["i2"]
+    assert out["status"] == "data_limited" and "0.89996" in out["data_limits"][0]
+
+
+# Important 1: a code exception is a bug (fail, reason shown), a genuine refusal a data limit
+CRASH_B = "brake map failed: ValueError: bad shape"
+CRASH_INPUTS = "ideal inputs failed: RuntimeError: maps broke"
+
+
+def test_i1_map_exception_is_a_fail_with_the_reason_refusal_stays_data_limited():
+    out = R._map_rows(_maps(refused={"brake": CRASH_B}), False)["i1"]
+    assert out["status"] == "fail" and out["data_limits"] == [] and out["error"] == CRASH_B
+    out = R._map_rows(_maps(refused={"brake": "fewer than 400 braking samples"}), False)["i1"]
+    assert out["status"] == "data_limited" and out.get("error") is None
+
+
+def test_i2_i3_map_exception_is_a_fail():
+    out = R._map_rows(_maps(refused={"throttle": "throttle map failed: KeyError: 'x'",
+                                     "steer": "steer map failed: KeyError: 'y'"}), True)
+    assert out["i2"]["status"] == "fail" and out["i3"]["status"] == "fail"
+    assert out["i3"]["error"].startswith("steer map failed")
+
+
+@pytest.mark.parametrize("reason,status", [(CRASH_INPUTS, "fail"), (CRASH_B, "fail"),
+                                           ("brake map refused: fewer than 400 samples", "data_limited")])
+def test_i4_exception_is_a_fail_refusal_is_data_limited(reason, status):
+    out = R._i4([_i4_lap(2.0, True), _i4_lap(None, False, reason)], "LMGT3", False)
+    assert out["brake"]["status"] == status and out["status"] == status
+    if status == "fail":
+        assert out["brake"]["errors"] == [reason] and out["data_limits"] == []
+    # the block-level reason (no per-input refusal), as analyse_lap gives it
+    lap = {"inputs": {"reason": reason, "reproduce": None}}
+    out = R._i4([lap], "LMGT3", False)
+    assert out["brake"]["status"] == status and out["throttle"]["status"] == status
+
+
+def test_i5_map_exception_is_a_fail():
+    r = {"rms_differ": None, "applies": True}
+    st = R._i5_input_status("brake", r, R._i5_limits("LMGT3"), {"brake": CRASH_B})
+    assert st["status"] == "fail" and st["error"] == CRASH_B and st["data_limits"] == []
+
+
+def test_gate_lists_the_errors_of_failing_rows():
+    rows = _rows(i1="fail")
+    rows["i1"]["error"] = CRASH_B
+    g = R._gate(rows, gate_steer=True, has_steer=True)
+    assert g["status"] == "fail" and g["errors"] == [{"row": "i1", "reasons": [CRASH_B]}]
 
 
 def _i5_lap(abs_on: bool) -> dict:

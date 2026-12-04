@@ -46,13 +46,16 @@ fitted on its even laps (held out) and on all laps (as the app); test laps = its
      margin mask) the brake error is one-sided (user D2, see _brake_error).
   Each gated row has a status pass | data_limited | fail (user D3): data_limited = it fails only
   by a refusal or data limit the app itself shows (see _map_rows); a measured number over its
-  limit is fail. The file's gate status is the worst; the UI gate counts only `fail`.
+  limit is fail, and so is a code exception ("<k> map failed:", "ideal inputs failed:"). The
+  file's gate status is the worst; the UI gate counts only `fail`.
   E1 (user 12/4/2026): fewer than 3 fit laps (the even qualifying laps, MIN_FIT_LAPS) -> the
   file's gate status is `excluded` ("N fit laps (< 3)"); its rows are still printed and written.
-  E2 (user 12/4/2026): KNOWN_EXCEPTIONS (file-name substring -> reason) keep their real status;
-  a listed fail prints "KNOWN EXCEPTION: <reason>" and counts as known_exception, not fail.
---summary JSON... : counts pass / data_limited / fail / excluded / known_exception over --json
-  outputs, and the verdict (no fail outside the known exceptions).
+  E2 (user 12/4/2026): KNOWN_EXCEPTIONS (file-name substring -> {rows, reason}) keep their real
+  status; a listed fail whose every failing row/input is covered prints "KNOWN EXCEPTION:
+  <reason>" and counts as known_exception, any uncovered failure keeps it fail.
+--summary JSON... [--json OUT]: counts pass / data_limited / fail / excluded_laps /
+  excluded_fit_laps (E1) / known_exception over --json outputs, the E1-excluded files that would
+  fail, and the verdict (no fail outside the known exceptions); --json writes it as JSON.
   I6 spread of the ideal's brake point / throttle pick-up per corner (median <= 6 m / 0.15 s)
   I7 plausibility violations (0)   I8 run time added (<= 0.5 s)   I6-I8 report only.
   PROBE the even-lap maps in the probes' form (spec §1.1-§1.3). < 3 qualifying laps: excluded.
@@ -302,6 +305,15 @@ def _is_r2_refusal(reason: str | None) -> bool:
     return _steer_r2_from_reason(reason) is not None
 
 
+def _is_error(reason: str | None) -> bool:
+    """A code exception, not a refusal: "<k> map failed: <Exc>: ..." (fit_maps, ideal_inputs)
+    or "ideal inputs failed: <Exc>: ..." (the inputs block). Second final review, Important 1:
+    PREVIOUSLY any non-R2 reason was a data limit, so a crash read as data_limited. A crash is a
+    bug: the row is fail and the reason is shown (`error` / `errors`)."""
+    import re
+    return bool(reason) and bool(re.match(r"(brake|throttle|steer) map failed:|ideal inputs failed:", reason))
+
+
 def _map_rows(maps_app, has_steer: bool) -> dict:
     """I1-I3: the app maps' held-out scores (fit even laps, score odd ones)."""
     # D3 (user 12/3/2026): every row has `status` pass | data_limited | fail and `data_limits`
@@ -315,7 +327,7 @@ def _map_rows(maps_app, has_steer: bool) -> dict:
     # RMS 3.20, a narrower spread of y, not a worse map). PREVIOUSLY R2 and RMS were gated.
     i1["r2_would_pass"] = bool(i1["r2"] is not None and i1["r2"] >= I_LIMITS["i1"]["r2"])
     i1["pass"] = bool(i1["rms"] is not None and i1["rms"] <= I_LIMITS["i1"]["rms"])
-    lim1 = [] if i1["pass"] or i1["rms"] is not None else [i1["reason"] or "I1: " + THIN_HALF]
+    lim1 = [] if i1["pass"] or i1["rms"] is not None or _is_error(i1["reason"]) else [i1["reason"] or "I1: " + THIN_HALF]
     i1["data_limits"], i1["status"] = lim1, _status(i1["pass"], lim1)
 
     i2 = {"threshold": I_LIMITS["i2"], "r2": None if t is None else t.r2,
@@ -328,14 +340,18 @@ def _map_rows(maps_app, has_steer: bool) -> dict:
         # (r2, None) when the half has a valid R2 and too few part-throttle samples: a
         # measured R2 of 0.70 was hidden as data_limited (review, fix round 2). Fix: a
         # missing part RMS is a data limit only with R2 passing or within the slack.
-        if i2["r2"] is None or (i2["rms_part"] is None
-                                and i2["r2"] >= I_LIMITS["i2"]["r2"] - I2_R2_SLACK):
+        if _is_error(i2["reason"]):
+            lim2 = []                          # a code exception: fail (Important 1)
+        elif i2["r2"] is None or (i2["rms_part"] is None
+                                  and i2["r2"] >= I_LIMITS["i2"]["r2"] - I2_R2_SLACK):
             lim2 = [i2["reason"] or "I2: " + THIN_HALF]
         elif i2["rms_part"] is None:
             lim2 = []                          # a measured R2 under its limit: fail
         elif (i2["rms_part"] <= I_LIMITS["i2"]["rms"]
               and I_LIMITS["i2"]["r2"] - i2["r2"] < I2_R2_SLACK):
-            lim2 = [f"I2 R2 {i2['r2']:.4f} below {I_LIMITS['i2']['r2']} by < {I2_R2_SLACK} with part RMS "
+            # PREVIOUSLY "%.4f": R2 0.89996 printed "0.9000 below 0.9". Five digits and the gap.
+            gap = I_LIMITS["i2"]["r2"] - i2["r2"]
+            lim2 = [f"I2 R2 {i2['r2']:.5f} below {I_LIMITS['i2']['r2']} by {gap:.5f} (< {I2_R2_SLACK}) with part RMS "
                     f"{i2['rms_part']:.1f} passing"]
     i2["data_limits"], i2["status"] = lim2, _status(i2["pass"], lim2)
 
@@ -350,9 +366,11 @@ def _map_rows(maps_app, has_steer: bool) -> dict:
     # half with no score) stay data limits. PREVIOUSLY every steering refusal was
     # data_limited, so I3 could never fail.
     lim3 = [] if i3["pass"] or not has_steer else (
-        [i3["reason"]] if i3["reason"] and not _is_r2_refusal(i3["reason"]) else
+        [i3["reason"]] if i3["reason"] and not _is_r2_refusal(i3["reason"]) and not _is_error(i3["reason"]) else
         ([] if i3["reason"] or r2 is not None else ["I3: " + THIN_HALF]))
     i3["data_limits"], i3["status"] = lim3, _status(i3["pass"], lim3)
+    for r in (i1, i2, i3):                     # Important 1: the exception behind a fail, shown
+        r["error"] = r["reason"] if r["status"] == "fail" and _is_error(r["reason"]) else None
     return {"i1": i1, "i2": i2, "i3": i3}
 
 
@@ -379,11 +397,13 @@ def _i4(laps: list, car_class: str, has_steer: bool) -> dict:
         # D3: a lap with no number but a reason is a refusal the app shows (data limit);
         # a lap with a number over the limit, or no number and no reason, is fail
         # R32: I4 runs on the served map, so a steering R2 refusal there is fail
+        # Important 1: an exception ("... map failed:", "ideal inputs failed:") is fail, reason in `errors`
         bad = [p for p in per if not p["pass"]]
         lim = ([f"I4 {k}: {p['reason']}" for p in bad]
                if bad and all(p["rms"] is None and p["reason"] and not _is_r2_refusal(p["reason"])
-                              for p in bad) else [])
+                              and not _is_error(p["reason"]) for p in bad) else [])
         row["data_limits"], row["status"] = lim, _status(row["pass"], lim)
+        row["errors"] = list(dict.fromkeys(p["reason"] for p in bad if _is_error(p["reason"])))
         out[k] = row
     out["pass"] = all(out[k]["pass"] for k in ("brake", "throttle")) and (out["steer"]["pass"] or not has_steer)
     _row_status(out, ("brake", "throttle", "steer") if has_steer else ("brake", "throttle"))
@@ -396,6 +416,8 @@ def _row_status(out: dict, keys) -> None:
     sts = [out[k]["status"] for k in keys]
     out["status"] = "fail" if "fail" in sts else ("data_limited" if "data_limited" in sts else "pass")
     out["data_limits"] = [x for k in keys for x in out[k]["data_limits"]]
+    out["errors"] = list(dict.fromkeys(x for k in keys for x in (out[k].get("errors")
+                                                                 or ([out[k]["error"]] if out[k].get("error") else []))))
     out["pass"] = out["status"] == "pass"
 
 
@@ -430,7 +452,10 @@ def _i5_input_status(k: str, r: dict, lims: dict, refused: dict, served_refused:
     lim = [] if passed or r["rms_differ"] is not None or not refused.get(k) else [f"I5 {k}: {refused[k]}"]
     if lim and k == "steer" and _is_r2_refusal(refused.get(k)) and _is_r2_refusal((served_refused or {}).get(k)):
         lim = []
-    return {"pass": passed, "data_limits": lim, "status": _status(passed, lim)}
+    err = refused.get(k) if not passed and r["rms_differ"] is None and _is_error(refused.get(k)) else None
+    if err:                                    # Important 1: a map that threw is a bug, fail
+        lim = []
+    return {"pass": passed, "data_limits": lim, "status": _status(passed, lim), "error": err}
 
 
 def _rms(x) -> float | None:
@@ -724,6 +749,9 @@ def _gate(out: dict, gate_steer: bool, has_steer: bool, n_fit_laps: int | None =
     rows = [k for k in I_GATED if k not in skip]
     failed = [k for k in rows if out[k]["status"] == "fail"]
     limited = [{"row": k, "reasons": out[k]["data_limits"]} for k in rows if out[k]["status"] == "data_limited"]
+    # Important 1: the code exceptions behind failing rows, printed with the gate line
+    errors = [{"row": k, "reasons": out[k].get("errors") or [out[k]["error"]]} for k in failed
+              if out[k].get("errors") or out[k].get("error")]
     status = "fail" if failed else ("data_limited" if limited else "pass")
     few = n_fit_laps is not None and n_fit_laps < MIN_FIT_LAPS
     if few:
@@ -731,33 +759,73 @@ def _gate(out: dict, gate_steer: bool, has_steer: bool, n_fit_laps: int | None =
     return {"gated": list(I_GATED), "has_steering": has_steer, "steer_gated": gate_steer,
             "not_gated": sorted(skip), "status": status, "pass": status == "pass",
             "counts_against_ui": status == "fail", "failed": failed, "data_limited": limited,
-            "n_fit_laps": n_fit_laps,
+            "errors": errors, "n_fit_laps": n_fit_laps,
             "excluded_reason": f"{n_fit_laps} fit laps (< {MIN_FIT_LAPS})" if few else None}
 
 
 # E2 (user 12/4/2026): files whose inputs-gate failure is explained and accepted by the
-# user. File-name substring -> reason. A listed file keeps its real status and rows; the
-# run summary counts its fail as known_exception, and the UI-gate verdict is "no fail
-# outside this list". A listed file that passes is reported: the entry is no longer needed.
+# user. File-name substring -> {"rows": {row: [inputs covered]}, "reason"}. Keys MUST include
+# the recording timestamp, so one entry names one recording. A listed file keeps its real
+# status and rows; the run summary counts its fail as known_exception only when EVERY failing
+# row/input is in "rows" (second final review, Important 2: PREVIOUSLY a listed file was excused
+# whatever failed); otherwise it is fail and the summary names the uncovered failure. The
+# UI-gate verdict is "no fail outside this list". A listed file that passes is reported: the
+# entry is no longer needed.
 KNOWN_EXCEPTIONS = {
-    "_15_LM-2026-10-29T03_48_22Z": (
-        "steering: both test laps contain a slide with countersteer (rear slip 16.5 deg, steering 182 % of "
-        "lock); driving limit, kept as an honest fail (user 12/3/2026); the app hides the steering reference "
-        "per lap when reproduce fails"),
+    "_15_LM-2026-10-29T03_48_22Z": {
+        "rows": {"i4": ["steer"], "i5": ["steer"]},
+        "reason": (
+            "steering: both test laps contain a slide with countersteer (rear slip 16.5 deg, steering 182 % of "
+            "lock); driving limit, kept as an honest fail (user 12/3/2026); the app hides the steering reference "
+            "per lap when reproduce fails")},
 }
+_ROW_INPUT = {"i1": "brake", "i2": "throttle", "i3": "steer"}
+
+
+def _known_entry(name: str | None) -> dict | None:
+    return next((e for key, e in KNOWN_EXCEPTIONS.items() if name and key in name), None)
 
 
 def known_exception(name: str | None) -> str | None:
     """The KNOWN_EXCEPTIONS reason of a file name, else None."""
-    return next((why for key, why in KNOWN_EXCEPTIONS.items() if name and key in name), None)
+    e = _known_entry(name)
+    return e["reason"] if e else None
 
 
-def known_exception_note(name: str | None, status: str | None) -> str | None:
-    """The per-file line of a listed file: its reason when it fails, a note when it passes."""
+def gate_failures(inp: dict) -> list:
+    """The failing (row, input) pairs of an --inputs block: I1-I3 their own input, I4/I5 each
+    gated input with status fail ("?" where the JSON has no per-input detail)."""
+    g = inp.get("gate") or {}
+    if not g.get("failed"):
+        return [("?", "?")]                   # no row detail: nothing proves coverage
+    out = []
+    for row in g["failed"]:
+        if row in _ROW_INPUT:
+            out.append((row, _ROW_INPUT[row]))
+            continue
+        keys = ("brake", "throttle", "steer") if g.get("steer_gated", True) else ("brake", "throttle")
+        fl = [k for k in keys if ((inp.get(row) or {}).get(k) or {}).get("status") == "fail"]
+        out += [(row, k) for k in fl] or [(row, "?")]
+    return out
+
+
+def uncovered_failures(name: str | None, inp: dict) -> list:
+    """The failures of a listed file that its KNOWN_EXCEPTIONS entry does not cover, as "i1 brake"."""
+    rows = (_known_entry(name) or {}).get("rows") or {}
+    return [f"{r} {k}" for r, k in gate_failures(inp) if k not in rows.get(r, [])]
+
+
+def known_exception_note(name: str | None, inp: dict) -> str | None:
+    """The per-file line of a listed file: its reason when its failures are covered, the
+    uncovered failures when not, a note when it passes."""
     why = known_exception(name)
     if why is None:
         return None
+    status = (inp.get("gate") or {}).get("status")
     if status == "fail":
+        un = uncovered_failures(name, inp)
+        if un:
+            return f"KNOWN EXCEPTION NOT COVERING: {', '.join(un)} (fail); entry: {why}"
         return f"KNOWN EXCEPTION: {why}"
     if status == "pass":
         return f"KNOWN EXCEPTION no longer needed (the file passes): {why}"
@@ -766,33 +834,48 @@ def known_exception_note(name: str | None, status: str | None) -> str | None:
 
 def summarize_inputs(results: list) -> dict:
     """D3 run summary over the --json outputs of an --inputs run (None = no output):
-    counts pass / data_limited / fail / excluded / known_exception (/ no_result),
-    UI-gate verdict = no fail outside KNOWN_EXCEPTIONS (E2)."""
-    counts = {"pass": 0, "data_limited": 0, "fail": 0, "excluded": 0, "known_exception": 0, "no_result": 0}
-    known, not_needed = [], []
+    counts pass / data_limited / fail / excluded_laps (< 3 qualifying laps, not run) /
+    excluded_fit_laps (E1) / known_exception (/ no_result); e1_would_fail = the E1-excluded
+    files whose rows fail; UI-gate verdict = no fail outside KNOWN_EXCEPTIONS (E2)."""
+    # Second final review, Important 3: PREVIOUSLY one "excluded" count mixed files not run with
+    # E1-excluded ones, and a measured failure of an E1 file showed only in its own line.
+    counts = {"pass": 0, "data_limited": 0, "fail": 0, "excluded_laps": 0, "excluded_fit_laps": 0,
+              "known_exception": 0, "no_result": 0}
+    known, not_needed, e1_fail, uncovered = [], [], [], []
     for r in results:
         inp = (r or {}).get("inputs")
         name = ((r or {}).get("pair") or {}).get("sim")
         if not inp:
             counts["no_result"] += 1
         elif inp.get("excluded") or "gate" not in inp:
-            counts["excluded"] += 1
+            counts["excluded_laps"] += 1
         else:                                 # a JSON from before D3 has no status: its pass bool
             g = inp["gate"]
             st = g.get("status") or ("pass" if g.get("pass") else "fail")
+            fit = (inp.get("n_laps") or {}).get("fit")
+            # a JSON from before E1 has no `excluded` status: its fit-lap count decides
+            if st == "excluded" or (fit is not None and fit < MIN_FIT_LAPS):
+                counts["excluded_fit_laps"] += 1
+                if g.get("failed"):
+                    e1_fail.append({"file": name, "rows": list(g["failed"])})
+                continue
             why = known_exception(name)
             if st == "fail" and why is not None:
-                counts["known_exception"] += 1
-                known.append({"file": name, "reason": why})
-            else:
-                counts[st] += 1
-                if st == "pass" and why is not None:
-                    not_needed.append(name)
+                un = uncovered_failures(name, inp)
+                if not un:
+                    counts["known_exception"] += 1
+                    known.append({"file": name, "reason": why})
+                    continue
+                uncovered.append({"file": name, "failures": un})
+            counts[st] += 1
+            if st == "pass" and why is not None:
+                not_needed.append(name)
     # Fix round 2: a file without a result (a crash) leaves the verdict open, not PASS:
     # ui_gate_pass is None then (False whenever a file fails).
     nr = counts["no_result"]
     verdict = False if counts["fail"] else (None if nr else True)
     return {"counts": counts, "ui_gate_pass": verdict, "known_exceptions": known,
+            "exceptions_not_covering": uncovered, "e1_would_fail": e1_fail,
             "exceptions_not_needed": not_needed,
             "provisional": f"PROVISIONAL: {nr} file(s) without a result" if nr else None}
 
@@ -803,10 +886,16 @@ def summary_line(s: dict) -> str:
     known = s.get("known_exceptions") or []
     v = {True: "UI gate PASS (no fail" + (" outside the known exceptions)" if known else ")"),
          False: "UI gate FAIL", None: "UI gate open"}[s["ui_gate_pass"]]
+    e1 = s.get("e1_would_fail") or []
     return (f"INPUTS SUMMARY pass {c['pass']} | data_limited {c['data_limited']} | fail {c['fail']} | "
-            f"excluded {c['excluded']} | known_exception {c.get('known_exception', 0)} | "
-            f"no result {c['no_result']} | {v}"
+            f"excluded_laps {c['excluded_laps']} (< 3 qualifying laps, not run) | "
+            f"excluded_fit_laps {c['excluded_fit_laps']} (E1, < {MIN_FIT_LAPS} fit laps) | "
+            f"known_exception {c.get('known_exception', 0)} | no result {c['no_result']} | {v}"
             + (" | known exceptions: " + ", ".join(k["file"] for k in known) if known else "")
+            + "".join(f" | known exception not covered: {u['file']} fails {', '.join(u['failures'])}"
+                      for u in s.get("exceptions_not_covering") or [])
+            + (" | E1-excluded files that would fail: "
+               + ", ".join(f"{e['file']} ({','.join(e['rows'])})" for e in e1) if e1 else "")
             + ("".join(f" | exception no longer needed: {n} passes" for n in s.get("exceptions_not_needed") or []))
             + (f" | {s['provisional']}" if s["provisional"] else ""))
 
@@ -902,7 +991,8 @@ def print_inputs(out: dict) -> None:
                         + (", would fail " + ",".join(g["failed"]) if g["failed"] else "") + ")"}[g["status"]]
     print(f"  INPUTS GATE {word}"
           f" (steering {'gated' if g['steer_gated'] else 'reported only' if g['has_steering'] else 'none'})"
-          + "".join(f" [{d['row']}: {'; '.join(d['reasons'])}]" for d in g["data_limited"]))
+          + "".join(f" [{d['row']}: {'; '.join(d['reasons'])}]" for d in g["data_limited"])
+          + "".join(f" [{d['row']} ERROR: {'; '.join(d['reasons'])}]" for d in g.get("errors") or []))
     if out.get("known_exception"):
         print(f"  {out['known_exception']}")
 
@@ -926,7 +1016,10 @@ def main() -> int:
     a = ap.parse_args()
     if a.summary:
         res = [json.loads(p.read_text(encoding="utf-8")) if p.is_file() else None for p in a.summary]
-        print(summary_line(summarize_inputs(res)))
+        s = summarize_inputs(res)
+        print(summary_line(s))
+        if a.json:                               # the JSON summary (counts, e1_would_fail, ...)
+            a.json.write_text(json.dumps(s, indent=1), encoding="utf-8")
         return 0
     if not a.fit or not a.sim:
         ap.error("--fit and --sim are required (or --summary)")
@@ -1111,7 +1204,7 @@ def main() -> int:
         inputs_out = inputs_rows(car, sim_red.car_class, maps_fit, maps_app, test_states, inputs_laps, fit_s,
                                  steer_gated=not legacy_recorder(sim_red.meta), laps_heldout=inputs_heldout,
                                  n_fit_laps=len(q[0::2]))                    # E1: the even laps
-        inputs_out["known_exception"] = known_exception_note(sim.name, inputs_out["gate"]["status"])  # E2
+        inputs_out["known_exception"] = known_exception_note(sim.name, inputs_out)  # E2, scoped
         inputs_out["maps_app"] = {k: (None if getattr(maps_app, k) is None else getattr(maps_app, k).to_dict())
                                   for k in ("brake", "throttle", "steer")}
         inputs_out["refused_app"] = maps_app.refused
