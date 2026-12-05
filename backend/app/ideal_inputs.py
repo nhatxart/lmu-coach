@@ -25,7 +25,11 @@ from .ideal_state import GRID_HZ, LRU, SMOOTH_N, G, State, smooth
 # ABS margin, the steering map has its own served lag. Cached maps change.
 # 3 (task 11, 12/4/2026, user decision D1 = C5): the served steering adds the
 # per-Lap-Dist residual r(LD) of the file's other laps.
-INPUTS_VERSION = 3
+# 4 (UI plan Task 1, 12/4/2026): empty ABS bins are None, corner rows are never
+# dropped, steer_residual.applied_share, the trace's mode only for kept pedals,
+# the throttle clause in metres when the seconds round to 0.0, "No braking
+# needed here", no residual pooling between two files of unknown track.
+INPUTS_VERSION = 4
 BRAKE_MIN_N = 200            # braking samples (4 s at 50 Hz) for a brake map
 BRK_ON, THR_OFF = 3.0, 5.0   # % pedal: braking, and not on the throttle (§2.1)
 ABS_OFF = 0.5
@@ -46,7 +50,7 @@ class BrakeMap:
     r2: float | None
     rms_pct: float | None
     n: int
-    abs_share: list          # share of ABS active per 20 % pedal bin, 0-20 ... 80-100 %
+    abs_share: list          # share of ABS active per 20 % pedal bin, 0-20 ... 80-100 %; None: no samples
     cap: float               # p99 of the pedal while braking (brk_cap, §2.1)
     scope: str
 
@@ -60,7 +64,7 @@ class BrakeMap:
 
     def to_dict(self) -> dict:
         d = asdict(self)
-        d["abs_share"] = [float(x) for x in self.abs_share]
+        d["abs_share"] = [None if x is None else float(x) for x in self.abs_share]
         return d
 
     @classmethod
@@ -185,7 +189,9 @@ def fit_brake_map(states: list[State], car, scope: str = "file") -> BrakeMap | s
     share = []
     for lo, hi in zip(ABS_BINS[:-1], ABS_BINS[1:]):
         mm = on & (d["brk"] >= lo) & ((d["brk"] < hi) if hi < 100 else (d["brk"] <= hi))
-        share.append(float((d["abs"][mm] > ABS_OFF).mean()) if mm.any() else 0.0)    # empty bin: 0
+        # PREVIOUSLY an empty bin read 0.0, which says "no ABS" where nothing
+        # was measured (the UI would show it as a share). Fix: None (JSON null).
+        share.append(float((d["abs"][mm] > ABS_OFF).mean()) if mm.any() else None)
     # cap on the RAW pedal (the driver's real travel; smoothing rounds the peak off)
     raw = np.concatenate([np.asarray(s.brk, float) for s in states])
     cap = float(np.percentile(raw[raw > BRK_ON], 99))
@@ -513,8 +519,10 @@ class SteerMap:
                                    "steering reference without the per-place residual (r = 0)")
 
     def residual_summary(self) -> dict:
-        """The compact /ideal-lap summary: bins, laps (rows), rms (% of lock, the
-        all-laps r over the bins) and the note when there is none."""
+        """The compact /ideal-lap summary: bins, laps (rows), rms and the note
+        when there is none. rms: % of lock of r over the bins, over all laps of
+        the file (map-level), not the residual served to the analysed lap (that
+        one leaves the lap's own row out; see steer_residual in reproduce)."""
         r = self.resid_bins(None)
         rows = 0 if self.resid_rows is None else int(len(self.resid_keys))
         rms = (float(100.0 * np.sqrt(np.mean(r * r)) / self.lock_p995)
@@ -816,7 +824,7 @@ def inputs_on_line(car, ln: dict, v, gxt, code, maps: InputMaps, ref: dict | Non
     steering residual (C5; None = every row, for a lap not among the map's).
     Returns brk, thr, steer (None where the map is missing), mode (-1 brake,
     0 coast, 1 drive: the ideal state's, §2.4), abs and tc (bool), and
-    steer_residual {applied, note} (None without a steering map)."""
+    steer_residual {applied, applied_share, note} (None without a steering map)."""
     s, ds = np.asarray(ln["s"], float), float(ln["ds"])
     n, L = len(s), len(s) * float(ln["ds"])
     v, gxt = np.asarray(v, float), np.asarray(gxt, float)
@@ -891,10 +899,14 @@ def inputs_on_line(car, ln: dict, v, gxt, code, maps: InputMaps, ref: dict | Non
         if note is None and (ld is None or len(ld) != n or not np.isfinite(ld).any()):
             note = RESID_NO_LD_LINE
         applied = note is None
+        share = 0.0
         if applied:
             steer = steer + sm.resid(ld + sm.lag_s * v, exclude_lap=lap_number)
+            # resid() reads 0 where Lap Dist is not finite: the share of the
+            # line that really got the residual (the UI says so when < 1)
+            share = float(np.isfinite(ld).sum() / n) if n else 0.0
         out["steer"] = steer
-        out["steer_residual"] = {"applied": applied, "note": note}
+        out["steer_residual"] = {"applied": applied, "applied_share": share, "note": note}
     return out
 
 
@@ -1030,6 +1042,7 @@ CORR_MIN_N = 10                       # samples in the window for a corrections 
 CORR_MIN_OTHERS = 4                   # other laps (5 with yours) before "worst 20 %" means anything
 APEX_LINE = "Hold more speed at the apex: less brake, earlier part throttle"
 CORR_LINE = "More steering corrections than on your other laps here"
+NO_BRAKE_LINE = "No braking needed here: carry the speed"
 
 
 def _num(x, nd: int = 3):
@@ -1224,6 +1237,13 @@ def corner_events(ld, L: float, corners: list, you: dict, ideal: dict, v_ref, v_
         o = np.argsort(pos, kind="stable")
         idx, pos = idx[o], pos[o]
         if len(idx) < 2:
+            # PREVIOUSLY `continue`: the row was dropped, and the UI pairs these
+            # rows with analyse_lap's corner rows by n. Fix: the row stays, with
+            # no events (too short a window to place one) and no lines.
+            rows.append({"n": c.get("n"), "name": c.get("name"), "where": c.get("where"),
+                         "gain_s": c.get("gain_s"), "brake_point_m": None, "brake_peak_pct": None,
+                         "release_m": None, "throttle_on": None, "full_throttle": None,
+                         "corner_throttle_pct": None, "corrections": None, "lines": []})
             continue
         cut = lambda a: None if a is None else a[idx]  # noqa: E731
         Y = _events(pos, cut(yb), cut(yt), v_ref[idx])
@@ -1274,15 +1294,29 @@ def corner_events(ld, L: float, corners: list, you: dict, ideal: dict, v_ref, v_
             cl.append("%.0f %% %s pressure" % (abs(pk["delta"]), _wd(pk["delta"] < 0, "less", "more")))
         if rl["delta"] is not None and abs(rl["delta"]) >= TH["release_m"]:
             cl.append("release %.0f m %s" % (abs(rl["delta"]), _wd(rl["delta"] > 0, "later", "earlier")))
-        if cl:
+        # PREVIOUSLY an ideal that never brakes where you do read "Brake with
+        # 80 % less pressure": it is no braking at all. Fix: its own line
+        # (your peak > YOU_BRAKE, the ideal's below BRK_ON, the maps' "braking").
+        no_brake = (Z["peak"] is not None and Z["peak"] < BRK_ON
+                    and Y["peak"] is not None and Y["peak"] > YOU_BRAKE)
+        if no_brake:
+            cand["brake"] = NO_BRAKE_LINE
+        elif cl:
             # without the point clause the line still names the brake
             head = cl[0] if cl[0].startswith("Brake") else ("Brake with " + cl[0] if "pressure" in cl[0] else "Brake " + cl[0])
             cand["brake"] = ", ".join([head] + cl[1:])
         tl = []
         if ton["delta_m"] is not None and (abs(ton["delta_m"]) >= TH["throttle_m"]
                                            or (ton["delta_s"] is not None and abs(ton["delta_s"]) >= TH["throttle_s"])):
-            ts = ton["delta_s"] if ton["delta_s"] is not None else 0.0
-            tl.append("Throttle %.1f s %s" % (abs(ts), _wd(ton["delta_m"] < 0, "earlier", "later")))
+            word = _wd(ton["delta_m"] < 0, "earlier", "later")
+            ts = ton["delta_s"]
+            # PREVIOUSLY a missing or tiny time read "Throttle 0.0 s earlier" (a
+            # 6 m shift at 200 m/s is 0.03 s). Fix: the metres when the seconds
+            # would print 0.0 (only the >= 5 m rule can bring the clause then).
+            if ts is None or "%.1f" % abs(ts) == "0.0":
+                tl.append("Throttle %.0f m %s" % (abs(ton["delta_m"]), word))
+            else:
+                tl.append("Throttle %.1f s %s" % (abs(ts), word))
         if tfull["delta_m"] is not None and (abs(tfull["delta_m"]) >= TH["throttle_m"]
                                              or (tfull["delta_s"] is not None and abs(tfull["delta_s"]) >= TH["throttle_s"])):
             word = _wd(tfull["delta_m"] < 0, "earlier", "later")
@@ -1347,7 +1381,9 @@ def _resid_keys(own, reds: list) -> list:
             out += [s.lap_number for s in laps]
             continue
         L1 = layout_len(laps)
-        same = (L0 is not None and L1 is not None and getattr(r, "track", None) == track
+        # PREVIOUSLY two files without a track name matched (None == None) and
+        # pooled on layout length alone. Fix: an unknown track is no place.
+        same = (L0 is not None and L1 is not None and track is not None and getattr(r, "track", None) == track
                 and abs(L1 - L0) <= LAYOUT_TOLERANCE * min(L0, L1))
         out += [f"{rname}#{s.lap_number}" if same else None for s in laps]
     return out
@@ -1425,6 +1461,20 @@ def _empty_block(reason: str) -> dict:
             "corners": None, "note": INPUTS_NOTE}
 
 
+def _trace_mode(mode, near, brake_kept: bool, throttle_kept: bool) -> list | None:
+    """The ideal's mode at the driven-line points (-1 brake, 0 coast, 1 drive),
+    None where that mode's pedal is not kept (no map, or it does not reproduce
+    your lap); the whole array None when neither pedal is kept.
+    PREVIOUSLY the mode was served whole as soon as one pedal was kept, so a
+    refused throttle still showed drive points the UI could not back with a
+    pedal. Fix: a mode only for kept pedals."""
+    if not (brake_kept or throttle_kept):
+        return None
+    m = np.asarray(mode, int)[np.asarray(near, int)]
+    hide = ((m == -1) & (not brake_kept)) | ((m == 1) & (not throttle_kept))
+    return [None if h else int(x) for x, h in zip(m, hide)]
+
+
 def inputs_block(car, ln: dict, raw: dict, v_i, gxt_i, code, maps: InputMaps, corners: list, L: float,
                  car_class: str, points_at, nearest, mask_fn, others: list) -> dict:
     """The §5 `inputs` block. points_at(a): a grid array at the driven-line
@@ -1475,7 +1525,7 @@ def _inputs_block(car, ln, raw, v_i, gxt_i, code, maps, corners, L, car_class, p
     trace = {"brk_ref": pts(ref["brk_ref"], 2), "brk_ideal": pts(brk_i, 2),
              "thr_ref": pts(ref["thr_ref"], 2), "thr_ideal": pts(thr_i, 2),
              "steer_ref": pts(ref["steer_ref"], 4), "steer_ideal": pts(steer_i, 4),
-             "mode_ideal": np.asarray(ideal["mode"], int)[near] if pedal else None,
+             "mode_ideal": _trace_mode(ideal["mode"], near, brk_i is not None, thr_i is not None),
              "abs_ideal": np.asarray(ideal["abs"], bool)[near] if brk_i is not None else None,
              "tc_ideal": np.asarray(ideal["tc"], bool)[near] if thr_i is not None else None}
 

@@ -362,3 +362,66 @@ def test_straight_rows_are_skipped():
     rows = run(corners=[{"kind": "straight", "n": None, "s0": 0.0, "s1": 290.0, "gain_s": 0.0},
                         corner("entry")])
     assert [r["n"] for r in rows] == [1]
+
+
+# ── UI wording (Task 1 of the ideal-inputs UI plan) ────────────────────────
+
+def test_throttle_clause_in_metres_when_seconds_round_to_zero():
+    # 6 m earlier at 200 m/s = 0.03 s: "0.0 s" would be printed. PREVIOUSLY
+    # "Throttle 0.0 s earlier"; now the metres.
+    fast = np.full(len(LD), 200.0)
+    row = run(where="exit", ideal_kw={"thr0": 404.0}, v_ref=fast, v_i=fast)[0]
+    assert row["throttle_on"]["delta_m"] == pytest.approx(-6, abs=0.05)
+    assert abs(row["throttle_on"]["delta_s"]) < 0.05
+    assert row["lines"][0] == "Throttle 6 m earlier, flat 6 m earlier"
+    assert not any("0.0 s" in s for s in row["lines"])
+
+
+def test_throttle_clause_in_metres_when_seconds_are_none():
+    # the ideal's speed 0 at its pick-up: delta_s None (no time), the metres show
+    v_i = np.zeros(len(LD))
+    row = run(where="exit", ideal_kw={"thr0": 404.0}, v_i=v_i)[0]
+    assert row["throttle_on"]["delta_s"] is None and row["throttle_on"]["delta_m"] == pytest.approx(-6, abs=0.05)
+    assert row["lines"][0].startswith("Throttle 6 m earlier")
+    assert not any(" s " in s for s in row["lines"])
+
+
+NO_BRAKE = "No braking needed here: carry the speed"
+
+
+def test_no_braking_needed_when_the_ideal_never_brakes():
+    row = run(ideal_kw={"peak": 0.0})[0]
+    assert row["brake_peak_pct"]["delta"] == pytest.approx(-80, abs=0.01)
+    assert row["lines"] == [NO_BRAKE]
+    assert not any("pressure" in s for s in row["lines"])
+    assert I.NO_BRAKE_LINE == NO_BRAKE
+
+
+def test_no_braking_line_needs_your_brake_and_an_ideal_without():
+    # neither brakes: no brake line at all
+    assert run(you_kw={"peak": 0.0}, ideal_kw={"peak": 0.0})[0]["lines"] == []
+    # you barely touch it (4 % <= 5): no line
+    assert run(you_kw={"peak": 4.0}, ideal_kw={"peak": 0.0})[0]["lines"] == []
+    # the ideal brakes a little (20 %): the pressure clause, not "no braking"
+    row = run(ideal_kw={"peak": 20.0, "bp": 330.0})[0]
+    assert row["lines"] and NO_BRAKE not in row["lines"] and "less pressure" in row["lines"][0]
+    # without an ideal brake map nothing is known: no line either
+    yb, yt = pedals()
+    rows = I.corner_events(LD, L, [corner()], {"brk_ref": yb, "thr_ref": yt},
+                           {"brk": None, "thr": yt, "mode": mode_of(np.zeros_like(yt), yt)},
+                           speed(), speed(), {}, _window_mask)
+    assert NO_BRAKE not in rows[0]["lines"]
+
+
+def test_short_window_row_is_kept_with_none_events():
+    # c2's window (301.0..301.5 m on the 2 m grid) holds no grid point: the row
+    # stays (alignment by n) with None events and no lines. PREVIOUSLY dropped.
+    c1, c2 = corner("entry", n=1), corner("mid", n=2, s0=301.0, s1=301.5)
+    rows = run(corners=[c1, c2], v_ref=speed(ld=LD2), v_i=speed(ld=LD2), ld=LD2)
+    assert [r["n"] for r in rows] == [1, 2]
+    r = rows[1]
+    assert r["name"] == "T2" and r["where"] == "mid" and r["gain_s"] == 0.25 and r["lines"] == []
+    for k in ("brake_point_m", "brake_peak_pct", "release_m", "throttle_on", "full_throttle",
+              "corner_throttle_pct", "corrections"):
+        assert r[k] is None, k
+    assert rows[0]["brake_point_m"] is not None            # the normal row still has its events

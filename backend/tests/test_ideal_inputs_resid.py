@@ -197,8 +197,9 @@ def test_to_dict_has_the_summary_not_the_rows():
     assert back == sm and back.resid_rows is None    # the rows live in the map cache only
 
 
-def test_inputs_version_is_3_and_invalidates_the_map_cache(monkeypatch):
-    assert I.INPUTS_VERSION == 3
+def test_inputs_version_is_4_and_invalidates_the_map_cache(monkeypatch):
+    # 4 (UI plan Task 1): null ABS bins, kept corner rows, applied_share, wording
+    assert I.INPUTS_VERSION == 4
     car, _, states = synthetic_file(SEEDS[0])
     own = SimpleNamespace(file="v.duckdb", mtime=1.0, size=2, meta={}, track="T", laps=states[:3])
     I._MAPS_CACHE.clear()
@@ -341,3 +342,47 @@ def test_inputs_block_reproduces_without_the_analysed_lap(monkeypatch):
                          float(n * ln["ds"]), "LMGT3", lambda a: a, np.arange(n), lambda *a: None, states)
     assert seen["reproduce"] == 3 and 3 in seen["on_line"], (seen, blk.get("reason"))
     assert blk["reproduce"]["steer_residual"]["applied"]
+
+
+def test_applied_share_is_the_finite_lap_dist_share():
+    raws, _, sm = offset_file()
+    raw = raws[0]
+    ln = SV.line_of(raw)
+    ref = I.driven_on_line(ln, raw)
+    n = len(ln["s"])
+
+    def on(ln_, m):
+        return I.inputs_on_line(None, ln_, ln_["v"], np.zeros(n), None, I.InputMaps(None, None, m, {}), ref,
+                                absolute=True, smooth_pedals=False, lap_number=0)["steer_residual"]
+    full = on(ln, sm)
+    assert full["applied"] is True and full["applied_share"] == pytest.approx(1.0)
+    k = n // 4
+    ln2 = dict(ln, lap_dist=np.r_[np.full(k, np.nan), np.asarray(ln["lap_dist"], float)[k:]])
+    part = on(ln2, sm)
+    assert part["applied"] is True and part["applied_share"] == pytest.approx((n - k) / n)
+    none = on(ln, _no_resid(sm))
+    assert none["applied"] is False and none["applied_share"] == 0.0
+    # it reaches the reproduce block
+    assert _repro(raw, sm, 0)["steer_residual"]["applied_share"] == pytest.approx(1.0)
+
+
+def test_resid_keys_never_pool_two_unknown_tracks():
+    car, _, states = synthetic_file(SEEDS[0])
+    st = states[:4]
+    own = _red("own.duckdb", None, st[:2])
+    other = _red("other.duckdb", None, st[2:4])
+    assert I._resid_keys(own, [own, other]) == [0, 1, None, None]
+    # the same with a known track pools (the rule can fail)
+    own_t, other_t = _red("own.duckdb", "T", st[:2]), _red("other.duckdb", "T", st[2:4])
+    assert I._resid_keys(own_t, [own_t, other_t]) == [0, 1, "other.duckdb#2", "other.duckdb#3"]
+
+
+RMS_WORDS = "over all laps of the file (map-level), not the residual served to the analysed lap"
+
+
+def test_residual_rms_is_documented_as_map_level():
+    from pathlib import Path
+    norm = lambda s: " ".join(s.split())  # noqa: E731
+    assert RMS_WORDS in norm(I.SteerMap.residual_summary.__doc__)
+    handoff = Path(__file__).resolve().parents[2] / "docs" / "HANDOFF.md"
+    assert RMS_WORDS in norm(handoff.read_text(encoding="utf-8"))
