@@ -52,6 +52,69 @@ IDEAL_REFUSED = "Synthetic_Hill_Ring-Synthetic_Car_1-2026-11-16T10_00_00Z.duckdb
 IDEAL_SLOW = "Synthetic_Hill_Ring-Synthetic_Car_1-2026-11-17T10_00_00Z.duckdb"    # the store takes IDEAL_DELAY_S
 IDEAL_DELAY_S = 4.0
 IDEAL_REFUSAL = "3 clean laps on this track needed, have 1"
+# Ideal inputs in the Compare tab (test_ideal_inputs_ui.py). The fake replaces the
+# response's `inputs` block with a known one per file (the ring's maps cannot be
+# fitted): IDEAL_OK all three inputs, IDEAL_INP_NOTHR throttle refused,
+# IDEAL_INP_NULL `inputs: null` (an old response), IDEAL_LOW insufficient_data
+# without a trace. Pedals in % (as the API), steering in the recorded unit.
+IDEAL_INP_NOTHR = "Synthetic_Hill_Ring-Synthetic_Car_1-2026-11-18T10_00_00Z.duckdb"
+IDEAL_INP_NULL = "Synthetic_Hill_Ring-Synthetic_Car_1-2026-11-19T10_00_00Z.duckdb"
+INP_THR_REFUSAL = "fewer than 5 coast samples"
+INP_LOW_REFUSAL = "no Brake Pos variation (fewer than 200 braking samples)"
+INP_NOTE = "Ideal inputs on your own line: a test note."
+INP_BRAKE_PCT = 60.0                        # the ideal's brake in its zones
+INP_BRAKE_ZONES = ((380.0, 460.0), (980.0, 1060.0))
+INP_MID = (460.0, 560.0)                    # part throttle 60 % mid-corner
+INP_ABS = (400.0, 420.0)                    # abs_ideal true
+INP_TC = (600.0, 640.0)                     # tc_ideal true
+INP_STEER_K = 0.9                           # steer_ideal = 0.9 x your steering
+INP_LINES_T1 = ["Brake 8 m later, 15 % less pressure", "Throttle 0.2 s earlier, flat 12 m earlier"]
+INP_LINE_T3 = "No braking needed here: carry the speed"
+INP_T1_BRAKE = (380.0, 388.0)               # brake point you / ideal (Lap Dist)
+INP_T1_THR = (470.0, 460.0)                 # throttle pick-up you / ideal
+
+
+def fake_inputs_block(name: str, res: dict, dl: dict) -> dict | None:
+    """The `inputs` block the fake serves for file `name` (see above); `res` the
+    real response (its corner rows), `dl` /trackmap's driven line."""
+    if name in (IDEAL_INP_NULL, IDEAL_SLOW):
+        return None
+    if name == IDEAL_LOW:
+        return {"status": "insufficient_data", "reason": INP_LOW_REFUSAL, "maps": None, "reproduce": None,
+                "trace": None, "corners": None, "note": INP_NOTE}
+    ld = [float(x) for x in dl["lap_dist"]]
+    inz = lambda x, z: z[0] <= x < z[1]  # noqa: E731
+    brk = [INP_BRAKE_PCT if any(inz(x, z) for z in INP_BRAKE_ZONES) else 0.0 for x in ld]
+    thr = [0.0 if b > 0 else (60.0 if inz(x, INP_MID) else 100.0) for x, b in zip(ld, brk)]
+    f0 = lambda x: float(x or 0.0)  # noqa: E731
+    steer = [round(INP_STEER_K * f0(s), 4) for s in dl["steering"]]
+    no_thr = name == IDEAL_INP_NOTHR
+    trace = {"brk_ref": [round(100 * f0(b), 2) for b in dl["brake"]], "brk_ideal": brk,
+             "thr_ref": [round(100 * f0(t), 2) for t in dl["throttle"]], "thr_ideal": None if no_thr else thr,
+             "steer_ref": [round(f0(s), 4) for s in dl["steering"]], "steer_ideal": steer,
+             "mode_ideal": [-1 if b > 0 else (None if no_thr else 1) for b in brk],
+             "abs_ideal": [inz(x, INP_ABS) for x in ld],
+             "tc_ideal": None if no_thr else [inz(x, INP_TC) for x in ld]}
+    pair = lambda a, b: {"you": a, "ideal": b, "delta": None if a is None or b is None else b - a}  # noqa: E731
+    empty = {"brake_point_m": None, "brake_peak_pct": None, "release_m": None, "throttle_on": None,
+             "full_throttle": None, "corner_throttle_pct": None, "corrections": None, "lines": []}
+    rows = []
+    for k, c in enumerate([c for c in (res.get("corners") or []) if c.get("kind") == "corner"]):
+        row = {"n": c.get("n"), "name": c.get("name"), "where": c.get("where"), "gain_s": c.get("gain_s"), **empty}
+        if k == 0:
+            row.update(brake_point_m=pair(*INP_T1_BRAKE), brake_peak_pct=pair(75.0, 60.0),
+                       throttle_on={"you_m": INP_T1_THR[0], "ideal_m": INP_T1_THR[1],
+                                    "delta_m": INP_T1_THR[1] - INP_T1_THR[0], "delta_s": -0.2},
+                       corrections={"you": 0.1, "laps_median": 0.1, "flagged": False},
+                       lines=list(INP_LINES_T1 if not no_thr else INP_LINES_T1[:1]))
+        elif k == 2:
+            row.update(brake_point_m=pair(990.0, None), lines=[INP_LINE_T3])
+        rows.append(row)                     # k == 1: a short window, null events, no lines
+    refused = {"throttle": INP_THR_REFUSAL} if no_thr else {}
+    return {"status": "partial" if no_thr else "ok", "reason": f"throttle: {INP_THR_REFUSAL}" if no_thr else None,
+            "maps": None, "reproduce": {"refused": refused, "pass": {"brake": True, "throttle": not no_thr,
+                                                                      "steer": True}},
+            "trace": trace, "corners": rows, "note": INP_NOTE}
 
 
 def install_fake_ideal_store(main_mod) -> None:
@@ -131,8 +194,15 @@ def install_fake_ideal_store(main_mod) -> None:
     real_build = ideal_lap.build_ideal_lap
 
     def build(path, lap_number=None, store=None, points=None, source="sessions"):
-        state["low"] = Path(path).name == IDEAL_LOW
-        return real_build(path, lap_number, store=store, points=points, source=source)
+        name = Path(path).name
+        state["low"] = name == IDEAL_LOW
+        out = real_build(path, lap_number, store=store, points=points, source=source)
+        if out.get("status") != "ok":
+            return out
+        out = dict(out)                      # the real build caches its dict: never change it
+        dl = main_mod.get_trackmap("sessions", name, out.get("lap_number")).get("driven_line") or {}
+        out["inputs"] = fake_inputs_block(name, out, dl)
+        return out
     ideal_lap.public_block = public_block
     ideal_lap.build_ideal_lap = build
     fake = FakeStore()

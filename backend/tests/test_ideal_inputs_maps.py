@@ -58,6 +58,22 @@ def test_brake_map_refuses_without_braking(file2026):
     assert isinstance(got, str) and "braking samples" in got
 
 
+def test_abs_share_empty_bin_is_none(file2026):
+    """An empty 20 % pedal bin has no ABS share: None (JSON null), not 0.0."""
+    car, raws, _ = file2026
+    states = [lap_state(dict(r, brk=np.minimum(np.asarray(r["brk"], float), 70.0))) for r in raws]
+    bm = I.fit_brake_map(states, car)
+    assert not isinstance(bm, str), bm
+    assert bm.abs_share[-1] is None                     # 80-100 %: no samples
+    assert all(isinstance(x, float) for x in bm.abs_share[:-1])
+    s = json.dumps(bm.to_dict(), allow_nan=False)
+    assert json.loads(s)["abs_share"][-1] is None
+    assert I.BrakeMap.from_dict(json.loads(s)) == bm
+    # the full file fills every bin: numbers only
+    full = I.fit_brake_map(file2026[2], car)
+    assert all(isinstance(x, float) for x in full.abs_share)
+
+
 def test_brake_map_round_trips_to_dict(file2026):
     car, _, states = file2026
     bm = I.fit_brake_map(states, car)
@@ -694,7 +710,7 @@ def test_steer_map_from_an_old_dict_takes_its_lag_as_the_gate_lag():
     sets gate_lag_s = lag_s (tolerant of old dicts)."""
     _, states = steer_states(SEEDS[0])
     d = _steer_fit(states).to_dict()
-    assert "gate_lag_s" in d and I.INPUTS_VERSION == 3        # 3: + the C5 residual (task 11)
+    assert "gate_lag_s" in d and I.INPUTS_VERSION == 4        # 3: + the C5 residual (task 11); 4: UI fields
     old = {k: v for k, v in d.items() if k != "gate_lag_s"}
     old["lag_s"] = 0.12
     back = I.SteerMap.from_dict(old)

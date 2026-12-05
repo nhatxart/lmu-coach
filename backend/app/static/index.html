@@ -446,6 +446,16 @@ canvas.cmp-tr.grabbing{cursor:grabbing;}
 .ideal-tbl .atlim{color:var(--text-3);}
 .ideal-tbl .xtra{color:var(--warn);cursor:help;}
 .ideal-zoom{min-height:32px;padding:0 6px;font-weight:600;white-space:normal;text-align:left;overflow-wrap:anywhere;max-width:100%;}
+/* Ideal inputs (plan 2026-12-04 Task 2): the corner's input lines in its
+   detail row (UI font, they are sentences), each focusable: hover / focus
+   marks its event on the brake / throttle graph (CMP.inputHover). */
+.ideal-input-lines{list-style:none;margin:3px 0 0;padding:0;font-family:var(--font-ui);font-size:var(--fs-xs);color:var(--text);}
+.ideal-input-lines li{padding:2px 4px 2px 10px;border-left:2px dashed var(--ghost-ideal);margin-top:2px;border-radius:2px;overflow-wrap:anywhere;cursor:default;}
+.ideal-input-lines li:hover,.ideal-input-lines li:focus-visible{background:rgba(103,232,249,.10);}
+.ideal-input-lines li:focus-visible{outline:2px solid var(--ghost-ideal);outline-offset:1px;}
+.cmp-legend{margin:-2px 0 4px;font-size:12px;line-height:1.35;color:var(--text-3);}
+.cmp-legend .dash{display:inline-block;width:18px;height:0;border-top:2px dashed var(--ghost-ideal);vertical-align:middle;margin-right:4px;}
+.cmp-legend[hidden]{display:none;}
 .ideal-legend{margin:8px 0 0;font-size:12px;line-height:1.45;color:var(--text-3);}
 .ideal-legend b{color:var(--text-2);font-weight:600;}
 /* narrow docked panel: tighter cells; wide: the name column needs less */
@@ -924,10 +934,13 @@ canvas.trace{display:block;width:100%;background:var(--surface-1);border:1px sol
         <section class="card" aria-labelledby="h-cmp-spd"><h3 class="sec" id="h-cmp-spd">Ground speed<span class="sec-unit">km/h</span></h3>
           <canvas class="trace cmp-tr" id="cmp-spd" height="100" tabindex="0" role="img" aria-describedby="cmp-hint cmp-keys" aria-label="Ground speed of every lap over lap distance"></canvas></section>
         <section class="card" aria-labelledby="h-cmp-thr"><h3 class="sec" id="h-cmp-thr">Throttle<span class="sec-unit">%</span></h3>
+          <p class="cmp-legend" id="cmp-thr-legend" hidden><span class="dash" aria-hidden="true"></span>ideal throttle · band at the top: the ideal's traction control</p>
           <canvas class="trace cmp-tr" id="cmp-thr" height="64" tabindex="0" role="img" aria-describedby="cmp-hint cmp-keys" aria-label="Throttle of every lap over lap distance"></canvas></section>
         <section class="card" aria-labelledby="h-cmp-brk"><h3 class="sec" id="h-cmp-brk">Brake<span class="sec-unit">%</span></h3>
+          <p class="cmp-legend" id="cmp-brk-legend" hidden><span class="dash" aria-hidden="true"></span>ideal brake · ticks at the bottom: the ideal's ABS</p>
           <canvas class="trace cmp-tr" id="cmp-brk" height="64" tabindex="0" role="img" aria-describedby="cmp-hint cmp-keys" aria-label="Brake of every lap over lap distance"></canvas></section>
         <section class="card" aria-labelledby="h-cmp-str"><h3 class="sec" id="h-cmp-str">Steering</h3>
+          <p class="cmp-legend" id="cmp-str-legend" hidden><span class="dash" aria-hidden="true"></span>ideal's steering reference: what the model steers on your line, not advice</p>
           <canvas class="trace cmp-tr" id="cmp-str" height="76" tabindex="0" role="img" aria-describedby="cmp-hint cmp-keys" aria-label="Steering of every lap over lap distance"></canvas></section>
         <section class="card" aria-labelledby="h-cmp-lat"><h3 class="sec" id="h-cmp-lat" title="Estimate from 10 Hz position and game lap distance">Line offset to you<span class="sec-unit">m · + = ghost to your right</span></h3>
           <canvas class="trace cmp-tr" id="cmp-lat" height="76" tabindex="0" role="img" aria-describedby="cmp-hint cmp-keys" aria-label="Distance of each ghost's line from yours over lap distance"></canvas></section>
@@ -3150,6 +3163,7 @@ const st={
   held:[],          // ghosts waiting for a fresh index after a lap change (onMainLap)
   ideal:null,       // the ideal lap of your lap: {state:'ok'|'refused'|'error', lap, res?, g?, msg?}
   idealReq:null,    // the request in flight: {gen, lap, ctrl (AbortController), t0, timer}
+  inpHover:null,    // a hovered / focused corner input line: {brk: [{s, who}] | null, thr: ... } (inputHover)
 };
 const plainGhosts=()=>st.ghosts.filter(g=>!g.ideal);
 // "Ideal", else G1..G4 over the ordinary ghosts (the ideal does not shift their numbers)
@@ -3440,7 +3454,11 @@ function scrubTo(s){
 }
 function scheduleDraw(){if(st.raf==null)st.raf=requestAnimationFrame(drawTraces);}
 
-// One graph. Series: {x, v, k (value scale), col, w, a, dot(f) -> {s, v}}.
+// One graph. Series: {x, v, k (value scale), col, w, a, dot(f) -> {s, v},
+// dash (dashed line: the ideal's inputs), label}. A non-finite value breaks
+// the line. opt.marks (ideal inputs): {abs: {x, on} (ticks at the bottom),
+// tc: {x, on} (a band at the top), event: [{s, who: 'you'|'ideal'}] (the
+// hovered corner line's events)}.
 // Scale-aware like redrawTraceWithDot: drawn in panel units (W x h), the
 // bitmap sized for the on-screen pixels (x panelScale x dpr).
 function plotTrace(id,h,series,opt){
@@ -3466,11 +3484,37 @@ function plotTrace(id,h,series,opt){
   }
   const yOf=v=>H-4-(v-lo)/(hi-lo)*(H-8);
   if(lo<0&&hi>0){ctx.strokeStyle='rgba(255,255,255,.14)';ctx.lineWidth=1;ctx.beginPath();ctx.moveTo(0,yOf(0));ctx.lineTo(W,yOf(0));ctx.stroke();}
+  // ideal-input marks under the lines: the TC band at the top, ABS ticks at the bottom
+  const mk=opt.marks||{},rec={abs:0,tc:0,event:null};
+  const visOn=m=>{const out=[];if(!m||!m.on)return out;for(let i=0;i<m.on.length;i++)if(m.on[i]&&m.x[i]>=s0&&m.x[i]<=s1)out.push(i);return out;};
+  if(mk.tc){
+    const on=visOn(mk.tc);rec.tc=on.length;
+    ctx.fillStyle=IDEAL_COL;ctx.globalAlpha=.35;
+    for(let a=0;a<on.length;){let b=a;while(b+1<on.length&&on[b+1]===on[b]+1)b++;
+      const x0=xOf(mk.tc.x[on[a]]),x1=xOf(mk.tc.x[on[b]]);ctx.fillRect(x0,0,Math.max(1.5,x1-x0),5);a=b+1;}
+    ctx.globalAlpha=1;
+  }
+  if(mk.abs){
+    const on=visOn(mk.abs);rec.abs=on.length;
+    ctx.strokeStyle=IDEAL_COL;ctx.lineWidth=1;ctx.beginPath();
+    on.forEach(i=>{const x=xOf(mk.abs.x[i]);ctx.moveTo(x,H);ctx.lineTo(x,H-6);});ctx.stroke();
+  }
   series.forEach(s=>{
-    ctx.strokeStyle=s.col;ctx.lineWidth=s.w||1.3;ctx.globalAlpha=s.a||1;ctx.beginPath();
-    for(let i=s.i0;i<=s.i1;i++){const x=xOf(s.x[i]),y=yOf(s.v[i]*s.k);i===s.i0?ctx.moveTo(x,y):ctx.lineTo(x,y);}
-    ctx.stroke();ctx.globalAlpha=1;
+    ctx.strokeStyle=s.col;ctx.lineWidth=s.w||1.3;ctx.globalAlpha=s.a||1;ctx.setLineDash(s.dash?[5,4]:[]);ctx.beginPath();
+    let pen=false;
+    for(let i=s.i0;i<=s.i1;i++){const val=s.v[i]*s.k;if(!isFinite(val)){pen=false;continue;}
+      const x=xOf(s.x[i]),y=yOf(val);pen?ctx.lineTo(x,y):ctx.moveTo(x,y);pen=true;}
+    ctx.stroke();ctx.globalAlpha=1;ctx.setLineDash([]);
   });
+  // the hovered corner line's events: yours solid, the ideal's dashed
+  if(mk.event&&mk.event.length){
+    rec.event=mk.event.map(e=>({s:e.s,who:e.who}));
+    mk.event.forEach(e=>{if(!(e.s>=s0&&e.s<=s1))return;const x=xOf(e.s),ideal=e.who==='ideal';
+      ctx.strokeStyle=ideal?IDEAL_COL:ME_COL;ctx.lineWidth=1.5;ctx.setLineDash(ideal?[4,3]:[]);
+      ctx.beginPath();ctx.moveTo(x,0);ctx.lineTo(x,H);ctx.stroke();ctx.setLineDash([]);
+      ctx.fillStyle=ideal?IDEAL_COL:ME_COL;ctx.font=fontData(8,false);ctx.textAlign=ideal?'left':'right';
+      ctx.fillText(ideal?'ideal':'you',x+(ideal?3:-3),18);});
+  }
   const fmt=opt.fmt||(v=>v.toFixed(1));
   ctx.fillStyle='rgba(255,255,255,.3)';ctx.font=fontData(8,false);ctx.textAlign='left';
   ctx.fillText(fmt(hi),2,9);ctx.fillText(fmt(lo),2,H-2);
@@ -3480,7 +3524,7 @@ function plotTrace(id,h,series,opt){
   if(!me)return;
   // playhead at YOUR distance; a dot on every lap at that distance
   const f=Math.min(playF(),me.n-1),sp=lerpAt(me.sPrim,f);
-  st.plotted[id]={sp,f,series};        // what was drawn, for CMP._plotted (tests)
+  st.plotted[id]={sp,f,series,marks:rec};        // what was drawn, for CMP._plotted (tests)
   ctx.textAlign='right';ctx.fillStyle='rgba(255,255,255,.45)';ctx.fillText(`${Math.round(sp)} m`,W-3,9);
   if(sp>=s0&&sp<=s1){
     const px=xOf(sp);
@@ -3503,10 +3547,14 @@ function drawTraces(){
   // a ghost's own channel at the playhead: its point at your aligned distance
   // (the lookup ghostPose makes), drawn on the playhead
   const gDot=(g,arr)=>f=>({s:lerpAt(me.sPrim,f),v:lerpAt(arr,fAt(g.s,lerpAt(g.sMe,f)))});
+  // the ideal's inputs (idealInputsOnLine) are dashed; its steering is a
+  // reference, never advice (plan Q1), and labelled so
+  const INPUT_CH={throttle:1,brake:1,steering:1};
   const chan=(k,scale)=>{
     if(!me)return[];
     const out=gs.map(g=>({g,arr:g.d.driven_line[k]||[]})).filter(o=>o.arr.length===o.g.xMe.length)
-      .map(({g,arr})=>({x:g.xMe,v:arr,k:scale,col:g.col,w:1.3,a:.9,dot:gDot(g,arr)}));
+      .map(({g,arr})=>({x:g.xMe,v:arr,k:scale,col:g.col,w:g.ideal&&INPUT_CH[k]?1.6:1.3,a:.9,dot:gDot(g,arr),
+                        dash:!!(g.ideal&&INPUT_CH[k]),label:g.ideal&&k==='steering'?'reference':null}));
     const mine=me.d.driven_line[k]||[];
     if(mine.length===me.n)out.push({x:me.sPrim,v:mine,k:scale,col:ME_COL,w:1.6,dot:meDot(k)});
     return out;
@@ -3516,9 +3564,24 @@ function drawTraces(){
   const noGhost=me&&!gs.length?'Add a ghost to compare':(!me?'Load a lap':null);
   plotTrace('cmp-delta',120,perMe('delta'),{sym:true,fmt:fmtD,empty:noGhost});
   plotTrace('cmp-spd',100,chan('speed',1),{fmt:v=>v.toFixed(0),empty:me?null:'Load a lap'});
-  plotTrace('cmp-thr',64,chan('throttle',100),{lo:-4,hi:104,fmt:v=>v.toFixed(0)});
-  plotTrace('cmp-brk',64,chan('brake',100),{lo:-4,hi:104,fmt:v=>v.toFixed(0)});
+  // ideal inputs: ABS ticks (brake), TC band (throttle), the hovered corner
+  // line's events; all go with the ideal ghost (removed, lap changed)
+  const ig=gs.find(g=>g.ideal&&g.inp),inp=ig?ig.inp:null,hov=ig?st.inpHover:null;
+  const mark=on=>on&&on.length===ig.xMe.length?{x:ig.xMe,on}:null;
+  plotTrace('cmp-thr',64,chan('throttle',100),{lo:-4,hi:104,fmt:v=>v.toFixed(0),
+    marks:{tc:inp&&mark(inp.tc),event:hov&&hov.thr}});
+  plotTrace('cmp-brk',64,chan('brake',100),{lo:-4,hi:104,fmt:v=>v.toFixed(0),
+    marks:{abs:inp&&mark(inp.abs),event:hov&&hov.brk}});
   plotTrace('cmp-str',76,chan('steering',1),{sym:true,fmt:v=>v.toFixed(2)});
+  const dr=inp?inp.drawn:{};
+  [['cmp-thr','throttle','Throttle of every lap over lap distance','; dashed: the ideal throttle, top band: its traction control'],
+   ['cmp-brk','brake','Brake of every lap over lap distance','; dashed: the ideal brake, bottom ticks: its ABS'],
+   ['cmp-str','steer','Steering of every lap over lap distance','; dashed: the ideal\'s steering reference, not advice']]
+    .forEach(([id,k,base,extra])=>{
+      const on=!!dr[k],cv=document.getElementById(id),lg=document.getElementById(id+'-legend');
+      if(cv)cv.setAttribute('aria-label',base+(on?extra:''));
+      if(lg)lg.hidden=!on;
+    });
   plotTrace('cmp-lat',76,perMe('lat'),{sym:true,fmt:v=>v.toFixed(1),empty:noGhost});
 }
 // Synced zoom and pan on every graph: wheel = zoom around the cursor, drag
@@ -3914,9 +3977,96 @@ function idealGhost(res,me){
     v=Array.from({length:n},(_,i)=>lerpAt(tr.v_kmh,fAt(s,me.sPrim[i])));
   }
   const d={...me.d,driven_line:{x:dl.x,z:dl.z,y:dl.y,heading:dl.heading,lap_dist:dl.lap_dist,t:Array.from(t),speed:Array.from(v)}};
+  // the ideal inputs: throttle / brake / steering join the ghost's driven line,
+  // so the existing graphs draw them (dashed, drawTraces)
+  const inp=idealInputsOnLine(res,me);
+  Object.assign(d.driven_line,inp.line);
   const T=res.ideal.time_s;
   return{id:++st.seq,ideal:true,src:S.source,file:S.file,lap:S.lap,lapTime:T,col:IDEAL_COL,
-         cls:myClass(),model:res.car_model||'',trackKey:myTrack(),d,L:prepLap(d,T)};
+         cls:myClass(),model:res.car_model||'',trackKey:myTrack(),d,L:prepLap(d,T),inp};
+}
+// Ideal inputs (plan 2026-12-04-ideal-inputs-ui Task 2; design 2026-11-24 §6).
+// res.inputs.trace holds the ideal's pedals in % (0..100) and the steering
+// reference at your driven-line points; a refused input's trace is null and
+// is NOT drawn (its reason is a note in the card). The ghost's channels use
+// driven_line's units: pedals 0..1 (the graph shows x 100), steering in the
+// recorded unit. Returns {line: {throttle?, brake?, steering?}, abs, tc,
+// drawn: {brake, throttle, steer}, steerScale}.
+function idealInputsOnLine(res,me){
+  const out={line:{},abs:null,tc:null,drawn:{brake:false,throttle:false,steer:false},steerScale:null};
+  const tr=res.inputs&&res.inputs.trace;if(!tr)return out;
+  const n=me.n,num=x=>(x==null||!isFinite(+x))?NaN:+x;
+  // At your points; when the length differs (the server's 2 m grid fallback)
+  // read at your lap distance like t / v above, by the ideal trace's lap_dist.
+  const sIdeal=res.trace&&res.trace.lap_dist?lapDistArr(res.trace.lap_dist):null;
+  const onMe=(a,bool)=>{
+    if(!Array.isArray(a))return null;
+    if(a.length===n)return bool?a.map(x=>!!x):a.map(num);
+    if(!sIdeal||sIdeal.length!==a.length)return null;     // cannot place it: not drawn
+    const f=i=>fAt(sIdeal,me.sPrim[i]);
+    return bool?Array.from({length:n},(_,i)=>!!a[Math.round(f(i))])
+               :Array.from({length:n},(_,i)=>{const x=f(i),j=Math.floor(x),k=Math.min(a.length-1,j+1),
+                  p=num(a[j]),q=num(a[k]);return p+(q-p)*(x-j);});
+  };
+  const brk=onMe(tr.brk_ideal),thr=onMe(tr.thr_ideal);
+  if(brk){out.line.brake=brk.map(x=>x/100);out.drawn.brake=true;}
+  if(thr){out.line.throttle=thr.map(x=>x/100);out.drawn.throttle=true;}
+  // ABS follows the brake, TC the throttle (the server nulls them with their pedal)
+  if(brk)out.abs=onMe(tr.abs_ideal,true);
+  if(thr)out.tc=onMe(tr.tc_ideal,true);
+  // Steering unit check (Review Focus 4). steer_ref is YOUR Steering Pos on
+  // the line (ideal_inputs.driven_on_line: ideal_state.lap_raw "Steering Pos",
+  // the recorded unit, smoothed 0.2 s) and driven_line.steering is the same
+  // channel unsmoothed (/trackmap): the same unit, so the ideal is drawn as
+  // served. Checked on every response anyway: the least-squares gain k of
+  // your steering on steer_ref is ~1 (0.8..1.25; the smoothing trims peaks).
+  // Any other k means another unit (e.g. % of lock): the ideal is scaled by k
+  // to your graph's unit, and steerScale says so. Measured 12/4/2026 on real
+  // /ideal-lap responses: k = 1.008 (Barcelona Proton #77 L4) and 1.013
+  // (Daytona BMW #15 L8), both -1..1 of the wheel's lock like yours.
+  const str=onMe(tr.steer_ideal),ref=onMe(tr.steer_ref),mine=me.d.driven_line.steering;
+  if(str){
+    let k=1;
+    if(ref&&mine&&mine.length===n){
+      let sxy=0,sxx=0;
+      for(let i=0;i<n;i++){const a=ref[i],b=+mine[i];if(isFinite(a)&&isFinite(b)){sxy+=a*b;sxx+=a*a;}}
+      const g=sxx>1e-12?sxy/sxx:1;
+      if(isFinite(g)&&g>0&&(g<0.8||g>1.25))k=g;
+      out.steerScale=+g.toFixed(4);
+    }
+    out.line.steering=k===1?str:str.map(x=>x*k);out.drawn.steer=true;
+  }
+  return out;
+}
+// The card's notes for the ideal inputs: why an input is not drawn, or why
+// there are none. [] without an inputs block (an older response).
+const INPUT_WORD={brake:'brake',throttle:'throttle',steer:'steering'};
+function inputNotes(inp,drawn){
+  if(!inp)return[];
+  if(!inp.trace)return[['warn',`Ideal inputs not available: ${inp.reason||'no reason given'}`]];
+  const refused=(inp.reproduce&&inp.reproduce.refused)||{};
+  // the block's reason is "brake: ...; throttle: ..." (ideal_inputs.inputs_block)
+  const fromReason=k=>{const m=String(inp.reason||'').split('; ').find(p=>p.startsWith(k+': '));return m?m.slice(k.length+2):null;};
+  return Object.keys(INPUT_WORD).filter(k=>!drawn[k])
+    .map(k=>['',`Ideal ${INPUT_WORD[k]} not shown: ${refused[k]||fromReason(k)||'no ideal trace on this lap'}`]);
+}
+// Hover / focus on a corner's input line: its events (you, ideal) on the
+// brake and / or throttle graph. Positions are game Lap Dist (the graphs' x).
+function lineEvents(row,text){
+  const ev=(a,b)=>[[a,'you'],[b,'ideal']].filter(([s])=>s!=null&&isFinite(+s)).map(([s,who])=>({s:+s,who}));
+  const bp=row.brake_point_m||{},rl=row.release_m||{},to=row.throttle_on||{},ft=row.full_throttle||{};
+  const thr=()=>{const e=ev(to.you_m,to.ideal_m);return e.length?e:ev(ft.you_m,ft.ideal_m);};
+  if(/^(Brake|No braking)/.test(text))return{brk:ev(bp.you,bp.ideal),thr:null};
+  if(/^(Throttle|Flat)/.test(text))return{brk:null,thr:thr()};
+  if(/apex/i.test(text))return{brk:ev(rl.you,rl.ideal),thr:thr()};
+  return null;                                   // steering corrections: no pedal event
+}
+function inputHover(n,k){
+  const I=st.ideal,inp=I&&I.state==='ok'&&I.res.inputs;
+  const row=inp&&(inp.corners||[]).find(c=>c&&String(c.n)===String(n));
+  const e=row&&row.lines&&row.lines[k]!=null?lineEvents(row,row.lines[k]):null;
+  st.inpHover=e&&((e.brk&&e.brk.length)||(e.thr&&e.thr.length))?e:null;
+  drawTraces();
 }
 async function addIdeal(){
   if(!S.file||!st.me||!live())return refuse('Load a lap first');
@@ -3973,6 +4123,8 @@ function renderIdeal(keepMsg){
   }else if(I&&I.state==='refused')setIdealMsg(`No ideal lap for L${I.lap}: ${I.msg}`,'refused');
   else if(I&&I.state==='error')setIdealMsg(`Could not compute the ideal lap: ${I.msg}`,'refused');
   else if(!keepMsg)setIdealMsg(I&&I.state==='ok'?'':'This car on your own line, each axle at its grip limit where you were not. Added as a ghost with a corner table.');
+  // the body is rebuilt: a hovered input line goes with it, and its markers
+  if(st.inpHover){st.inpHover=null;scheduleDraw();}
   if(!I||I.state!=='ok'){body.innerHTML='';return;}
   const r=I.res,i=r.ideal,f=r.fit||{},conf=f.confidence||'medium';
   const ax=f.axles||{};
@@ -3988,6 +4140,9 @@ function renderIdeal(keepMsg){
   // the server's fit.notes carries the same warning: listed twice (review M1).
   // The server's note is shown, as a warning.
   (f.notes||[]).forEach(t=>{if(!/^transferred/.test(t))notes.push([/differs|varies|capped|assumed|default|public best/.test(t)?'warn':'',t]);});
+  // ideal inputs: the reason for every input that is not drawn (none without a block)
+  const inp=r.inputs||null;
+  inputNotes(inp,(I.g&&I.g.inp&&I.g.inp.drawn)||{}).forEach(n=>notes.push(n));
   const confTxt=conf==='low'?'Low confidence':conf==='high'?'High confidence':'Medium confidence';
   const scope=f.scope==='car'?'car fit, other tracks':'fit on this track';
   let h=`<p class="ideal-head" id="ideal-head">At least <b>${fmtGain(i.gain_min_s)} s</b>, expected <b>${fmtGain(i.gain_s)} s</b></p>`+
@@ -4001,6 +4156,10 @@ function renderIdeal(keepMsg){
   h+=`<div class="ideal-line"><span class="conf-badge" id="ideal-conf" data-conf="${escHtml(conf)}">${confTxt}</span> ${escHtml(scope)}, ${f.n_laps??'?'} laps in ${f.n_files??'?'} file${f.n_files===1?'':'s'} · grip level ±${Math.round(100*(f.beta||0))} %</div>`;
   if(notes.length)h+=`<ul class="ideal-notes">${notes.map(([c,t])=>`<li class="${c}">${escHtml(t)}</li>`).join('')}</ul>`;
   if(r.note)h+=`<div class="ideal-note">${escHtml(r.note)}</div>`;
+  if(inp&&inp.note)h+=`<div class="ideal-note" id="ideal-inputs-note">${escHtml(inp.note)}</div>`;
+  // the corner input lines (≤ 2 per corner, design §4), paired by corner n;
+  // only with an inputs trace (the lines rest on the drawn pedals)
+  const inpRow=new Map(((inp&&inp.trace&&inp.corners)||[]).filter(c=>c&&c.n!=null).map(c=>[c.n,c]));
   // per-corner table (§12 Q3): time available at least / expected, what
   // limits there, the grip you used per axle (Q5) with each tyre's load share
   // PREVIOUSLY four columns (time, limit + min speed, grip used + load): at the
@@ -4021,10 +4180,14 @@ function renderIdeal(keepMsg){
     const where=c.verdict==='at_limit'?'<span class="atlim">at the limit</span>':escHtml(IDEAL_PHASE[c.where]||c.where||'');
     const ls=c.load_share,lsTxt=ls?` · load FL ${Math.round(100*ls.front[0])} FR ${Math.round(100*ls.front[1])} · RL ${Math.round(100*ls.rear[0])} RR ${Math.round(100*ls.rear[1])} %`:'';
     const id=`ideal-c${k}`;
+    const ir=inpRow.get(c.n),ls2=(ir&&Array.isArray(ir.lines)?ir.lines:[]).filter(t=>typeof t==='string'&&t).slice(0,2);
+    // each line focusable: hover / focus marks its events on the brake / throttle graph
+    const lines=ls2.length?`<ul class="ideal-input-lines" aria-label="Inputs at ${escHtml(nm)}">`+
+      ls2.map((t,j)=>`<li tabindex="0" data-n="${escHtml(String(c.n))}" data-k="${j}" title="Hover or focus: where on the brake / throttle graph (you solid, ideal dashed)">${escHtml(t)}</li>`).join('')+`</ul>`:'';
     return`<tr data-kind="corner"><th scope="row" id="${id}">${zoom}<div class="sub">${where}</div></th>`+
       `<td class="num">${t}</td>`+
       `<td><span title="${escHtml(IDEAL_LIMIT_WHY[c.binding]||'')}">${lim}</span>${x}</td></tr>`+
-      `<tr class="ideal-detail"><td colspan="3" headers="${id}">Grip used F ${gripHtml(c.u_front_ref)} · R ${gripHtml(c.u_rear_ref)}<span title="Each tyre's share of its axle's load on your lap, where the ideal is slowest">${lsTxt}</span></td></tr>`;
+      `<tr class="ideal-detail"><td colspan="3" headers="${id}">Grip used F ${gripHtml(c.u_front_ref)} · R ${gripHtml(c.u_rear_ref)}<span title="Each tyre's share of its axle's load on your lap, where the ideal is slowest">${lsTxt}</span>${lines}</td></tr>`;
   }).join('');
   h+=`<div class="ideal-tbl-wrap" role="region" aria-label="Ideal lap per corner"><table class="ideal-tbl" id="ideal-table">`+
     `<caption>Time off your lap per corner, in seconds</caption>`+
@@ -4040,6 +4203,17 @@ function renderIdeal(keepMsg){
 function zoomTo(s0,s1){if(!live())return;setView(+s0-30,+s1+30);}
 function onTab(){fillFiles(true);renderList();drawTraces();renderIdeal(true);}
 
+// The corner input lines (renderIdeal): hover or keyboard focus on a line
+// marks its events on the graphs; leaving it clears them.
+(()=>{
+  const body=document.getElementById('ideal-body');if(!body)return;
+  const li=e=>e.target&&e.target.closest?e.target.closest('.ideal-input-lines li'):null;
+  const on=e=>{const l=li(e);if(l)inputHover(l.dataset.n,+l.dataset.k);};
+  const off=e=>{const l=li(e);if(!l||(e.relatedTarget&&l.contains(e.relatedTarget)))return;
+    if(st.inpHover){st.inpHover=null;drawTraces();}};
+  body.addEventListener('mouseover',on);body.addEventListener('focusin',on);
+  body.addEventListener('mouseout',off);body.addEventListener('focusout',off);
+})();
 renderList();
 renderIdeal();
 return{
@@ -4056,7 +4230,19 @@ return{
   // the playhead dot's x. Plain arrays; tests only.
   _plotted(id){
     const p=st.plotted[id];if(!p)return null;
-    return{sp:p.sp,series:p.series.map(s=>({col:s.col,x:Array.from(s.x),v:Array.from(s.v,v=>v*s.k),dotS:s.dot?s.dot(p.f).s:null}))};
+    // dash / label: the ideal's inputs; marks: ABS ticks / TC band points
+    // drawn in view, and the hovered corner line's events (null when none)
+    return{sp:p.sp,series:p.series.map(s=>({col:s.col,x:Array.from(s.x),v:Array.from(s.v,v=>v*s.k),dotS:s.dot?s.dot(p.f).s:null,
+                                            dash:!!s.dash,label:s.label||null})),
+           marks:p.marks?{abs:p.marks.abs,tc:p.marks.tc,event:p.marks.event}:{abs:0,tc:0,event:null}};
+  },
+  // the ideal inputs on screen: the block's status, which inputs are drawn,
+  // and the card's notes for the rest (tests)
+  _idealInputs(){
+    const I=st.ideal,ok=I&&I.state==='ok',inp=ok?I.res.inputs||null:null;
+    const drawn=Object.assign({brake:false,throttle:false,steer:false},ok&&I.g&&I.g.inp?I.g.inp.drawn:{});
+    return{status:inp?inp.status:null,drawn,steerScale:ok&&I.g&&I.g.inp?I.g.inp.steerScale:null,
+           notes:inputNotes(inp,drawn).map(n=>n[1])};
   },
   add,remove,setAlign,ghostPose,meAtDist,deltaAt,live,onMainLap,onPlayhead,drawLines2D,drawMarkers2D,deltaColAt,
   fillLaps,addSelected,addBestHere,addBestOther,addBestOtherCar,onTab,
