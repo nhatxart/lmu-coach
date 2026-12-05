@@ -237,6 +237,6 @@ def test_floating_resize_redraws(page, server):
 
 - [ ] **Step 4: Run** the file → PASS; whole UI suite → PASS; backend suite → PASS (unchanged).
 
-- [ ] **Step 5: Manual look.** Start the backend on the real recordings exactly as the mockup did (`uv run --no-project --with fastapi --with uvicorn --with duckdb --with numpy --with scipy --with pydantic --with httpx python backend\tests\ui\serve_for_ui.py C:\Users\hoang\Projects\lmu-coach\data\sessions <port> C:\Users\hoang\Projects\lmu-coach\data\track_reference`), screenshot docked at 300 px / wide / 150 %, and floating resized at 80 %; check nothing overlaps or clips (tabs, Size row, traces, Coach follow-up box). Fix anything that does.
+- [ ] **Step 5: Manual look.** Start the backend on the real recordings exactly as the mockup did (`uv run --no-project --with fastapi --with uvicorn --with duckdb --with numpy --with scipy --with pydantic --with httpx python backend\tests\ui\serve_for_ui.py %USERPROFILE%\Projects\lmu-coach\data\sessions <port> %USERPROFILE%\Projects\lmu-coach\data\track_reference`), screenshot docked at 300 px / wide / 150 %, and floating resized at 80 %; check nothing overlaps or clips (tabs, Size row, traces, Coach follow-up box). Fix anything that does.
 
 - [ ] **Step 6: DevNotes + HANDOFF**, then **commit**: "Telemetry panel: floating frame resizable from every edge; notes".

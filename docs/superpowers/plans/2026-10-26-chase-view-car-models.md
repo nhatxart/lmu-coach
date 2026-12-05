@@ -12,7 +12,7 @@
 
 ## Global Constraints
 
-- PowerShell: chain with `;`, never `&&`. Never modify `.env`, `lmu-coach.config.json`, `data/sessions/` (read-only queries fine; real recordings at `C:\Users\hoang\Projects\lmu-coach\data\sessions`).
+- PowerShell: chain with `;`, never `&&`. Never modify `.env`, `lmu-coach.config.json`, `data/sessions/` (read-only queries fine; real recordings at `%USERPROFILE%\Projects\lmu-coach\data\sessions`).
 - No new backend runtime deps; no new vendored libraries (three 0.186.1 and GSAP 3.15.0 are already in `backend/app/static/vendor/`, as `three/three.module.js` + `three/three.core.js`).
 - UI code stays in `backend/app/static/index.html` except `static/car_models.js` and `static/car_models.json` (shared with the exporter, per spec).
 - Chase-view frame: Three `(X, Y, Z) = (map x, height, map z)`; car model nose +X, up +Y, right +Z; `rotation.set(roll, -(course + bodyOff), pitch, 'YZX')`; wheel order FL, FR, RL, RR. Slip angle sign: positive = tyre travelling right of where it points (`/trackmap` `slip_angle`). Lateral offsets right-positive.

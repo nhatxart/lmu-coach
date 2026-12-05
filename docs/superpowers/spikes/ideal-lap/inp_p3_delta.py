@@ -16,8 +16,8 @@ from pathlib import Path
 import numpy as np
 WT = Path(__file__).resolve().parents[4]
 sys.path.insert(0, str(WT / "backend"))
-os.environ.setdefault("TRACK_REFERENCE_DIR", r"C:\Users\hoang\Projects\lmu-coach\data\track_reference")
-SESS = Path(r"C:\Users\hoang\Projects\lmu-coach\data\sessions")
+os.environ.setdefault("TRACK_REFERENCE_DIR", os.path.expanduser(r"~\Projects\lmu-coach\data\track_reference"))
+SESS = Path(os.path.expanduser(r"~\Projects\lmu-coach\data\sessions"))
 from app import ideal_car as C  # noqa: E402
 from app import ideal_state as S  # noqa: E402
 from app.ideal_state import smooth  # noqa: E402

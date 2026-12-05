@@ -13,7 +13,7 @@
 ## Global Constraints
 
 - PowerShell on Windows: chain with `;`, never `&&`.
-- Never modify `.env`, `lmu-coach.config.json`, or anything in `data/sessions/` (read-only queries on real recordings in `C:\Users\hoang\Projects\lmu-coach\data\sessions` are fine).
+- Never modify `.env`, `lmu-coach.config.json`, or anything in `data/sessions/` (read-only queries on real recordings in `%USERPROFILE%\Projects\lmu-coach\data\sessions` are fine).
 - Backend runs on Python 3.12 with `backend/requirements.txt` (numpy 2.1.3, scipy 1.14.1, duckdb 1.1.3); no new backend runtime dependencies.
 - Recorder: keep `RECORDER_ID = "lmu-coach-recorder hf1"` unchanged; keep CSV + `COPY` bulk writes; keep NORMAL priority behaviour untouched.
 - UI code stays inside `backend/app/static/index.html`. The only new static files are vendored libraries under `backend/app/static/vendor/` (three: `three.module.min.js` + `three.core.min.js` + `LICENSE`; gsap: `gsap.min.js` + `LICENSE`), pinned to three **0.186.1** and gsap **3.15.0**.
@@ -182,7 +182,7 @@
   - `test_cli_topography_only` (subprocess or direct `main([...])` call with `--topography-only --sessions <tmp>`): writes the file and prints the `topography:` line.
 - [ ] **Step 2:** Run → FAIL.
 - [ ] **Step 3:** Implement; document `--topography-only` / `--no-topography` in the `.ps1` header comment and `backend/tools/README.md`.
-- [ ] **Step 4:** Run the whole backend suite → PASS. Then run the real build read-only against the real recordings: `.\backend\tools\BUILD_TRACK_REFERENCE.ps1 --topography-only --sessions C:\Users\hoang\Projects\lmu-coach\data\sessions` (writes only into this worktree's `data/track_reference/`). Expected: every track prints a `topography:` line with `(0 with pose)` and paint-only layouts (no real recording has `Pos Y` yet). Record the output in the report.
+- [ ] **Step 4:** Run the whole backend suite → PASS. Then run the real build read-only against the real recordings: `.\backend\tools\BUILD_TRACK_REFERENCE.ps1 --topography-only --sessions %USERPROFILE%\Projects\lmu-coach\data\sessions` (writes only into this worktree's `data/track_reference/`). Expected: every track prints a `topography:` line with `(0 with pose)` and paint-only layouts (no real recording has `Pos Y` yet). Record the output in the report.
 - [ ] **Step 5: Commit** (code + the generated `data/track_reference/*.topography.json` files) `Build per-track topography with BUILD_TRACK_REFERENCE; runtime loader`.
 
 ---
@@ -215,7 +215,7 @@
   - `test_surface_kind_has_kerb`: hilly session → some `surface.kind == 5` on the right-hand columns only.
 - [ ] **Step 2:** Run → FAIL.
 - [ ] **Step 3:** Implement.
-- [ ] **Step 4:** Run the whole backend suite → PASS (including `test_trackmap_real_file.py`, which uses real recordings when present). Also call `/trackmap` through `TestClient` for one real file from `C:\Users\hoang\Projects\lmu-coach\data\sessions` (read-only; e.g. the newest Fuji file) and note `elevation` and payload size in the report (target: payload growth < 400 KB).
+- [ ] **Step 4:** Run the whole backend suite → PASS (including `test_trackmap_real_file.py`, which uses real recordings when present). Also call `/trackmap` through `TestClient` for one real file from `%USERPROFILE%\Projects\lmu-coach\data\sessions` (read-only; e.g. the newest Fuji file) and note `elevation` and payload size in the report (target: payload growth < 400 KB).
 - [ ] **Step 5: Commit** `/trackmap: elevation, attitude and 3D surface ribbon for the chase view`.
 
 ---
@@ -289,6 +289,6 @@
   - `test_chase_zoom_independent`: in chase view press + twice → `S.chaseDist` < 7.5 while `S.zoom` (2D) unchanged after returning.
 - [ ] **Step 2:** Run → FAIL.
 - [ ] **Step 3:** Implement the camera, transition, zoom and labels.
-- [ ] **Step 4:** Run the UI tests and the backend suite → PASS. Capture screenshots of: mid-transition, chase on a straight, chase on the banked corner (hilly synthetic), a legacy real recording in chase (via a session dir pointing at a copy-free read-only path: `serve_for_ui.py C:\Users\hoang\Projects\lmu-coach\data\sessions`). Look at them and fix anything visibly wrong (z-fighting, line under the surface, labels misplaced).
+- [ ] **Step 4:** Run the UI tests and the backend suite → PASS. Capture screenshots of: mid-transition, chase on a straight, chase on the banked corner (hilly synthetic), a legacy real recording in chase (via a session dir pointing at a copy-free read-only path: `serve_for_ui.py %USERPROFILE%\Projects\lmu-coach\data\sessions`). Look at them and fix anything visibly wrong (z-fighting, line under the surface, labels misplaced).
 - [ ] **Step 5:** Update `DevNotes.md`, `docs/HANDOFF.md`, `CLAUDE.md`.
 - [ ] **Step 6: Commit** `UI: chase camera follows the smoothed direction of travel; animated top-down <-> chase transition`.

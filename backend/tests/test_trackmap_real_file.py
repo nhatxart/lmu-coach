@@ -4,6 +4,7 @@ Skipped when no recorder-made file is present, so the suite still runs on a
 machine without the personal session data.
 """
 
+import os
 import math
 from pathlib import Path
 from urllib.parse import quote
@@ -83,7 +84,7 @@ def test_file_without_slip_angle_returns_empty_lists(files, monkeypatch):
 
 # Two Fuji recordings of 10/19/2026 (different cars, different sessions) in
 # the main checkout's data/sessions: a worktree has no recordings of its own.
-FUJI_DIR = Path(r"C:\Users\hoang\Projects\lmu-coach\data\sessions")
+FUJI_DIR = Path(os.path.expanduser(r"~\Projects\lmu-coach\data\sessions"))
 FUJI_FILES = ("Fuji Speedway-Team WRT 2026 _69_LM-2026-10-19T23_18_37Z.duckdb",
               "Fuji Speedway-The Bend Manthey 2026 _92_LM-2026-10-19T22_49_27Z.duckdb")
 

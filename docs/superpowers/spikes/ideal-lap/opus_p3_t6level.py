@@ -10,7 +10,7 @@ import sys, os, inspect, textwrap, itertools
 from pathlib import Path
 import numpy as np
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-PERF = Path(os.environ.get("IL_PERF", r"C:\Users\hoang\Projects\lmu-coach-ideal-perf"))
+PERF = Path(os.environ.get("IL_PERF", os.path.expanduser(r"~\Projects\lmu-coach-ideal-perf")))
 sys.path[:0] = [str(PERF / "backend"), str(PERF / "backend" / "tests")]
 from app import ideal_car as C, ideal_solver as SV
 from app.ideal_state import FileReduction, lap_state

@@ -6,7 +6,7 @@ usage: python opus_p5_t6seeds.py [n_seeds]"""
 import inspect, sys, textwrap, os
 from pathlib import Path
 import numpy as np
-WT = Path(os.environ.get("IL_WT", r"C:\Users\hoang\Projects\lmu-coach-ideal"))
+WT = Path(os.environ.get("IL_WT", os.path.expanduser(r"~\Projects\lmu-coach-ideal")))
 sys.path[:0] = [str(WT / "backend"), str(WT / "backend" / "tests")]
 from app import ideal_car as C, ideal_solver as SV  # noqa: E402
 from app.ideal_state import FileReduction, lap_state  # noqa: E402

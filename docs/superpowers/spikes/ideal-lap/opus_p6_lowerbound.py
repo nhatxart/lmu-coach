@@ -6,10 +6,10 @@ import sys, os, io, contextlib, tempfile, inspect, textwrap
 from pathlib import Path
 import numpy as np
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-WT = Path(os.environ.get("IL_WT", r"C:\Users\hoang\Projects\lmu-coach-ideal"))
-SESS = Path(r"C:\Users\hoang\Projects\lmu-coach\data\sessions")
+WT = Path(os.environ.get("IL_WT", os.path.expanduser(r"~\Projects\lmu-coach-ideal")))
+SESS = Path(os.path.expanduser(r"~\Projects\lmu-coach\data\sessions"))
 sys.path[:0] = [str(WT / "backend"), str(WT / "backend" / "tools")]
-os.environ.setdefault("TRACK_REFERENCE_DIR", r"C:\Users\hoang\Projects\lmu-coach\data\track_reference")
+os.environ.setdefault("TRACK_REFERENCE_DIR", os.path.expanduser(r"~\Projects\lmu-coach\data\track_reference"))
 import ideal_lap_report as R
 from app import ideal_car as C, ideal_solver as SV
 from app.ideal_lap import analyse_lap

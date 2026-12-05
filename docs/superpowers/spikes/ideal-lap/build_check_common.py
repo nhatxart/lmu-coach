@@ -8,8 +8,8 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 WT = HERE.parents[3]                                  # worktree root
 BACKEND = WT / "backend"
-SESS = Path(os.environ.get("IL_SESSIONS", r"C:\Users\hoang\Projects\lmu-coach\data\sessions"))
-REF = os.environ.get("IL_REF", r"C:\Users\hoang\Projects\lmu-coach\data\track_reference")
+SESS = Path(os.environ.get("IL_SESSIONS", os.path.expanduser(r"~\Projects\lmu-coach\data\sessions")))
+REF = os.environ.get("IL_REF", os.path.expanduser(r"~\Projects\lmu-coach\data\track_reference"))
 CACHE = Path(os.environ.get("TEMP", ".")) / "il_build_cache"
 CACHE.mkdir(exist_ok=True)
 os.environ.setdefault("TRACK_REFERENCE_DIR", REF)

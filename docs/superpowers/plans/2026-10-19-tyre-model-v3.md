@@ -13,7 +13,7 @@
 ## Global Constraints
 
 - No new entries in `backend/requirements.txt`. Backend runs Python 3.12 in Docker; recorder Python 3.13.
-- Never write to `data/sessions/*.duckdb` (open read-only). Real recordings live at `C:\Users\hoang\Projects\lmu-coach\data\sessions` (the worktree has no `data/sessions`); tools take `--sessions-dir`.
+- Never write to `data/sessions/*.duckdb` (open read-only). Real recordings live at `%USERPROFILE%\Projects\lmu-coach\data\sessions` (the worktree has no `data/sessions`); tools take `--sessions-dir`.
 - PowerShell: chain with `;`, never `&&`.
 - Backend tests: from the worktree root run
   `uv run --no-project --with pytest --with fastapi --with duckdb==1.1.3 --with numpy==2.1.3 --with scipy==1.14.1 --with httpx --with pydantic python -m pytest backend/tests -q`
@@ -163,7 +163,7 @@
 - Prints a markdown table per car and axle.
 
 - [ ] **Step 1:** Implement the tool (unit test: `backend/tests/test_mf_experiment.py::test_runs_on_synthetic_dir` builds a tiny synthetic DuckDB with the recorder schema via `synthetic_session.py` helpers if available, otherwise test the scoring function `heldout_r2(fit, bins)` on synthetic bins).
-- [ ] **Step 2:** Run on real data: `--sessions-dir C:\Users\hoang\Projects\lmu-coach\data\sessions --class Hypercar`. Paste the tables into the report file and into `DevNotes.md` under 10/19.
+- [ ] **Step 2:** Run on real data: `--sessions-dir %USERPROFILE%\Projects\lmu-coach\data\sessions --class Hypercar`. Paste the tables into the report file and into `DevNotes.md` under 10/19.
 - [ ] **Step 3:** Commit `MF factor experiment tool + Hypercar results`.
 - [ ] **PM gate (controller):** set `ENABLED_FACTORS` from the results: keep a factor if adding it raises held-out R² by >= 0.01 on at least half of the car-axle rows where it was identifiable, else disable. Ledger the ruling; the change goes into Task 8's dispatch.
 
@@ -225,7 +225,7 @@
 - Modify: `backend/tools/ingest_sessions.py` (profile key = model via identify_car; `--migrate` merges ABS/TC baselines of livery-named profiles into the model profile and moves old livery files into the backup dir), `backend/tools/validate_tire_model.py` (adds MF rows: held-out R² of MF vs v2 binned on proxy and, where available, true mu; confidence and CI per axle), `backend/tools/README.md`, `DevNotes.md`, `docs/HANDOFF.md` (§4.4 tyre model, §5 state), `data/grip_profiles/*.json` (worktree copies)
 
 - [ ] **Step 1:** Implement tool changes; unit test `test_migrate_merges_baselines` (two livery profiles -> one model profile with concatenated capped baselines, `lap_count` summed).
-- [ ] **Step 2:** Dry run, then real run against the worktree profiles: `python -I backend/tools/ingest_sessions.py --sessions-dir C:\Users\hoang\Projects\lmu-coach\data\sessions --profiles-dir data/grip_profiles --month 2026-10 --tyre-only --migrate --save` (backups automatic). Also September files: `--month 2026-09 --tyre-only --save`.
+- [ ] **Step 2:** Dry run, then real run against the worktree profiles: `python -I backend/tools/ingest_sessions.py --sessions-dir %USERPROFILE%\Projects\lmu-coach\data\sessions --profiles-dir data/grip_profiles --month 2026-10 --tyre-only --migrate --save` (backups automatic). Also September files: `--month 2026-09 --tyre-only --save`.
 - [ ] **Step 3:** Run `validate_tire_model.py` for WRT, Cadillac, Aston, Ferrari, Genesis, Porsche; record the v3 scorecard table (v2 vs v3 held-out R², CI, confidence) in DevNotes 10/19. Measure refit time of the largest profile (budget 10 s).
 - [ ] **Step 4:** Full backend suite + recorder suite pass; `docker compose build` succeeds (if Docker is available; otherwise note it).
 - [ ] **Step 5:** Commit `Tyre model v3: tools, re-ingested profiles, scorecard, docs`.

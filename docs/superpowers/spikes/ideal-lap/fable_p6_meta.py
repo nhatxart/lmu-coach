@@ -6,7 +6,7 @@ import sys, os, json, hashlib
 from pathlib import Path
 import duckdb
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-SESS = Path(os.environ.get("IL_SESSIONS", r"C:\Users\hoang\Projects\lmu-coach\data\sessions"))
+SESS = Path(os.environ.get("IL_SESSIONS", os.path.expanduser(r"~\Projects\lmu-coach\data\sessions")))
 subs = sys.argv[1:]
 VERBOSE = os.environ.get("FABLE_VERBOSE") == "1"
 

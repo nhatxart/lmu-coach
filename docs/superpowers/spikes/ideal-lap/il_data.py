@@ -5,9 +5,9 @@ import os, pickle, sys, hashlib
 from pathlib import Path
 import numpy as np
 
-BACKEND = os.environ.get("IL_BACKEND", r"C:\Users\hoang\Projects\lmu-coach\backend")
-SESS = os.environ.get("IL_SESSIONS", r"C:\Users\hoang\Projects\lmu-coach\data\sessions")
-REF = os.environ.get("IL_REF", r"C:\Users\hoang\Projects\lmu-coach\data\track_reference")
+BACKEND = os.environ.get("IL_BACKEND", os.path.expanduser(r"~\Projects\lmu-coach\backend"))
+SESS = os.environ.get("IL_SESSIONS", os.path.expanduser(r"~\Projects\lmu-coach\data\sessions"))
+REF = os.environ.get("IL_REF", os.path.expanduser(r"~\Projects\lmu-coach\data\track_reference"))
 CACHE = Path(os.environ.get("TEMP", ".")) / "il_cache"
 CACHE.mkdir(exist_ok=True)
 HZ = 50.0
