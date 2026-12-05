@@ -480,17 +480,37 @@ class SteerMap:
                 if exclude_lap is None or not (isinstance(k, (int, np.integer)) and int(k) == int(exclude_lap))]
         return np.asarray(self.resid_rows)[keep]
 
+    @staticmethod
+    def _resid_ok(P: np.ndarray) -> np.ndarray | None:
+        """Bins of rows P with >= RESID_MIN_LAPS finite laps, or None when there
+        are too few rows or no such bin (no residual at all)."""
+        if P.shape[0] < RESID_MIN_LAPS or P.shape[1] == 0:
+            return None
+        ok = np.sum(np.isfinite(P), axis=0) >= RESID_MIN_LAPS
+        return ok if ok.any() else None
+
+    def resid_applied(self, ld, exclude_lap=None) -> np.ndarray:
+        """True where resid(ld, exclude_lap) comes from a bin of its own with
+        >= RESID_MIN_LAPS laps (finite ld in a covered bin); False elsewhere,
+        where r is 0 or only the smoothing's spill from a neighbour."""
+        ld = np.asarray(ld, float)
+        out = np.zeros(ld.shape, bool)
+        ok = self._resid_ok(self._resid_rows_for(exclude_lap).astype(float))
+        if ok is None or not self.resid_len > 0:
+            return out
+        fin = np.isfinite(ld)
+        b = np.clip((np.mod(ld[fin], self.resid_len) / self.resid_ds).astype(int), 0, len(ok) - 1)
+        out[fin] = ok[b]
+        return out
+
     def resid_bins(self, exclude_lap=None) -> np.ndarray | None:
         """r per bin (median over the other laps, RESID_MIN_LAPS per bin else 0,
         circular moving average over RESID_SMOOTH_BINS), or None without rows."""
         P = self._resid_rows_for(exclude_lap).astype(float)
-        if P.shape[0] < RESID_MIN_LAPS or P.shape[1] == 0:
+        ok = self._resid_ok(P)
+        if ok is None:
             return None
-        cnt = np.sum(np.isfinite(P), axis=0)
         med = np.zeros(P.shape[1])
-        ok = cnt >= RESID_MIN_LAPS
-        if not ok.any():                    # no bin has two laps: no residual at all
-            return None
         med[ok] = np.nanmedian(P[:, ok], axis=0)
         w = RESID_SMOOTH_BINS
         h = w // 2
@@ -901,10 +921,12 @@ def inputs_on_line(car, ln: dict, v, gxt, code, maps: InputMaps, ref: dict | Non
         applied = note is None
         share = 0.0
         if applied:
-            steer = steer + sm.resid(ld + sm.lag_s * v, exclude_lap=lap_number)
-            # resid() reads 0 where Lap Dist is not finite: the share of the
-            # line that really got the residual (the UI says so when < 1)
-            share = float(np.isfinite(ld).sum() / n) if n else 0.0
+            at = ld + sm.lag_s * v
+            steer = steer + sm.resid(at, exclude_lap=lap_number)
+            # the share of the line that really got a residual: a finite Lap
+            # Dist in a bin with >= RESID_MIN_LAPS other laps (elsewhere r is 0
+            # or a neighbour's smoothing spill); the UI says so when < 1
+            share = float(sm.resid_applied(at, exclude_lap=lap_number).mean()) if n else 0.0
         out["steer"] = steer
         out["steer_residual"] = {"applied": applied, "applied_share": share, "note": note}
     return out
@@ -1475,6 +1497,19 @@ def _trace_mode(mode, near, brake_kept: bool, throttle_kept: bool) -> list | Non
     return [None if h else int(x) for x, h in zip(m, hide)]
 
 
+def _corner_mode(mode, brake_kept: bool, throttle_kept: bool) -> np.ndarray | None:
+    """The ideal's grid mode for corner_events under _trace_mode's rule: a
+    refused pedal's points read coast (0), None when neither pedal is kept."""
+    if not (brake_kept or throttle_kept):
+        return None
+    m = np.asarray(mode, int).copy()
+    if not brake_kept:
+        m[m == -1] = 0
+    if not throttle_kept:
+        m[m == 1] = 0
+    return m
+
+
 def inputs_block(car, ln: dict, raw: dict, v_i, gxt_i, code, maps: InputMaps, corners: list, L: float,
                  car_class: str, points_at, nearest, mask_fn, others: list) -> dict:
     """The §5 `inputs` block. points_at(a): a grid array at the driven-line
@@ -1519,7 +1554,6 @@ def _inputs_block(car, ln, raw, v_i, gxt_i, code, maps, corners, L, car_class, p
             # §3.1: the map does not reproduce your lap; its map and RMS stay in the block
             why[k] = "map does not reproduce your lap: %s RMS %.1f" % (k, rms[k])
     brk_i, thr_i, steer_i = keep.get("brake"), keep.get("throttle"), keep.get("steer")
-    pedal = brk_i is not None or thr_i is not None
     near = np.asarray(nearest, int)
     pts = lambda a, nd: None if a is None else np.round(points_at(np.asarray(a, float)), nd)   # noqa: E731
     trace = {"brk_ref": pts(ref["brk_ref"], 2), "brk_ideal": pts(brk_i, 2),
@@ -1547,7 +1581,14 @@ def _inputs_block(car, ln, raw, v_i, gxt_i, code, maps, corners, L, car_class, p
         s0, s1 = float(c["s0"]), float(c["s1"])
         corr[c.get("n")] = (corrections_rms(steer_you, ld_you, s0, s1, L, lock, mask_fn),
                             [corrections_rms(o.steer, o.ld, s0, s1, L, lock, mask_fn) for o in rest])
-    rows = corner_events(ld, L, corners, ref, {"brk": brk_i, "thr": thr_i, "mode": ideal["mode"] if pedal else None},
+    # PREVIOUSLY the ideal's whole mode went to corner_events whenever one pedal
+    # was kept. Its drive points come from the throttle map's coast law
+    # (_modes), so with that map refused the apex line ("... earlier part
+    # throttle") rested on the refused map and contradicted the trace (null
+    # there). Fix: the same rule as the trace, a mode only for kept pedals.
+    rows = corner_events(ld, L, corners, ref,
+                         {"brk": brk_i, "thr": thr_i,
+                          "mode": _corner_mode(ideal["mode"], brk_i is not None, thr_i is not None)},
                          v_ref, v_i, corr, mask_fn)
 
     if brk_i is None and thr_i is None:

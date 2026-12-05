@@ -344,7 +344,7 @@ def test_inputs_block_reproduces_without_the_analysed_lap(monkeypatch):
     assert blk["reproduce"]["steer_residual"]["applied"]
 
 
-def test_applied_share_is_the_finite_lap_dist_share():
+def test_applied_share_is_the_share_of_applied_points():
     raws, _, sm = offset_file()
     raw = raws[0]
     ln = SV.line_of(raw)
@@ -355,15 +355,35 @@ def test_applied_share_is_the_finite_lap_dist_share():
         return I.inputs_on_line(None, ln_, ln_["v"], np.zeros(n), None, I.InputMaps(None, None, m, {}), ref,
                                 absolute=True, smooth_pedals=False, lap_number=0)["steer_residual"]
     full = on(ln, sm)
-    assert full["applied"] is True and full["applied_share"] == pytest.approx(1.0)
+    at = np.asarray(ln["lap_dist"], float) + sm.lag_s * np.asarray(ln["v"], float)
+    want = float(sm.resid_applied(at, exclude_lap=0).mean())
+    assert full["applied"] is True and full["applied_share"] == pytest.approx(want) and want > 0.5
     k = n // 4
     ln2 = dict(ln, lap_dist=np.r_[np.full(k, np.nan), np.asarray(ln["lap_dist"], float)[k:]])
     part = on(ln2, sm)
-    assert part["applied"] is True and part["applied_share"] == pytest.approx((n - k) / n)
+    want2 = float(sm.resid_applied(at[k:], exclude_lap=0).sum() / n)
+    assert part["applied"] is True and part["applied_share"] == pytest.approx(want2) and want2 < want
     none = on(ln, _no_resid(sm))
     assert none["applied"] is False and none["applied_share"] == 0.0
     # it reaches the reproduce block
-    assert _repro(raw, sm, 0)["steer_residual"]["applied_share"] == pytest.approx(1.0)
+    assert _repro(raw, sm, 0)["steer_residual"]["applied_share"] == pytest.approx(want)
+
+
+def test_resid_applied_counts_covered_bins_only():
+    """Bins 0-24 have two laps, 25-49 one: r spills (smoothing) into 25-26 but
+    is not applied there. The share counts the covered bins, not finite Lap Dist."""
+    nb = 50
+    rows = np.full((2, nb), np.nan)
+    rows[:, :25] = 1.0
+    rows[0, 25:] = 1.0
+    sm = _hand_map(rows, [1, 2])
+    c = (np.arange(nb) + 0.5) * 2.0
+    got = sm.resid_applied(c)
+    assert got[:25].all() and not got[25:].any()
+    assert sm.resid(c)[25] > 0                              # the spill resid_applied leaves out
+    assert not sm.resid_applied(np.array([np.nan, np.inf])).any()
+    assert not sm.resid_applied(c, exclude_lap=2).any()     # one lap left: nothing applied
+    assert sm.resid_applied(np.array([1.0 + 100.0, -1.0])).tolist() == [True, False]   # wraps
 
 
 def test_resid_keys_never_pool_two_unknown_tracks():

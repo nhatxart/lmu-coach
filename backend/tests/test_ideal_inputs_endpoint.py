@@ -300,6 +300,27 @@ def test_throttle_refused_drive_points_read_null(session, monkeypatch):
     json.dumps(b, allow_nan=False)
 
 
+def test_corner_mode_only_for_kept_pedals():
+    mode = np.array([-1, 0, 1])
+    assert list(II._corner_mode(mode, True, True)) == [-1, 0, 1]
+    assert list(II._corner_mode(mode, True, False)) == [-1, 0, 0]
+    assert list(II._corner_mode(mode, False, True)) == [0, 0, 1]
+    assert II._corner_mode(mode, False, False) is None
+
+
+def test_apex_line_never_from_a_refused_throttle_map(session, monkeypatch):
+    # "you brake" everywhere (YOU_BRAKE below any pedal), so the apex line comes
+    # wherever the ideal drives at its minimum: with the throttle kept it does
+    monkeypatch.setattr(II, "YOU_BRAKE", -1.0)
+    kept = _analyse(session, hand_maps())
+    assert any(II.APEX_LINE in c["lines"] for c in kept["corners"])
+    # the same map refused by reproduce: never
+    monkeypatch.setitem(II.LIMITS, "throttle", -1.0)
+    b = _analyse(session, hand_maps())
+    assert b["trace"]["thr_ideal"] is None and b["corners"]
+    assert not any(II.APEX_LINE in c["lines"] for c in b["corners"])
+
+
 def test_json_has_no_nan(session):
     def nan_steer(raw):
         st = np.asarray(raw["steer"], float).copy()
