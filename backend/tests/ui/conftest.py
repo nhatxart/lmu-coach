@@ -23,7 +23,8 @@ sys.path.insert(0, str(HERE))               # serve_for_ui (file names)
 from serve_for_ui import (CMP_A, CMP_B, CMP_HYPER, CMP_KEPT, CMP_LAYOUT, CMP_NOLD,  # noqa: E402
                           CMP_V1, CMP_WAVE, FUJI_A, FUJI_B, FUJI_OTHER, HILLY, KEEP_NATIVE, KEEP_ORIG,
                           LEGACY, LIMITS, PARTIAL, SLIP)
-from serve_for_ui import IDEAL_LOW, IDEAL_OK, IDEAL_REFUSED, IDEAL_SLOW  # noqa: E402
+from serve_for_ui import (IDEAL_INP_NOTHR, IDEAL_INP_NULL, IDEAL_LOW, IDEAL_OK, IDEAL_REFUSED,  # noqa: E402
+                          IDEAL_SLOW)
 
 # SwiftShader: software WebGL, so the chase view renders without a GPU.
 # Verified with Chromium 156 headless (Playwright 1.5x) on Windows 11.
@@ -164,7 +165,7 @@ def ideal_server(tmp_path_factory):
     sessions.mkdir()
     (ref / "sources" / "synthetic_hill_ring.json").write_text(
         json.dumps({"center": [GPS_REF_LAT, GPS_REF_LON]}), encoding="utf-8")
-    for f in (IDEAL_OK, IDEAL_LOW, IDEAL_REFUSED, IDEAL_SLOW):
+    for f in (IDEAL_OK, IDEAL_LOW, IDEAL_REFUSED, IDEAL_SLOW, IDEAL_INP_NOTHR, IDEAL_INP_NULL):
         # speed_scale 0.6: a realistic car (serve_for_ui) is faster than this
         # driver, so the ideal lap gains time (at 1.0 it gained nothing)
         write_hilly_session(sessions / f, vehicle_class="LMGT3", lap_offsets=(0.0, 1.0, -1.0),
