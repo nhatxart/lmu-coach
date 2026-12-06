@@ -454,3 +454,31 @@ Ideal inputs 1-lite, gate follow-up (Task 9, branch `ideal-inputs`; the build de
   - Steering unit check: `steer_ref` is your Steering Pos on the line, the same unit as `/trackmap`'s `driven_line.steering`; the UI checks the gain on every response (scales only outside 0.8..1.25). Real responses 12/4/2026: k = 1.008 (Barcelona Proton #77 L4), 1.013 (Daytona BMW #15 L8).
   - Not in this step: the HUD pedal-bar marker (user Q5: later), an "Inputs" column of its own (the lines sit in the detail rows, which fit the 300 px panel).
   - Tests: `tests/ui/test_ideal_inputs_ui.py` (9, the fake store's `inputs` per file: all three, throttle refused, null, insufficient_data).
+
+### 12/6/2026
+- **Optimal line, Task 5: V-C1 / V-G on the real recordings (`backend\tools\OPTIMAL_LINE.ps1 --validate [--track <slug>]`).** Topography and corridor rebuilt for the 8 tracks with recordings (`BUILD_TRACK_REFERENCE.ps1 --topography-only`, then `--corridor-only`; Bahrain, Interlagos, Algarve: no usable laps). Both gates pass on every track; limits unchanged (V-C1 median <= 0.5 m, p95 <= 1.5 m; V-G per lap at v > 20 m/s lateral RMS <= 0.10 g, |bias| <= 0.02 g, vertical RMS <= 0.10 g).
+
+| Track | V-C1 median / p95 (m), laps | V-G pass | lateral RMS (g) | vertical RMS (g) | Path Lateral as n: lateral RMS (g), pass |
+|---|---|---|---|---|---|
+| Sarthe | 0.05 / 0.07, 7 | 7/7 | 0.048-0.069 | 0.033-0.039 | 0.071-0.085, 7/7 |
+| COTA | 0.13 / 0.26, 39 | 39/39 | 0.025-0.068 | 0.033-0.044 | 0.057-0.117, 32/39 |
+| Fuji | 0.08 / 0.15, 43 | 43/43 | 0.017-0.025 | 0.071-0.075 (flat) | 0.039-0.065, 43/43 |
+| Imola | 0.18 / 0.25, 11 | 11/11 | 0.025-0.034 | 0.069-0.073 (flat) | 0.052-0.067, 11/11 |
+| Sebring | 0.04 / 0.04, 5 | 5/5 | 0.026-0.028 | 0.046-0.049 (flat) | 0.038-0.047, 5/5 |
+| Barcelona | 0.08 / 0.13, 28 | 28/28 | 0.014-0.021 | 0.027-0.036 | 0.038-0.048, 28/28 |
+| Daytona | 0.07 / 0.07, 5 | 5/5 | 0.053-0.056 (bias +0.010) | 0.053-0.055 | 0.073-0.105, 4/5 |
+| Road Atlanta | 0.25 / 0.52, 51 (+2 legacy) | 51/51 (+2 legacy) | 0.026-0.070 | 0.043-0.061 | 0.067-0.127, 28/51 |
+
+  - "(flat)": the track's topography has no heights yet (no pose recordings: Fuji, Imola, Sebring), so kv = 0 and the vertical score only measures the recording's own G Force Vert noise.
+  - |bias| <= 0.004 g on every lap except Daytona (+0.009 / +0.010).
+- **Fixes (app code, each with a test):**
+  - Lap Dist / Path Lateral timing (`track_corridor`, "Scoring timing"): every 5 Hz scoring update placed in its 10 Hz gate window where the 100 Hz positions put it, the corridor rebuilt from the retimed laps (anchored on the hf1 crossings). The window moves by the part of the LOCAL median lag outside it: on Road Atlanta Ferrari 10/18 and Manthey 10/26 (hf1) the scoring runs a steady 15-31 ms AHEAD of the positions (p10..p90 within 20 ms); clipped to [0, w) that left -1.7 m along the track (V-C1 1.82 m on those laps). Road Atlanta V-C1 0.52 / 1.83 m (FAIL) -> 0.25 / 0.52 m. The window moves only for excursions > 5 ms (`WINDOW_SHIFT_MIN_S`): the crossing anchor's own noise (-2.5 ms on the exact synthetic ring) otherwise moved every update and broke `test_survey_used_for_edges_not_driven_side`; 10 ms clipped real leads (RA median 0.36 m, COTA p95 0.40 m).
+  - `_corridor_length` unwraps Lap Dist before taking its largest value (the lap's first rows still read the previous lap's end: Fuji came out 9010 m).
+  - Centre path: one vote per lap and row (`_centre_rows(lap_id=)`). A Sarthe lap that went off at s ~12.2 km sat on a few Lap Dist values: 80+ samples in one row against ~40 from all other laps, a knot in the centre path (rows 0.4 m apart, curvature 2.4 1/m, V-G predicted -274 g). Sarthe V-C1 0.22 -> 0.05 m.
+  - V-G lat smoothing 0.5 s -> 0.2 s (one Path Lateral update period). With the lap's exact offset the 0.5 s box alone cost 0.12-0.14 g (COTA, Road Atlanta).
+  - V-G's n is the lap's positions projected on the corridor (`track_corridor.project_on_corridor`, 0.1 s); the Path Lateral form is printed beside it (`[PL ...]`, last column above). Measured on COTA / Road Atlanta laps: the trajectory's own curvature vs G Force Lat 0.025-0.066 g, the corridor with the projected n the same, with Path Lateral 0.06-0.08 g more. Tried on the Path Lateral form and NOT enough: retiming (above), cubic / Akima / PCHIP through the updates (worse), a median lag per 5 s (same or worse), 2-3 rows more centre smoothing (-3 %). The 5 Hz Path Lateral cannot carry the line's curvature between its updates: a data limit of that signal, not of the geometry.
+  - Slides are not scored (`line_validate.slide_mask`: mean |rear slip| > 10 deg, +-0.5 s; printed as `slide=<s>`): G Force Lat is body-frame, the prediction path-normal. Sarthe Genesis 10/18 L1 spun at 2011-2126 m (rear slip ~50 deg): even its trajectory's curvature scored 0.18 g there.
+  - Files on the first v4 recorder's 5 Hz clock (`line_validate.clock_quantised`: most GPS Time steps 0; Road Atlanta Akkodis 9/26 06:11, the underscore name) are printed, not counted: V-C1 4.0 m, V-G 0.54 / 0.62 g (positions on the wrong times). Data limit.
+- Known: the kappa_v double smoothing (Task 4 note) is not what limits vertical: a single 25 m pass changed the synthetic ring's vertical RMS by < 0.001 g; the ring's 0.037 g is its chassis roll (1.5 deg x ~2.6 g).
+- Follow-up for Task 6/7 (driven line n_d, start B): use the lap's projected positions as its n (`project_on_corridor`), not Path Lateral: the latter adds ~0.06-0.08 g of curvature noise.
+- Tests: `tests/test_optimal_line_validate.py` (ring passes V-C1 0.02 m and V-G lateral 0.016-0.034 g / vertical 0.037 g in both n forms; scaled / offset G, missing heights, a spin, a 5 Hz clock); `tests/test_track_corridor.py` (+4: one vote per lap, window shift, single-update clip, corridor length); `synthetic_track` opt-in `g_vert`.

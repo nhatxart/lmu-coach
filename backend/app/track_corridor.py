@@ -62,6 +62,7 @@ VEL_SMOOTH_S = 0.1               # velocity smoothing for the per-sample normal
 TE_CROSS_WINDOW_S = 0.1          # one 10 Hz step either side of a Track Edge sign flip
 RETIME_MIN_SPEED_MS = 10.0       # below this the position says little about the time
 WINDOW_SHIFT_UPDATES = 12        # +-12 scoring updates (~5 s) for the local lag (retime_lap)
+WINDOW_SHIFT_MIN_S = 0.005       # half a physics tick: smaller excursions are noise
 # A sample whose centre point lies this far across the pass-1 centre path is
 # left out of the pass-2 centre (an off, a spin: see build_layout_corridor).
 CENTRE_OUTLIER_CROSS_M = 1.5
@@ -304,6 +305,14 @@ def retime_lap(lap, upd: dict, lags: dict, anchor_s: float = 0.0) -> float:
     # keeps [0, w) exactly, and single updates still cannot leave it.
     med = _rolling_median(lag, fin, WINDOW_SHIFT_UPDATES)
     shift = med - np.clip(med, 0.0, hi_room)
+    # WHY a dead band of WINDOW_SHIFT_MIN_S (5 ms): lags that far outside the
+    # window are timing resolution (the crossing anchor itself is measured to
+    # a few ms: -2.5 ms on the exact synthetic ring), not a lead. Without it
+    # that noise moved every update of the ring 0.1 m and an edge row lost
+    # a sample (test_survey_used_for_edges_not_driven_side). 10 ms was tried:
+    # it clipped real leads too (Road Atlanta V-C1 median 0.25 -> 0.36 m,
+    # COTA p95 0.26 -> 0.40 m); 5 ms keeps them (0.25, 0.26).
+    shift = np.where(np.abs(shift) > WINDOW_SHIFT_MIN_S, shift, 0.0)
     lo_b, hi_b = shift, hi_room + shift
     clipped = (lag < lo_b - 0.01) | (lag > hi_b + 0.01)
     lag = np.clip(lag, lo_b, hi_b)
