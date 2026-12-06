@@ -152,7 +152,8 @@ def vg_lap(cor: dict, topo: dict | None, t, v, lap_dist_raw, lat, gy, gz=None,
     scored), xz = (Pos X, Pos Z): the line n (and s) from the positions
     projected on the corridor instead of lat (the gate, see module doc).
     Returns the errors predicted - recorded: lat_rms, lat_bias, vert_rms (g),
-    samples, slide_samples, and pass flags."""
+    samples, slide_samples, wrap_samples (fast samples within WRAP_EXCLUDE_M
+    of the line, not scored), and pass flags."""
     L = float(cor["length_m"])
     t, v = np.asarray(t, float), np.asarray(v, float)
     hz = _hz(t)
@@ -168,13 +169,15 @@ def vg_lap(cor: dict, topo: dict | None, t, v, lap_dist_raw, lat, gy, gz=None,
     pred_y, pred_z = at("ks") * v2g, at("kv") * v2g
     rec_y = smooth(np.nan_to_num(np.asarray(gy, float)), max(1, int(round(GY_SMOOTH_S * hz))))
     d0 = np.minimum(s, L - s)
-    m = np.isfinite(s) & (v > VG_MIN_SPEED_MS) & (d0 > WRAP_EXCLUDE_M)
+    fast = np.isfinite(s) & (v > VG_MIN_SPEED_MS)
+    n_wrap = int((fast & ~(d0 > WRAP_EXCLUDE_M)).sum())
+    m = fast & (d0 > WRAP_EXCLUDE_M)
     sl = slide_mask(t, rear_slip_rad)
     n_slide = 0
     if sl is not None:
         n_slide = int((m & sl).sum())
         m &= ~sl
-    out = {"samples": int(m.sum()), "slide_samples": n_slide,
+    out = {"samples": int(m.sum()), "slide_samples": n_slide, "wrap_samples": n_wrap,
            "lat_rms": None, "lat_bias": None, "vert_rms": None}
     if m.sum() < 10:
         out.update(pass_lat=False, pass_vert=False, ok=False)

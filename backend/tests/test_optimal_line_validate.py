@@ -140,3 +140,11 @@ def test_clock_quantised():
     t5 = np.repeat(np.arange(200) * 0.2, 20)            # 100 Hz rows on a 5 Hz clock
     assert lv.clock_quantised(t5)
     assert not lv.clock_quantised([])
+
+
+def test_vg_counts_start_finish_exclusion(ring):
+    """The samples within WRAP_EXCLUDE_M of the line are counted, not scored:
+    at 40 m/s and 100 Hz ~2 x 40 m / 0.4 m = ~200 per lap."""
+    _, cor, topo, laps = ring
+    r = lv.vg_lap(*_args(cor, topo, laps[0]))
+    assert 150 <= r["wrap_samples"] <= 260, r["wrap_samples"]

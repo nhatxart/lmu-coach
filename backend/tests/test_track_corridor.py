@@ -442,3 +442,45 @@ def test_retime_single_update_cannot_leave_window():
     lam[len(k) // 2] = -0.08
     lags = {"k": k, "lam": lam, "w": np.full(len(k), 0.1), "L": 1e6}
     assert tc.retime_lap(_Lap(t), upd, lags) == pytest.approx(1.0 / len(k))
+
+def test_retime_shift_capped_and_counted():
+    """A lead beyond WINDOW_SHIFT_MAX_S (here 80 ms, like an off lap's
+    garbage lam) moves the window only by the cap; every update is counted
+    as shifted and capped, and the summary carries the numbers."""
+    upd = _upd(0.08)
+    t = np.arange(1000, 1700) * 0.01
+    k = np.flatnonzero((upd["hi"] >= t[0] - 1) & (upd["hi"] <= t[-1] + 1))
+    lags = {"k": k, "lam": np.full(len(k), -0.08), "w": np.full(len(k), 0.1), "L": 1e6}
+    lap = _Lap(t)
+    st = {}
+    tc.retime_lap(lap, upd, lags, stats=st)
+    assert st["updates"] == len(k) and st["shifted"] == len(k) and st["capped"] == len(k)
+    # placed at hi + 0.05 instead of hi + 0.08: 0.03 s x 50 m/s short
+    assert np.allclose(lap.lap_dist_raw, 50.0 * (t + 0.03), atol=1e-6)
+    sm = tc.shift_summary(st)
+    assert sm["shifted_share"] == 1.0 and sm["capped"] == len(k)
+    assert sm["shift_max_s"] == pytest.approx(tc.WINDOW_SHIFT_MAX_S)
+    assert tc.shift_summary({}) == {"shifted_share": 0.0, "shifted": 0, "capped": 0,
+                                   "shift_median_s": 0.0, "shift_max_s": 0.0}
+
+
+def test_retime_allow_shift_off():
+    """allow_shift=False: the plain [0, w) window (the validate tool's
+    'retimed without the shift' comparison)."""
+    upd = _upd(0.031)
+    t = np.arange(1000, 1700) * 0.01
+    k = np.flatnonzero((upd["hi"] >= t[0] - 1) & (upd["hi"] <= t[-1] + 1))
+    lags = {"k": k, "lam": np.full(len(k), -0.031), "w": np.full(len(k), 0.1), "L": 1e6}
+    lap = _Lap(t)
+    st = {}
+    assert tc.retime_lap(lap, upd, lags, stats=st, allow_shift=False) == 1.0   # all clipped
+    assert st["shifted"] == 0
+    assert np.allclose(lap.lap_dist_raw, 50.0 * (t + 0.031), atol=1e-6)
+
+
+def test_layout_timing_has_shift_stats(three):
+    _, lay = three
+    tm = lay["timing"]
+    for key in ("shifted_share", "shifted", "capped", "shift_median_s", "shift_max_s"):
+        assert key in tm
+    assert tm["capped"] == 0 and tm["shift_max_s"] <= tc.WINDOW_SHIFT_MAX_S

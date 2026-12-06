@@ -63,6 +63,15 @@ TE_CROSS_WINDOW_S = 0.1          # one 10 Hz step either side of a Track Edge si
 RETIME_MIN_SPEED_MS = 10.0       # below this the position says little about the time
 WINDOW_SHIFT_UPDATES = 12        # +-12 scoring updates (~5 s) for the local lag (retime_lap)
 WINDOW_SHIFT_MIN_S = 0.005       # half a physics tick: smaller excursions are noise
+# Cap on the window shift, from the data (12/6/2026 rebuild, cap off): the
+# steady leads on clean laps were 13-35 ms (Road Atlanta hf1: Manthey 10/26
+# p90 0.017-0.019 s, Ferrari 10/18 p90 0.030 s, max 0.035 s; Imola p99
+# 0.017 s). Larger "shifts" came from a few disturbed laps (0.06-0.5 s, lam
+# spread over 0.2 s+) and from offs and spins where Lap Dist and positions
+# disagree by seconds (|lam| up to 18 s; 374 of Sarthe's 413 shifted updates
+# were >= 1 s). 0.05 s keeps every steady lead with ~1.5x margin; what the
+# cap holds back is counted (timing.capped).
+WINDOW_SHIFT_MAX_S = 0.05
 # A sample whose centre point lies this far across the pass-1 centre path is
 # left out of the pass-2 centre (an off, a spin: see build_layout_corridor).
 CENTRE_OUTLIER_CROSS_M = 1.5
@@ -277,13 +286,17 @@ def _rolling_median(a: np.ndarray, ok: np.ndarray, half: int) -> np.ndarray:
     return out
 
 
-def retime_lap(lap, upd: dict, lags: dict, anchor_s: float = 0.0) -> float:
+def retime_lap(lap, upd: dict, lags: dict, anchor_s: float = 0.0,
+               stats: dict | None = None, allow_shift: bool = True) -> float:
     """Rewrite the lap's Lap Dist (lap_dist_raw and channels['Lap Dist']) and
     Path Lateral with every update at hi - lag, lag = lam + anchor_s clipped
     to its window [0, w) (moved by the local median lag where that lies
     outside it, see below); updates without lam take the lap's median lag.
     Returns the share of updates whose lag was clipped by > 10 ms (positions
-    and the window disagree)."""
+    and the window disagree). stats (a dict, accumulated over calls): updates,
+    shifted (window moved), capped (shift hit WINDOW_SHIFT_MAX_S), abs_shift
+    (|shift| s of each moved update). allow_shift=False: the plain [0, w)
+    window (the validate tool's comparison of what the shift adds)."""
     win = _lap_window(upd, lap)
     if win is None or lags is None:
         return 0.0
@@ -313,6 +326,18 @@ def retime_lap(lap, upd: dict, lags: dict, anchor_s: float = 0.0) -> float:
     # it clipped real leads too (Road Atlanta V-C1 median 0.25 -> 0.36 m,
     # COTA p95 0.26 -> 0.40 m); 5 ms keeps them (0.25, 0.26).
     shift = np.where(np.abs(shift) > WINDOW_SHIFT_MIN_S, shift, 0.0)
+    if not allow_shift:
+        shift = np.zeros_like(shift)
+    # The shift is capped at WINDOW_SHIFT_MAX_S (see there); a capped update
+    # is counted: the positions want more than the cap allows.
+    capped = np.abs(shift) > WINDOW_SHIFT_MAX_S
+    shift = np.clip(shift, -WINDOW_SHIFT_MAX_S, WINDOW_SHIFT_MAX_S)
+    if stats is not None:
+        moved = np.abs(shift) > 0
+        stats["updates"] = stats.get("updates", 0) + int(len(shift))
+        stats["shifted"] = stats.get("shifted", 0) + int(moved.sum())
+        stats["capped"] = stats.get("capped", 0) + int(capped.sum())
+        stats.setdefault("abs_shift", []).extend(np.abs(shift[moved]).tolist())
     lo_b, hi_b = shift, hi_room + shift
     clipped = (lag < lo_b - 0.01) | (lag > hi_b + 0.01)
     lag = np.clip(lag, lo_b, hi_b)
@@ -882,9 +907,10 @@ def _retime_and_rebuild(g: dict, lay: dict, paint: dict | None) -> dict:
     anchor = retime_anchor(lags, cross)
     clipped, n_upd = [], 0
     samples = []
+    st: dict = {}
     for lap, u, d, old in zip(g["laps"], g["upds"], lags, g["samples"]):
         if d is not None:
-            clipped.append(retime_lap(lap, u, d, anchor))
+            clipped.append(retime_lap(lap, u, d, anchor, stats=st))
             n_upd += len(d["k"])
             sm = corridor_samples(lap, sign)
             sm["file"] = old.get("file", "")
@@ -897,8 +923,21 @@ def _retime_and_rebuild(g: dict, lay: dict, paint: dict | None) -> dict:
     lay["timing"] = {"retimed": True, "anchor_s": round(anchor, 4),
                      "anchor_from": "crossings" if n_cross else "window_median",
                      "crossings": int(n_cross), "updates": int(n_upd),
-                     "clipped_share": round(float(np.mean(clipped)) if clipped else 0.0, 4)}
+                     "clipped_share": round(float(np.mean(clipped)) if clipped else 0.0, 4),
+                     **shift_summary(st)}
     return lay
+
+
+def shift_summary(st: dict) -> dict:
+    """The window-shift statistics of retime_lap(stats=...): shifted_share
+    (of the updates retimed), capped (count), shift_median_s / shift_max_s
+    (|shift| of the shifted updates; 0 when none)."""
+    n = int(st.get("updates", 0))
+    a = np.asarray(st.get("abs_shift", []), float)
+    return {"shifted_share": round(st.get("shifted", 0) / n, 4) if n else 0.0,
+            "shifted": int(st.get("shifted", 0)), "capped": int(st.get("capped", 0)),
+            "shift_median_s": round(float(np.median(a)), 4) if len(a) else 0.0,
+            "shift_max_s": round(float(a.max()), 4) if len(a) else 0.0}
 
 
 def project_on_corridor(layout: dict, lap_dist, x, z, iters: int = 3):
