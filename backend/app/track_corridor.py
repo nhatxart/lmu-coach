@@ -438,13 +438,82 @@ def build_layout_corridor(samples: list[dict], qualifying: list[bool], survey: l
     }
 
 
+# ── Survey laps (spec §3.5) ──────────────────────────────────────────────────
+# data/track_reference/survey_laps.json:
+#   {"entries": [{"file": "<name>.duckdb", "laps": null | [n, ...]}]}
+# null = every lap of the file. Survey laps feed the corridor and the
+# topography; they are left out of driven_side, the ideal-lap car fits and the
+# input maps (ideal_state.load_reduction).
+
+SURVEY_FILE = "survey_laps.json"
+
+
+def survey_path() -> Path:
+    from .track_reference import _reference_dir
+    return _reference_dir() / SURVEY_FILE
+
+
+def load_survey(path: Path | None = None) -> dict[str, set[int] | None]:
+    """file name -> set of survey lap numbers, None = every lap. A missing or
+    unreadable list is an empty one.
+    WHY not raise: the list is read on every reduction of the ideal-lap store;
+    a hand edit with a typo must not take /ideal-lap down."""
+    p = Path(path) if path is not None else survey_path()
+    try:
+        d = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        if p.exists():
+            print(f"[survey] {p.name}: unreadable, no survey laps ({type(e).__name__}: {e})")
+        return {}
+    out: dict[str, set[int] | None] = {}
+    for e in (d.get("entries") if isinstance(d, dict) else None) or []:
+        if not isinstance(e, dict) or not isinstance(e.get("file"), str):
+            continue
+        name, laps = e["file"], e.get("laps")
+        if laps is None or out.get(name, set()) is None:
+            out[name] = None
+        else:
+            try:
+                out[name] = set(out.get(name) or set()) | {int(n) for n in laps}
+            except (TypeError, ValueError):
+                continue
+    return out
+
+
+def survey_stamp(path: Path | None = None) -> int:
+    """mtime_ns of the survey list (0 when missing): a cheap change marker."""
+    try:
+        return (Path(path) if path is not None else survey_path()).stat().st_mtime_ns
+    except OSError:
+        return 0
+
+
+def is_survey(file_name: str, lap_number: int, survey: dict) -> bool:
+    if not survey or file_name not in survey:
+        return False
+    laps = survey[file_name]
+    return laps is None or int(lap_number) in {int(n) for n in laps}
+
+
+def add_survey(file_name: str, laps: list[int] | None, path: Path | None = None) -> None:
+    """Add a file (laps None = every lap) or some of its laps to the list;
+    an entry of every lap absorbs later lap lists."""
+    p = Path(path) if path is not None else survey_path()
+    cur = load_survey(p)
+    name = Path(file_name).name
+    if laps is None or (name in cur and cur[name] is None):
+        cur[name] = None
+    else:
+        cur[name] = set(cur.get(name) or set()) | {int(n) for n in laps}
+    entries = [{"file": f, "laps": None if v is None else sorted(v)} for f, v in sorted(cur.items())]
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps({"entries": entries}, indent=1), encoding="utf-8")
+
+
 # ── Per-track build ──────────────────────────────────────────────────────────
 
 def _survey_flag(survey: dict, name: str, lap_number: int) -> bool:
-    if name not in survey:
-        return False
-    laps = survey[name]
-    return laps is None or int(lap_number) in {int(n) for n in laps}
+    return is_survey(name, lap_number, survey)
 
 
 def _collect(files: list, survey: dict) -> list[dict]:

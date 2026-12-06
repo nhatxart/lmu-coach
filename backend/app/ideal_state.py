@@ -16,6 +16,7 @@ from __future__ import annotations
 import hashlib
 from collections import OrderedDict
 import io
+import json
 import contextlib
 from dataclasses import dataclass, field, fields
 from pathlib import Path
@@ -242,12 +243,15 @@ def file_load_source(states: list[State]) -> str | None:
 
 
 def reduce_laps(laps: list, path: Path, pit_laps: set[int] | None = None,
-                topo_layout: dict | None = None) -> FileReduction:
-    """FileReduction from already loaded LapTelemetry (no I/O but stat)."""
+                topo_layout: dict | None = None, survey_laps: set[int] | None = None) -> FileReduction:
+    """FileReduction from already loaded LapTelemetry (no I/O but stat).
+    survey_laps (optimal line spec §3.5): lap numbers left out like pit laps;
+    they hug the track edges slowly and say nothing about the car's grip."""
     from .car_identity import identify_car
     meta = dict(laps[0].meta) if laps else {}
     ident = identify_car(meta, laps[0].car_name if laps else "")
-    raws = [lap_raw(l, topo_layout) for l in qualifying_laps(laps, pit_laps)]
+    skip = set(pit_laps or set()) | set(survey_laps or set())
+    raws = [lap_raw(l, topo_layout) for l in qualifying_laps(laps, skip)]
     states = [lap_state(r) for r in raws]
     st = Path(path).stat()
     srcs = sorted({r["grade_source"] for r in raws})
@@ -286,14 +290,48 @@ def _topography_stamp(path: Path) -> str:
         return "topo ?"
 
 
-def _cache_key(path: Path) -> str:
+def _cache_key(path: Path, survey_token: str = "") -> str:
     """name, mtime, size, REDUCTION_VERSION and, for files without Pos Y, the
-    topography's mtime.
+    topography's mtime; plus the file's survey entries when it has any.
     PREVIOUSLY a rebuilt <slug>.topography.json did not refresh the grade of the
-    files that take it from there (review minor 6)."""
+    files that take it from there (review minor 6).
+    WHY the survey token: a reduction cached before a lap was listed as a
+    survey lap would keep it in the fit. Empty for files not on the list, so
+    their existing caches stay valid."""
     st = path.stat()
     key = f"{path.name}|{st.st_mtime}|{st.st_size}|{REDUCTION_VERSION}|{_topography_stamp(path)}"
+    if survey_token:
+        key += f"|survey {survey_token}"
     return hashlib.sha1(key.encode()).hexdigest()[:20]
+
+
+def _kept_origin(path: Path) -> str | None:
+    """KeptFromFile of a kept-lap file (lap_cut), else None."""
+    import duckdb
+    try:
+        con = duckdb.connect(str(path), read_only=True)
+        try:
+            row = con.execute("SELECT value FROM metadata WHERE key = 'KeptFromFile'").fetchone()
+        finally:
+            con.close()
+        return str(row[0]) if row and row[0] else None
+    except Exception:
+        return None
+
+
+def _survey_entries(path: Path, survey: dict) -> tuple[list, str]:
+    """[(file name, laps)] of the survey entries that apply to `path`: its own
+    and, for a kept lap, its original's (the kept lap keeps its lap number),
+    and their cache token ('' when none applies)."""
+    if not survey:
+        return [], ""
+    names = [path.name]
+    origin = _kept_origin(path)
+    if origin and origin != path.name:
+        names.append(origin)
+    found = [(n, survey[n]) for n in names if n in survey]
+    token = json.dumps([[n, None if v is None else sorted(int(x) for x in v)] for n, v in found])
+    return found, (token if found else "")
 
 
 def _save_npz(red: FileReduction, p: Path) -> None:
@@ -411,14 +449,23 @@ def setup_fingerprint(path, laps, load_model, measured: dict | None = None) -> d
     return fp
 
 
-def load_reduction(path: str | Path, cache_dir: str | Path | None = None) -> FileReduction:
+def load_reduction(path: str | Path, cache_dir: str | Path | None = None,
+                   survey: dict | None = None) -> FileReduction:
     """Load a recording at 50 Hz and reduce it to its qualifying laps.
     With `cache_dir`, the reduction is kept as <sha>.npz keyed by file name,
-    mtime, size and REDUCTION_VERSION (a first load takes minutes)."""
+    mtime, size and REDUCTION_VERSION (a first load takes minutes).
+    survey: the survey list (track_corridor.load_survey); None reads the
+    default data/track_reference/survey_laps.json. Its laps of this file are
+    not qualifying laps (spec §3.5): every car fit and input map reads the
+    reduction, so this is the one place that leaves them out."""
     path = Path(path)
+    if survey is None:
+        from .track_corridor import load_survey
+        survey = load_survey()
+    entries, token = _survey_entries(path, survey)
     cp = None
     if cache_dir is not None:
-        cp = Path(cache_dir) / f"{_cache_key(path)}.npz"
+        cp = Path(cache_dir) / f"{_cache_key(path, token)}.npz"
         if cp.exists():
             return _load_npz(cp)
     _ensure_wheel_channels()
@@ -435,7 +482,10 @@ def load_reduction(path: str | Path, cache_dir: str | Path | None = None) -> Fil
         whole = [l for l in laps if l.is_complete] or laps
         got = tt.load_topography(whole[0].track_name, tt._lap_length_m(whole[0]))
         layout = got[1] if got else None
-    red = reduce_laps(laps, path, pit, layout)
+    from .track_corridor import is_survey
+    sub = dict(entries)
+    survey_laps = {int(l.lap_number) for l in laps if any(is_survey(n, l.lap_number, sub) for n in sub)}
+    red = reduce_laps(laps, path, pit, layout, survey_laps)
     red.setup = measure_setup(path)
     if cp is not None:
         cp.parent.mkdir(parents=True, exist_ok=True)

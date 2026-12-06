@@ -31,6 +31,7 @@ import numpy as np
 
 from . import ideal_car as C
 from .ideal_state import LRU, FileReduction, MAX_GROUP_LAPS, load_reduction, setup_fingerprint
+from .track_corridor import load_survey, survey_stamp
 
 REDUCTIONS_IN_MEMORY = 12          # ~8 MB each; a fit group rarely has more files (the npz cache keeps all)
 
@@ -298,8 +299,13 @@ class IdealStore:
     are injectable (the tests use synthetic ones)."""
 
     def __init__(self, root: str | Path, sessions_dirs: list, reducer=None, indexer=None,
-                 v3_peaks=_default_v3_peaks, sources: list | None = None):
+                 v3_peaks=_default_v3_peaks, sources: list | None = None,
+                 survey_path: str | Path | None = None):
         self.root = Path(root)
+        # The survey-laps list (optimal line spec §3.5; None = the default
+        # data/track_reference/survey_laps.json): its laps are not qualifying
+        # laps of the reductions (ideal_state.load_reduction).
+        self.survey_path = Path(survey_path) if survey_path is not None else None
         self.sessions_dirs = [Path(p) for p in sessions_dirs]
         # The session-index source of each folder, as the app routes them: the
         # first folder is "sessions", the others the kept-laps folder
@@ -309,7 +315,8 @@ class IdealStore:
         self.sources = list(sources) if sources else (
             ["sessions"] + ["reference_laps"] * (len(self.sessions_dirs) - 1))
         self.cache_dir = self.root / "cache"
-        self.reducer = reducer or (lambda p: load_reduction(p, self.cache_dir))
+        self.reducer = reducer or (lambda p: load_reduction(p, self.cache_dir,
+                                                            survey=load_survey(self.survey_path)))
         if indexer is None:
             from . import session_index
             indexer = lambda p: session_index.file_entry(p, self.source_of(p))   # noqa: E731
@@ -339,7 +346,11 @@ class IdealStore:
         return out
 
     def _reduction(self, path: Path) -> FileReduction:
-        key = str(path)
+        # WHY the list's mtime in the key: a reduction kept in memory from
+        # before a lap was listed as a survey lap would keep it in the fit
+        # until a restart. A stat per call; the list itself is read only on a
+        # miss.
+        key = f"{path}|{survey_stamp(self.survey_path)}"
         if key not in self._red:
             self._red[key] = self.reducer(path)
         return self._red[key]

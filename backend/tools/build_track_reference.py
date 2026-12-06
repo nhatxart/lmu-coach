@@ -8,7 +8,10 @@ Build the track reference (corners, straights, names) for LMU tracks. No LLM inv
     python -I backend/tools/build_track_reference.py --refetch       # download again even if cached
     python -I backend/tools/build_track_reference.py --details       # print every corner
     python -I backend/tools/build_track_reference.py --topography-only   # only height/banking/kerb grid
-    python -I backend/tools/build_track_reference.py --no-topography     # corners only, as before
+    python -I backend/tools/build_track_reference.py --no-topography     # no topography
+    python -I backend/tools/build_track_reference.py --corridor-only     # only the track corridor
+    python -I backend/tools/build_track_reference.py --no-corridor       # no corridor
+    python -I backend/tools/build_track_reference.py --survey FILE.duckdb:2,3   # list survey laps, then build
 
 When to run it: when LMU adds a track (add one entry to backend/app/track_catalog.py, record 10+
 clean laps, then run with --fetch), or after recording more laps (the alignment improves).
@@ -26,12 +29,23 @@ orientation, Ride Height; recorder from 10/25/2026 on); older recordings give pa
 --topography-only rebuilds just that file and leaves <slug>.json untouched.
 Kept laps in --reference (default data/reference_laps, "" = off) feed the topography too, each
 once: a kept lap whose original is still in --sessions is skipped (the original has it).
+
+Corridor (optimal line): from the same files it also writes data/track_reference/<slug>.corridor.json
+(centre path, track edges and usable width per 2 m, per layout; kerbs from the topography's paint)
+and prints per layout:
+    corridor: <slug> L=<m> both=<%> left_only=<%> right_only=<%> none=<%> unstable=<%> files=<n> survey=<n>
+both/left_only/right_only/none = share of rows whose left/right edge was measured (Track Edge).
+Survey laps: slow laps along the edges, listed in data/track_reference/survey_laps.json
+(--survey FILE[:n,n], no laps = every lap; or by hand). They measure the edges and the topography
+but are never used as driving: not in the corridor's driven extent, the ideal-lap car fits or
+the input maps.
 """
 from __future__ import annotations
 
 import argparse
 import glob
 import os
+import re
 import sys
 import time
 from collections import defaultdict
@@ -44,6 +58,7 @@ import numpy as np  # noqa: E402
 
 from app import osm_source as osm_src  # noqa: E402
 from app import track_corners as tc  # noqa: E402
+from app import track_corridor as tcor  # noqa: E402
 from app import track_reference as tr  # noqa: E402
 from app import track_topography as tt  # noqa: E402
 from app.track_catalog import CATALOG, find_entry  # noqa: E402
@@ -145,13 +160,15 @@ def build_one(entry: dict, files: list[str], do_fetch: bool, refetch: bool, deta
             + _details(best, details))
 
 
-def build_topography_for(entry: dict, files: list[str]) -> str:
+def build_topography_for(entry: dict, files: list[str]) -> tuple[str, dict | None]:
     """Height / banking / kerb-paint grid of the track for the 3D chase view
-    (app/track_topography.py), written next to the reference JSON."""
+    (app/track_topography.py), written next to the reference JSON.
+    (report line, the built topography or None); the corridor takes its kerb
+    paint from the latter."""
     slug = entry["slug"]
     topo = tt.build_topography([Path(f) for f in files], slug, entry["registry"] or slug)
     if topo is None:
-        return f"topography: {slug} nothing built (no usable laps, heights or paint)"
+        return f"topography: {slug} nothing built (no usable laps, heights or paint)", None
     tt.save_topography(topo)
     lays = topo["layouts"]
     best = max(lays, key=lambda l: l["coverage"])
@@ -163,7 +180,48 @@ def build_topography_for(entry: dict, files: list[str]) -> str:
             f"laps={sum(l['sources']['laps'] for l in lays)} "
             f"pit_laps_excluded={sum(l['sources'].get('pit_laps_excluded', 0) for l in lays)}"
             + (f" (no In Pits table in {no_flag} files: their laps all kept)" if no_flag else "")
-            + ("" if any(l["has_heights"] for l in lays) else "  paint only (no pose recordings yet)"))
+            + ("" if any(l["has_heights"] for l in lays) else "  paint only (no pose recordings yet)")), topo
+
+
+def parse_survey_arg(arg: str) -> tuple[str, list[int] | None]:
+    """'<file>[:n,n]' -> (file name, lap numbers or None = every lap). A path
+    is reduced to its name (the list holds names, like the session index).
+    WHY rsplit and a digits-only tail: a Windows path has a ':' after the drive
+    letter, which is not a lap list."""
+    name = lambda s: re.split(r"[\\/]", s)[-1]                     # noqa: E731  (either separator)
+    head, sep, tail = arg.rpartition(":")
+    if sep and head and not (len(head) == 1 and tail.startswith(("\\", "/"))):
+        try:
+            laps = [int(x) for x in tail.split(",") if x.strip()]
+        except ValueError:
+            raise ValueError(f"--survey {arg!r}: laps must be numbers, e.g. file.duckdb:2,3") from None
+        if not laps:
+            raise ValueError(f"--survey {arg!r}: no lap after ':'")
+        return name(head), laps
+    return name(arg), None
+
+
+def corridor_line(slug: str, lay: dict) -> str:
+    """The coverage report of one corridor layout (spec §6 P0)."""
+    cov = lay["coverage"]
+    pct = lambda v: f"{100.0 * float(v):.1f}%"                       # noqa: E731
+    unst = lay.get("unstable") or []
+    src = lay.get("sources") or {}
+    return (f"corridor: {slug} L={float(lay['length_m']):.0f} both={pct(cov['both'])} "
+            f"left_only={pct(cov['left_only'])} right_only={pct(cov['right_only'])} "
+            f"none={pct(cov['none'])} unstable={pct(sum(map(bool, unst)) / len(unst) if unst else 0)} "
+            f"files={src.get('files', 0)} survey={src.get('survey_files', 0)}")
+
+
+def build_corridor_for(entry: dict, files: list[str], survey: dict, topography: dict | None) -> str:
+    """Track corridor per layout (app/track_corridor.py) from the same files as
+    the topography; `topography` None reads <slug>.topography.json if present."""
+    slug = entry["slug"]
+    c = tcor.build_corridor([Path(f) for f in files], slug, entry["registry"] or slug, survey, topography)
+    if c is None:
+        return f"corridor: {slug} nothing built (no layout passed; see the lines above)"
+    tcor.save_corridor(c)
+    return "\n".join(corridor_line(slug, lay) for lay in c["layouts"])
 
 
 def _details(layout: dict, details: bool) -> str:
@@ -185,13 +243,34 @@ def main() -> int:
     ap.add_argument("--refetch", action="store_true", help="download again even if cached")
     ap.add_argument("--details", action="store_true")
     ap.add_argument("--topography-only", action="store_true",
-                    help="only (re)build <slug>.topography.json from the recordings; skip OSM/corner work")
+                    help="only (re)build <slug>.topography.json from the recordings; skip OSM/corner "
+                         "and corridor work")
     ap.add_argument("--no-topography", action="store_true", help="skip the topography build")
+    ap.add_argument("--corridor-only", action="store_true",
+                    help="only (re)build <slug>.corridor.json (kerbs from the saved topography); "
+                         "skip OSM/corner and topography work")
+    ap.add_argument("--no-corridor", action="store_true", help="skip the corridor build")
+    ap.add_argument("--survey", action="append", default=[], metavar="FILE[:n,n]",
+                    help="add a recording (every lap, or laps n,n) to data/track_reference/"
+                         "survey_laps.json, then build; repeatable")
     ap.add_argument("--sessions", default=str(REPO / "data" / "sessions"))
     ap.add_argument("--reference", default=str(REPO / "data" / "reference_laps"),
                     help="the kept-laps folder (/data/reference_laps): its kept laps join the "
                          "topography input, once (not when the original is in --sessions); \"\" = off")
     a = ap.parse_args()
+    if a.corridor_only and (a.topography_only or a.no_corridor):
+        print("--corridor-only cannot be combined with --topography-only or --no-corridor")
+        return 1
+    for arg in a.survey:
+        try:
+            name, laps = parse_survey_arg(arg)
+        except ValueError as ex:
+            print(ex)
+            return 1
+        tcor.add_survey(name, laps)
+        print(f"survey: {name} {'every lap' if laps is None else 'laps ' + ','.join(map(str, laps))} "
+              f"added to {tcor.survey_path()}")
+    survey = tcor.load_survey()
     recs = recordings_by_slug(a.sessions)
     # Kept laps (spec 4.3): a kept file's name starts with the same _safe(track)
     # as a recording, so recordings_by_slug groups it by track too. A missing
@@ -201,8 +280,11 @@ def main() -> int:
     if not entries:
         print(f"unknown track '{a.track}'. Known: {', '.join(e['slug'] for e in CATALOG)}")
         return 1
+    do_corners = not (a.topography_only or a.corridor_only)
+    do_topo = not (a.no_topography or a.corridor_only)
+    do_corridor = not (a.no_corridor or a.topography_only)
     for e in entries:
-        if not a.topography_only:
+        if do_corners:
             try:
                 print(build_one(e, recs.get(e["slug"], []), a.fetch, a.refetch, a.details), flush=True)
             except Exception as ex:                   # one bad track must not stop the rest
@@ -211,13 +293,26 @@ def main() -> int:
         # of it lost the heights/paint its kept laps carry. Fix: kept laps join,
         # each once (tt.topography_files skips one whose original is here).
         # Corners (build_one) still read the sessions folder only.
+        # The corridor (optimal line spec §3) reads the same file list.
         topo_files = (tt.topography_files(recs.get(e["slug"], []), kept.get(e["slug"], []))
-                      if not a.no_topography else [])
-        if topo_files:
+                      if (do_topo or do_corridor) else [])
+        if not topo_files:
+            continue
+        topo = None
+        if do_topo:
             try:
-                print(build_topography_for(e, topo_files), flush=True)
+                msg, topo = build_topography_for(e, topo_files)
+                print(msg, flush=True)
             except Exception as ex:
                 print(f"topography: {e['slug']} FAILED: {type(ex).__name__}: {ex}", flush=True)
+        if do_corridor:
+            # WHY pass the topography just built: its kerb paint sets the
+            # corridor's kerb allowance (spec §3.3); None reads the saved file
+            # (--corridor-only, --no-topography, or a topography that failed).
+            try:
+                print(build_corridor_for(e, topo_files, survey, topo), flush=True)
+            except Exception as ex:
+                print(f"corridor: {e['slug']} FAILED: {type(ex).__name__}: {ex}", flush=True)
     return 0
 
 

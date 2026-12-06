@@ -1379,7 +1379,11 @@ _MAPS_CACHE = LRU(32)        # (file, mtime, size, INPUTS_VERSION, car key, scop
 
 
 def _ident(r) -> tuple:
-    return (getattr(r, "file", None), getattr(r, "mtime", None), getattr(r, "size", None))
+    # PREVIOUSLY (file, mtime, size) only: a lap newly listed as a survey lap
+    # (optimal line spec §3.5) leaves the reduction but not the file unchanged,
+    # so the cached maps kept it. Fix: the reduction's lap numbers too.
+    laps = tuple(getattr(s, "lap_number", None) for s in (getattr(r, "laps", None) or []))
+    return (getattr(r, "file", None), getattr(r, "mtime", None), getattr(r, "size", None), laps)
 
 
 def _resid_keys(own, reds: list) -> list:
