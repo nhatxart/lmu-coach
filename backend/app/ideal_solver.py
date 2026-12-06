@@ -163,7 +163,7 @@ def power_offset(car, ln: dict) -> np.ndarray:
     hide traction binding. NOT scaled by the grip level."""
     v, gr, ds = ln["v"], ln["grade"], ln["ds"]
     gx = (np.roll(v, -1) ** 2 - v ** 2) / (2 * G * ds)
-    gy = ln["ks"] * v * v / G
+    gy = _gy(ln["ks"], v, _offsets(ln)[0])
     tc = ln.get("tc")
     full = (ln["thr"] > FLAT_OUT_THR) & (ln["brk"] < FLAT_OUT_BRK)
     if tc is not None:
@@ -208,9 +208,33 @@ def _feasible(car, mode, v, gxt, gy, gz, sc=1.0):
                          -gxt <= car.kb * (car.sf * rf + car.sr * rr) + 1e-9)
 
 
-def _any_feasible(car, mode, v, ks, kv, sc=1.0):
+def _offsets(ln: dict) -> tuple:
+    """(gy0, gz0) of a 3D line (line_geometry.line_from_offsets, optimal line
+    design §4): the parts of the tyre's lateral / normal demand that do not
+    grow with v^2 (gravity on a banked road: gy0 = sin(phi), gz0 = cos(phi) - 1).
+    None when the line has none (every driven line from line_of): the demand
+    is then formed exactly as before, so every existing result is unchanged."""
+    gy0, gz0 = ln.get("gy0"), ln.get("gz0")
+    return (None if gy0 is None else np.asarray(gy0, float),
+            None if gz0 is None else np.asarray(gz0, float))
+
+
+def _gy(ks, v, gy0=None):
+    """Lateral tyre demand (g): ks v^2 / g (+ gy0)."""
     gy = ks * v * v / G
-    gz = np.clip(kv * v * v / G, GZ_MIN, GZ_MAX)
+    return gy if gy0 is None else gy + gy0
+
+
+def _gz(kv, v, gz0=None):
+    """Normal load deviation from 1 g: kv v^2 / g (+ gz0), clipped GZ_MIN..GZ_MAX
+    (the offset goes in BEFORE the clip)."""
+    gz = kv * v * v / G
+    return np.clip(gz if gz0 is None else gz + gz0, GZ_MIN, GZ_MAX)
+
+
+def _any_feasible(car, mode, v, ks, kv, sc=1.0, gy0=None, gz0=None):
+    gy = _gy(ks, v, gy0)
+    gz = _gz(kv, v, gz0)
     ok = np.zeros(np.broadcast(v, ks).shape, bool)
     for g_try in G_TRY:
         ok |= _feasible(car, mode, v, g_try, gy, gz, sc)
@@ -228,6 +252,39 @@ def _cap_scale(ln: dict) -> np.ndarray:
 VC_BISECT_DIRECT = 21                       # 109 m/s / 2^21: 5e-5 m/s
 
 
+def _r5_error(idx: np.ndarray):
+    raise ValueError(f"corner_limit (design §11 R5): {len(idx)} grid point(s) infeasible at "
+                     f"{VG[0]:.0f} m/s but feasible at a higher speed (first index {int(idx[0])}): "
+                     "the lateral offset gy0 exceeds the grip; the bisection would return a wrong vc")
+
+
+def _check_r5(car, mode, ks, kv, sc, gy0, gz0, none, allok):
+    """§11 R5, cheap: only the points infeasible at VG[0] are looked at, at the
+    top speed and at the speed where ks v^2 / g cancels gy0 (|gy| smallest
+    there, the most feasible speed), clipped to the grid. Called only for lines
+    with offsets, so a driven line never pays for it (nor can it fire there)."""
+    idx = np.flatnonzero(none)
+    if not len(idx):
+        return
+    if np.any(allok[idx]):
+        _r5_error(idx[allok[idx]])
+    if gy0 is None:
+        return
+    k, g0 = ks[idx], np.broadcast_to(gy0, ks.shape)[idx]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        v2 = np.where(k * g0 < 0, -g0 * G / k, np.nan)
+    m = np.isfinite(v2)
+    if not m.any():
+        return
+    sub = idx[m]
+    vstar = np.clip(np.sqrt(v2[m]), VG[0], VG[-1])
+    scs = np.broadcast_to(sc, ks.shape)[sub]
+    gz0s = None if gz0 is None else np.broadcast_to(gz0, ks.shape)[sub]
+    good = _any_feasible(car, mode, vstar, ks[sub], kv[sub], scs, g0[m], gz0s)
+    if good.any():
+        _r5_error(sub[good])
+
+
 def corner_limit(car, ln: dict, mode: str = "balanced", scan: bool = False) -> tuple[np.ndarray, np.ndarray]:
     """(vc, axle) per grid point: the highest v at which SOME tyre demand is
     feasible, and which axle limits there (0 front, 1 rear, -1 none).
@@ -237,11 +294,22 @@ def corner_limit(car, ln: dict, mode: str = "balanced", scan: bool = False) -> t
     Review I1: the grid scan evaluated all 219 grid speeds x 10 demands per point
     (0.7 s per COTA solve). The lateral demand grows with v^2 faster than the
     capacity does (load ~ 1 + a v^2, mu falling with v), so feasibility only gets
-    harder with speed and vc is bisected directly between 6 and 115 m/s."""
+    harder with speed and vc is bisected directly between 6 and 115 m/s.
+    Offsets (gy0, gz0 of a 3D line, design §11 R5): with gy0 opposing ks, |gy|
+    first falls then rises with v; while |gy0| is below the grip the point is
+    still feasible at the low end, so there is one feasible -> infeasible
+    change and the bisection holds. A point infeasible at 6 m/s but feasible
+    higher up breaks that premise: ValueError, never a silent 6 m/s."""
     ks, kv = ln["ks"], ln["kv"]
+    gy0, gz0 = _offsets(ln)
     sc = _cap_scale(ln)
+    col = lambda a: None if a is None else a[:, None]          # noqa: E731
     if scan:
-        ok = _any_feasible(car, mode, VG[None, :], ks[:, None], kv[:, None], sc[:, None])
+        ok = _any_feasible(car, mode, VG[None, :], ks[:, None], kv[:, None], sc[:, None], col(gy0), col(gz0))
+        if gy0 is not None or gz0 is not None:          # R5, lines with offsets only (as below)
+            bad = ~ok[:, 0] & ok[:, 1:].any(1)
+            if bad.any():
+                _r5_error(np.flatnonzero(bad))
         allok = ok.all(1)
         first_bad = np.argmax(~ok, axis=1)
         vc = np.where(allok, VG[-1], VG[np.maximum(first_bad - 1, 0)])
@@ -250,23 +318,25 @@ def corner_limit(car, ln: dict, mode: str = "balanced", scan: bool = False) -> t
         iters = VC_BISECT
     else:
         n = len(ks)
-        allok = _any_feasible(car, mode, np.full(n, VG[-1]), ks, kv, sc)
-        none = ~_any_feasible(car, mode, np.full(n, VG[0]), ks, kv, sc)
+        allok = _any_feasible(car, mode, np.full(n, VG[-1]), ks, kv, sc, gy0, gz0)
+        none = ~_any_feasible(car, mode, np.full(n, VG[0]), ks, kv, sc, gy0, gz0)
+        if gy0 is not None or gz0 is not None:
+            _check_r5(car, mode, ks, kv, sc, gy0, gz0, none, allok)
         vc = np.where(allok, VG[-1], VG[0])
         lo, hi = np.full(n, VG[0]), np.full(n, VG[-1])
         act = ~allok & ~none
         iters = VC_BISECT_DIRECT
     for _ in range(iters):
         mid = 0.5 * (lo + hi)
-        good = _any_feasible(car, mode, mid, ks, kv, sc)
+        good = _any_feasible(car, mode, mid, ks, kv, sc, gy0, gz0)
         lo = np.where(act & good, mid, lo)
         hi = np.where(act & ~good, mid, hi)
     vc = np.where(act, lo, vc)
     # Which axle runs out at vc: among the demands that are feasible there, the
     # one with the most lateral room left; the axle with less room at it binds.
     # (In ceiling mode this is informative only: both axles act together.)
-    gy = ks * vc * vc / G
-    gz = np.clip(kv * vc * vc / G, GZ_MIN, GZ_MAX)
+    gy = _gy(ks, vc, gy0)
+    gz = _gz(kv, vc, gz0)
     best, axle = np.full(len(ks), -np.inf), np.zeros(len(ks), int)
     for g_try in G_TRY:
         Af, Ar = car.axles(vc, g_try - car.drag(vc), gy, gz)
@@ -295,12 +365,13 @@ def demand_tables(car, ln: dict, mode: str, vc: np.ndarray) -> dict:
     WHY: the per-step search called _feasible ~40,000 times per solve on tiny
     arrays (2.3 of 2.5 s); here it is ~40 calls on (n x K) arrays."""
     ks, kv = ln["ks"], ln["kv"]
+    gy0, gz0 = _offsets(ln)
     sc = _cap_scale(ln)[:, None]
     f = 1.0 - (1.0 - np.linspace(0.0, 1.0, TABLE_K)) ** 2
     lo_v = 2.0
     V = lo_v + (np.maximum(vc, lo_v + 1e-3) - lo_v)[:, None] * f[None, :]
-    gy = ks[:, None] * V * V / G
-    gz = np.clip(kv[:, None] * V * V / G, GZ_MIN, GZ_MAX)
+    gy = _gy(ks[:, None], V, None if gy0 is None else gy0[:, None])
+    gz = _gz(kv[:, None], V, None if gz0 is None else gz0[:, None])
     feas = np.stack([_feasible(car, mode, V, g, gy, gz, sc) for g in G_TRY])
     ok = feas.any(0)
     gt = np.asarray(G_TRY, float)[:, None, None]
@@ -360,12 +431,14 @@ def solve(car, ln: dict, mode: str = "balanced", refine: bool = True, clamp: boo
     `fast`: the demands from demand_tables (review I1); False = the per-step
     search (the reference of test_ideal_solver_fast; refine=False implies it)."""
     ks, kv, gr, ds = ln["ks"], ln["kv"], ln["grade"], ln["ds"]
+    gy0, gz0 = _offsets(ln)
     n = len(ks)
     fast = fast and refine
     if refine:
         vc, axle = corner_limit(car, ln, mode, scan=not fast)
     else:
-        ok = _any_feasible(car, mode, VG[None, :], ks[:, None], kv[:, None], _cap_scale(ln)[:, None])
+        ok = _any_feasible(car, mode, VG[None, :], ks[:, None], kv[:, None], _cap_scale(ln)[:, None],
+                           None if gy0 is None else gy0[:, None], None if gz0 is None else gz0[:, None])
         first_bad = np.argmax(~ok, axis=1)
         vc = np.where(ok.all(1), VG[-1], VG[np.maximum(first_bad - 1, 0)])
         axle = np.where(ok.all(1), -1, 0)
@@ -397,11 +470,23 @@ def solve(car, ln: dict, mode: str = "balanced", refine: bool = True, clamp: boo
                 hi = mid
         return lo
 
-    def accel(i, v):
+    def gy_at(i, v):
         gy = ks[i] * v * v / G
+        return gy if gy0 is None else gy + gy0[i]
+
+    def gz_at(i, v):
+        gz = kv[i] * v * v / G
+        if gz0 is not None:
+            gz = gz + gz0[i]
+        return min(max(gz, GZ_MIN), GZ_MAX)
+
+    def accel(i, v):
+        # WHY the total gy (with gy0) also in power(): the engine curve's
+        # cornering cost is the tyres' lateral work, the specific force
+        gy = gy_at(i, v)
         t = _lookup(tab, "up", i, v) if fast else None
         if t is None:
-            gz = min(max(kv[i] * v * v / G, GZ_MIN), GZ_MAX)
+            gz = gz_at(i, v)
             ok = _feasible(car, mode, v, GX_ALL, gy, gz, scs[i])
             t = 0.0
             if ok.any():
@@ -413,8 +498,8 @@ def solve(car, ln: dict, mode: str = "balanced", refine: bool = True, clamp: boo
     def brake(i, v):
         t = _lookup(tab, "dn", i, v) if fast else None
         if t is None:
-            gy = ks[i] * v * v / G
-            gz = min(max(kv[i] * v * v / G, GZ_MIN), GZ_MAX)
+            gy = gy_at(i, v)
+            gz = gz_at(i, v)
             ok = _feasible(car, mode, v, GXT_DN, gy, gz, scs[i])
             t = 0.0
             if ok.any():
@@ -482,10 +567,11 @@ def axle_limit(car, ln: dict, j: int, iters: int = 20) -> np.ndarray:
     """Per grid point, the highest speed at which axle j alone holds the
     corner (|gy| <= A_j for some tyre demand of G_TRY), bisected in [6, 115]."""
     ks, kv = ln["ks"], ln["kv"]
+    gy0, gz0 = _offsets(ln)
 
     def ok(v):
-        gy = ks * v * v / G
-        gz = np.clip(kv * v * v / G, GZ_MIN, GZ_MAX)
+        gy = _gy(ks, v, gy0)
+        gz = _gz(kv, v, gz0)
         good = np.zeros(len(ks), bool)
         for g_try in G_TRY:
             A = car.axles(v, g_try - car.drag(v), gy, gz)[j]
@@ -515,7 +601,7 @@ def clamp_conflict(car, ln: dict) -> dict:
         if not m.any():
             out[name] = {"n": 0, "conflicts": 0, "share": None}
             continue
-        sub = {k: ln[k][m] for k in ("ks", "kv")}
+        sub = {k: np.asarray(ln[k])[m] for k in ("ks", "kv", "gy0", "gz0") if ln.get(k) is not None}
         lim = axle_limit(car, sub, j)
         bad = lim < ln["v"][m] - CONFLICT_MARGIN
         out[name] = {"n": int(m.sum()), "conflicts": int(bad.sum()), "share": float(bad.mean())}
@@ -538,6 +624,7 @@ def usage(car, v, gxt, gy, gz) -> tuple[np.ndarray, np.ndarray]:
 
 def usage_on_line(car, ln: dict, v: np.ndarray, gxt: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Usage of a speed profile on the line (the ideal's own gxt)."""
-    gy = ln["ks"] * v * v / G
-    gz = np.clip(ln["kv"] * v * v / G, GZ_MIN, GZ_MAX)
+    gy0, gz0 = _offsets(ln)
+    gy = _gy(ln["ks"], v, gy0)
+    gz = _gz(ln["kv"], v, gz0)
     return usage(car, v, gxt, gy, gz)
