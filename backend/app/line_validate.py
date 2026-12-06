@@ -6,11 +6,19 @@ V-C1: a lap's recorded world positions (Pos X / Pos Z) rebuilt from the
 corridor as world_at(s, lat) with the lap's own Lap Dist s and lat; per lap
 the RMS distance, per track median and p95 over the qualifying laps.
 
-V-G: the lap's own line n = its lat (smoothed 0.5 s) through
-line_geometry.line_from_offsets, and the KINEMATIC part of the demand
-(R1: G Force Lat / Vert are mLocalAccel / g) against the recording at
-v > 20 m/s: ks v^2 / g vs G Force Lat (smoothed 0.3 s, like line_of) and
-kv v^2 / g vs G Force Vert (0.5 s).
+V-G: the lap's own line n through line_geometry.line_from_offsets, and the
+KINEMATIC part of the demand (R1: G Force Lat / Vert are mLocalAccel / g)
+against the recording at v > 20 m/s: ks v^2 / g vs G Force Lat (smoothed
+0.3 s, like line_of) and kv v^2 / g vs G Force Vert (0.5 s). The lap's n is
+its positions projected on the corridor (track_corridor.project_on_corridor,
+smoothed POS_SMOOTH_S): the gate. The same score with n = its Path Lateral
+(smoothed LAT_SMOOTH_S) is reported next to it (`xz` None in vg_lap).
+WHY two: on 12/6/2026 the Path Lateral form failed on ~1/4 of the laps by
+0.00-0.03 g while the trajectory's own curvature, and the corridor with the
+projected n, matched G Force Lat to 0.03-0.07 g: the 5 Hz Path Lateral loses
+the curvature of the line between its updates (retiming, cubic
+interpolation, a median lag and a smoother centre path were tried; none
+closed it). The geometry under test is the same in both.
 """
 from __future__ import annotations
 
@@ -20,7 +28,7 @@ import numpy as np
 
 from .ideal_state import G, smooth
 from .line_geometry import line_from_offsets
-from .track_corridor import _centres, world_at
+from .track_corridor import _centres, project_on_corridor, world_at
 
 VC1_MEDIAN_MAX_M = 0.5
 VC1_P95_MAX_M = 1.5
@@ -37,6 +45,9 @@ VG_MIN_SPEED_MS = 20.0
 # kinks of the linear interpolation between updates and little else; on one
 # COTA lap 0.0 / 0.1 / 0.2 / 0.3 s gave 0.100 / 0.082 / 0.062 / 0.068 g.
 LAT_SMOOTH_S = 0.2
+# The projected positions are 100 Hz; 0.1 s takes out the last tick jitter
+# (measured: 0.0 / 0.1 / 0.3 s gave 0.065 / 0.061 / 0.095 g on RA Ferrari L1).
+POS_SMOOTH_S = 0.1
 GY_SMOOTH_S = 0.3            # line_of: ks from gy over 15 samples at 50 Hz
 GZ_SMOOTH_S = 0.5            # line_of: kv from gz over 25 samples
 # WHY exclude the start/finish: a lap's lat at its start and at its end
@@ -56,6 +67,24 @@ WRAP_EXCLUDE_M = 40.0
 # scored and counted in "slide_samples". Files without Slip Angle: no mask.
 SLIDE_MAX_DEG = 10.0
 SLIDE_MARGIN_S = 0.5
+
+
+# WHY: the first v4 recordings (e.g. Road Atlanta Akkodis 9/26 06:11, the
+# underscore file name) stamped rows with scoring time mCurrentET (~5 Hz,
+# HANDOFF §3): 95 % of the GPS Time steps are 0, so the 100 Hz positions sit
+# on the wrong times and neither the lap's line nor its speed can be put
+# together (V-C1 4.0 m along the track; V-G with the projected positions
+# 0.54-0.62 g). Their laps are printed but not counted (a data limit).
+LEGACY_CLOCK_ZERO_STEP_SHARE = 0.5
+
+
+def clock_quantised(gps_time) -> bool:
+    """True when most steps of the file's GPS Time are 0 (see above)."""
+    t = np.asarray(gps_time, float)
+    t = t[np.isfinite(t)]
+    if len(t) < 3:
+        return False
+    return bool(np.mean(np.diff(t) == 0) > LEGACY_CLOCK_ZERO_STEP_SHARE)
 
 
 def _hz(t) -> float:
@@ -81,10 +110,12 @@ def track_vc1(rms: list[float]) -> dict:
             "pass": bool(med <= VC1_MEDIAN_MAX_M and p95 <= VC1_P95_MAX_M)}
 
 
-def lap_line_offsets(cor: dict, t, lap_dist_raw, lat) -> np.ndarray:
+def lap_line_offsets(cor: dict, t, lap_dist_raw, lat, smooth_s: float | None = None) -> np.ndarray:
     """The lap's own lat (+ right, already signed) on the corridor rows:
-    smoothed LAT_SMOOTH_S in time, then by Lap Dist (one lap, unwrapped:
-    the first rows still reading the previous lap's end are dropped)."""
+    smoothed smooth_s (default LAT_SMOOTH_S) in time, then by Lap Dist (one
+    lap, unwrapped: the first rows still reading the previous lap's end are
+    dropped)."""
+    smooth_s = LAT_SMOOTH_S if smooth_s is None else float(smooth_s)
     from .ideal_solver import unwrap_lap_dist
     L = float(cor["length_m"])
     t = np.asarray(t, float)
@@ -92,7 +123,7 @@ def lap_line_offsets(cor: dict, t, lap_dist_raw, lat) -> np.ndarray:
     lat = np.asarray(lat, float)
     ok = np.isfinite(ld) & np.isfinite(lat)
     ldu = unwrap_lap_dist(ld[ok], L)
-    lat_s = smooth(lat[ok], max(1, int(round(LAT_SMOOTH_S * _hz(t)))))
+    lat_s = smooth(lat[ok], max(1, int(round(smooth_s * _hz(t)))))
     adv = np.concatenate([[True], np.diff(ldu) > 0])
     keep = adv & (ldu >= 0) & (ldu < L)
     rows = _centres(cor)
@@ -113,17 +144,23 @@ def slide_mask(t, rear_slip_rad) -> np.ndarray | None:
 
 
 def vg_lap(cor: dict, topo: dict | None, t, v, lap_dist_raw, lat, gy, gz=None,
-           rear_slip_rad=None) -> dict:
+           rear_slip_rad=None, xz=None) -> dict:
     """V-G of one lap. t (s), v (m/s), lap_dist_raw (the game's Lap Dist),
     lat (+ right, signed with the corridor's lateral sign), gy / gz the
     recorded G Force Lat / Vert (gz None: no vertical score), rear_slip_rad
     the rear wheels' Slip Angle arrays (slides are not scored; None: all
-    scored). Returns the errors predicted - recorded: lat_rms, lat_bias,
-    vert_rms (g), samples, slide_samples, and pass flags."""
+    scored), xz = (Pos X, Pos Z): the line n (and s) from the positions
+    projected on the corridor instead of lat (the gate, see module doc).
+    Returns the errors predicted - recorded: lat_rms, lat_bias, vert_rms (g),
+    samples, slide_samples, and pass flags."""
     L = float(cor["length_m"])
     t, v = np.asarray(t, float), np.asarray(v, float)
     hz = _hz(t)
-    n = lap_line_offsets(cor, t, lap_dist_raw, lat)
+    if xz is not None:
+        lap_dist_raw, lat = project_on_corridor(cor, lap_dist_raw, xz[0], xz[1])
+        n = lap_line_offsets(cor, t, lap_dist_raw, lat, POS_SMOOTH_S)
+    else:
+        n = lap_line_offsets(cor, t, lap_dist_raw, lat)
     ln = line_from_offsets(cor, topo, n)
     s = np.mod(np.asarray(lap_dist_raw, float), L)
     at = lambda key: np.interp(s, ln["lap_dist"], ln[key], period=L)    # noqa: E731

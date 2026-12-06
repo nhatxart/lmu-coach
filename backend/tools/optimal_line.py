@@ -8,11 +8,14 @@ Optimal line tool (design docs/superpowers/specs/2026-12-04-optimal-line-design.
 data/track_reference/<slug>.corridor.json and .topography.json (BUILD_TRACK_REFERENCE.ps1):
   V-C1  each qualifying lap's positions rebuilt from the corridor as world_at(Lap Dist, lat):
         per track median RMS <= 0.5 m and p95 <= 1.5 m over the laps.
-  V-G   each qualifying lap's own line (its lat) through line_geometry, kinematic part
+  V-G   each qualifying lap's own line through line_geometry, kinematic part
         ks v^2/g vs G Force Lat (0.3 s) and kv v^2/g vs G Force Vert (0.5 s) at v > 20 m/s:
         lateral RMS <= 0.10 g, |bias| <= 0.02 g, vertical RMS <= 0.10 g per lap.
-        The 40 m either side of the start/finish line are left out (the lap's line is not
-        closed there; app/line_validate.WRAP_EXCLUDE_M).
+        The line n is the lap's positions projected on the corridor (the gate); [PL ...] is
+        the same lateral score with n = its Path Lateral (5 Hz), reported beside it.
+        Left out: the 40 m either side of the start/finish line (the lap's line is not
+        closed there; app/line_validate.WRAP_EXCLUDE_M) and slides (rear slip > 10 deg,
+        shown as slide=<s>; G Force Lat is body-frame).
 Files without Pos X / Path Lateral (LMU's own exports, recorder v1) are skipped with a reason.
 """
 from __future__ import annotations
@@ -59,6 +62,19 @@ def _f(v, fmt="{:.3f}"):
     return "   -  " if v is None else fmt.format(v)
 
 
+def _gps_time(path: Path):
+    import duckdb
+    try:
+        con = duckdb.connect(str(path), read_only=True)
+        try:
+            return np.array(con.execute('SELECT value FROM "GPS Time" ORDER BY rowid').fetchall(),
+                            float).ravel()
+        finally:
+            con.close()
+    except Exception:                             # no table: not the legacy clock
+        return np.zeros(0)
+
+
 def validate_track(slug: str, files: list[Path], survey: dict) -> dict:
     cor_all = _read_json(tcor.corridor_path(slug))
     topo_all = _read_json(tt.topography_path(slug))
@@ -75,6 +91,9 @@ def validate_track(slug: str, files: list[Path], survey: dict) -> dict:
         if not laps or "Pos X" not in laps[0].channels or "Path Lateral" not in laps[0].channels:
             print(f"  {f.name}: skipped (no Pos X / Path Lateral: LMU export or recorder v1)")
             continue
+        legacy = lv.clock_quantised(_gps_time(f))
+        if legacy:
+            print(f"  {f.name}: legacy 5 Hz clock (GPS Time mostly repeats): laps shown, not counted")
         pit = tt._read_pit_laps(f)
         sv = survey.get(f.name, set())
         skip = set(pit or set()) | (set() if sv is None else set(sv))
@@ -104,15 +123,21 @@ def validate_track(slug: str, files: list[Path], survey: dict) -> dict:
                     clipped = tcor.retime_lap(lap, upd, d, 0.0)
             sm = tcor.corridor_samples(lap, sign)
             rms = lv.vc1_lap_rms(cor, sm)
-            vc1_rms.append(rms)
+            if not legacy:
+                vc1_rms.append(rms)
             ch = lap.channels
             gz = ch.get("G Force Vert")
-            r = lv.vg_lap(cor, topo, lap.time_s, np.asarray(ch["Ground Speed"], float) / 3.6,
-                          lap.lap_dist_raw, sign * np.asarray(ch["Path Lateral"], float),
-                          ch.get("G Force Lat"), gz,
-                          [ch[k] for k in ("Slip Angle RL", "Slip Angle RR") if k in ch] or None)
-            r.update(file=f.name, lap=int(lap.lap_number), vc1=rms, heights=topo is not None,
-                     clipped=clipped)
+            args = (cor, topo, lap.time_s, np.asarray(ch["Ground Speed"], float) / 3.6,
+                    lap.lap_dist_raw, sign * np.asarray(ch["Path Lateral"], float),
+                    ch.get("G Force Lat"), gz,
+                    [ch[k] for k in ("Slip Angle RL", "Slip Angle RR") if k in ch] or None)
+            # the gate: n from the positions; beside it n from Path Lateral
+            # (line_validate module doc)
+            r = lv.vg_lap(*args, xz=(ch["Pos X"], ch["Pos Z"]))
+            pl = lv.vg_lap(*args)
+            r.update(file=f.name, lap=int(lap.lap_number), vc1=rms, heights=topo is not None, legacy=legacy,
+                     clipped=clipped, pl_rms=pl["lat_rms"], pl_bias=pl["lat_bias"],
+                     pl_ok=bool(pl.get("pass_lat")))
             rows.append(r)
     vc1 = lv.track_vc1(vc1_rms)
     print(f"{slug}: V-C1 laps={vc1['laps']} median={_f(vc1['median'])} m p95={_f(vc1['p95'])} m  "
@@ -121,14 +146,19 @@ def validate_track(slug: str, files: list[Path], survey: dict) -> dict:
         print(f"  {r['file'][:70]:70s} L{r['lap']:<3d} vc1={_f(r['vc1'], '{:.2f}')} "
               f"lat_rms={_f(r['lat_rms'])} bias={_f(r['lat_bias'], '{:+.3f}')} "
               f"vert_rms={_f(r['vert_rms'])}{'' if r['heights'] else ' (flat: no heights)'} "
+              f"[PL lat_rms={_f(r['pl_rms'])} bias={_f(r['pl_bias'], '{:+.3f}')}] "
               f"{'' if r['clipped'] is None else 'clip=%.0f%% ' % (100 * r['clipped'])}"
               f"{'slide=%.1fs ' % (r['slide_samples'] / 100.0) if r.get('slide_samples') else ''}"
-              f"{'PASS' if r['ok'] else 'FAIL'}")
+              f"{'PASS' if r['ok'] else 'FAIL'}{' (legacy clock, not counted)' if r['legacy'] else ''}")
+    nleg = sum(r["legacy"] for r in rows)
+    rows = [r for r in rows if not r["legacy"]]
     npass = sum(r["ok"] for r in rows)
     print(f"{slug}: V-G {npass}/{len(rows)} laps pass  "
           f"(lat {sum(bool(r.get('pass_lat')) for r in rows)}/{len(rows)}, "
-          f"vert {sum(r.get('pass_vert') is not False for r in rows)}/{len(rows)})", flush=True)
-    return {"slug": slug, "vc1": vc1, "laps": rows}
+          f"vert {sum(r.get('pass_vert') is not False for r in rows)}/{len(rows)}; "
+          f"with Path Lateral as n: lat {sum(r['pl_ok'] for r in rows)}/{len(rows)})"
+          f"{f'; {nleg} legacy-clock laps not counted' if nleg else ''}", flush=True)
+    return {"slug": slug, "vc1": vc1, "laps": rows, "legacy": nleg}
 
 
 def main() -> int:
@@ -163,7 +193,9 @@ def main() -> int:
             print(f"  {s['slug']:13s} no corridor")
             continue
         print(f"  {s['slug']:13s} V-C1 {'PASS' if v['pass'] else 'FAIL'} (median {_f(v['median'], '{:.2f}')} "
-              f"p95 {_f(v['p95'], '{:.2f}')} m, {v['laps']} laps)  V-G {sum(r['ok'] for r in laps)}/{len(laps)} pass")
+              f"p95 {_f(v['p95'], '{:.2f}')} m, {v['laps']} laps)  V-G {sum(r['ok'] for r in laps)}/{len(laps)} pass"
+              f"  (Path Lateral n: lat {sum(r['pl_ok'] for r in laps)}/{len(laps)})"
+              f"{'  +%d legacy-clock laps not counted' % s['legacy'] if s.get('legacy') else ''}")
     print(f"({time.time() - t0:.0f} s)")
     return 0
 

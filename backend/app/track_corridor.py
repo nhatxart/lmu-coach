@@ -892,6 +892,27 @@ def _retime_and_rebuild(g: dict, lay: dict, paint: dict | None) -> dict:
     return lay
 
 
+def project_on_corridor(layout: dict, lap_dist, x, z, iters: int = 3):
+    """(s, n): world positions placed on the corridor - s the lap distance
+    whose normal passes through the point (lap_dist as the start, moved by
+    the along-track error `iters` times; same scale as lap_dist, not wrapped)
+    and n the signed distance from the centre (+ right), so that
+    world_at(s, n) gives the point back (to ~1 cm on the real laps).
+    WHY (V-G, 12/6/2026): Path Lateral is a 5 Hz value; its curvature
+    between updates is lost, and on Road Atlanta / COTA laps it cost 0.06-0.08 g
+    of lateral RMS that the 100 Hz positions do not (trajectory curvature vs
+    G Force Lat 0.03-0.066 g, the same through the corridor with this n)."""
+    s = np.asarray(lap_dist, float).copy()
+    x, z = np.asarray(x, float), np.asarray(z, float)
+    for _ in range(max(1, int(iters))):
+        cx, cz, hx, hz = centre_at(layout, s)
+        s = s + (x - cx) * hx + (z - cz) * hz
+    cx, cz, hx, hz = centre_at(layout, s)
+    sg = int(layout["normal_sign"]["value"])
+    n = (x - cx) * sg * hz - (z - cz) * sg * hx
+    return s, n
+
+
 def retime_laps_to_corridor(path, laps: list, layout: dict) -> dict:
     """Retime the scoring channels of already loaded laps of one recording
     against a BUILT corridor layout (its timing is already aligned, so no
