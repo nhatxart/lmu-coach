@@ -1,0 +1,195 @@
+"""Optimal line, the optimiser (design 12/4/2026 §5, plan Task 6; V-T1..V-T4 of
+§10 on synthetic corridors). In-memory corridors (corridor_from_centreline),
+the known car of synthetic_ideal.true_car(), the plain model."""
+import math
+
+import numpy as np
+import pytest
+
+from app import line_geometry as LG
+from app import optimal_line as OL
+from synthetic_ideal import true_car
+
+R_CORNER = 40.0
+HALF_W = 6.0                     # width 12 m
+
+
+def _circle(r=100.0, wobble=0.0, k=8, n_pts=4000):
+    th = np.linspace(0.0, 2 * np.pi, n_pts, endpoint=False)
+    rr = r + wobble * np.sin(k * th)
+    return rr * np.cos(th), rr * np.sin(th)
+
+
+def _rect(long=600.0, short=150.0, w=HALF_W, step=0.25):
+    """Counter-clockwise rectangle, four 90 deg left corners of radius
+    R_CORNER (centre line), straights long / short / long / short. Returns the
+    corridor and each corner's (start s, end s) on the centre line; corner 1
+    (and 3) are followed by the 600 m straight."""
+    pts, corners = [], []
+    s, x, z, h = 0.0, 0.0, 0.0, 0.0
+    for L in (long, short, long, short):
+        k = int(round(L / step))
+        for i in range(k):
+            pts.append((x + math.cos(h) * i * step, z + math.sin(h) * i * step))
+        x, z = x + math.cos(h) * L, z + math.sin(h) * L
+        s += L
+        cx, cz = x - math.sin(h) * R_CORNER, z + math.cos(h) * R_CORNER
+        k = int(round(R_CORNER * math.pi / 2 / step))
+        for i in range(k):
+            a = h + i * step / R_CORNER
+            pts.append((cx + math.sin(a) * R_CORNER, cz - math.cos(a) * R_CORNER))
+        corners.append((s, s + R_CORNER * math.pi / 2))
+        s += R_CORNER * math.pi / 2
+        h += math.pi / 2
+        x, z = cx + math.sin(h) * R_CORNER, cz - math.cos(h) * R_CORNER
+    p = np.array(pts)
+    return LG.corridor_from_centreline(p[:, 0], p[:, 1], w, w), corners
+
+
+def _bank_topo(cor, corner, deg=6.0, ramp=40.0):
+    """Topography with the corner's OUTSIDE banked: cross slope (rise to the
+    right = the outside of a left turn) 0 at the inside edge, tan(deg) at the
+    outside edge (bank + 2 camber2 lat), ramped in over `ramp` m each side."""
+    c = OL._rows_s(cor)
+    a, b = corner
+    wgt = np.clip(np.minimum((c - (a - ramp)) / ramp, ((b + ramp) - c) / ramp), 0.0, 1.0)
+    t = math.tan(math.radians(deg))
+    return {"length_m": cor["length_m"], "row_step_m": cor["row_step_m"], "rows": cor["rows"],
+            "h": [0.0] * cor["rows"], "bank": list(t / 2 * wgt), "camber2": list(t / (4 * HALF_W) * wgt)}
+
+
+def _apex(cor, n, corner):
+    """Apex = row of the largest inside (left, n < 0) offset within the corner
+    +-60 m: (its s minus the corner's geometric midpoint, its n)."""
+    c = OL._rows_s(cor)
+    a, b = corner
+    win = (c > a - 60) & (c < b + 60)
+    i = np.flatnonzero(win)[np.argmin(n[win])]
+    return c[i] - 0.5 * (a + b), n[i]
+
+
+def _in_bounds(cor, n, tol=1e-6):
+    return bool(np.all(n >= -np.asarray(cor["b_left"]) - tol) and np.all(n <= np.asarray(cor["b_right"]) + tol))
+
+
+# ── start A: minimum curvature ───────────────────────────────────────────────
+
+def test_min_curvature_circle_constant_width():
+    # an exact circle: the centre line is already constant-curvature; the
+    # minimum-curvature line is the outside edge (largest radius)
+    cor = LG.corridor_from_centreline(*_circle(100.0), 6.0, 6.0)
+    n = OL.min_curvature(cor)
+    assert _in_bounds(cor, n)
+    # (within 0.1 m: the corridor's short last row bends its right vectors
+    # a little at the wrap, so the outside edge is not exactly a circle there)
+    assert np.allclose(n, 6.0, atol=0.1)
+    # a wobbly circle of the same width: the line straightens the wobbles
+    cor = LG.corridor_from_centreline(*_circle(100.0, wobble=1.5), 6.0, 6.0)
+    n = OL.min_curvature(cor)
+    assert _in_bounds(cor, n)
+    ks_c = LG.line_from_offsets(cor, None, np.zeros(cor["rows"]))["ks"]
+    ks_n = LG.line_from_offsets(cor, None, n)["ks"]
+    assert np.var(ks_n) < 0.2 * np.var(ks_c)
+    # smooth: no row-to-row kinks (second difference of n over 2 m rows; the
+    # largest, 0.08 m, is at the short last row of the wrap, elsewhere < 0.04)
+    assert np.max(np.abs(np.roll(n, -1) - 2 * n + np.roll(n, 1))) < 0.1
+
+
+def test_clip_to_bounds_share():
+    cor = LG.corridor_from_centreline(*_circle(100.0), 6.0, 6.0)
+    n = np.zeros(cor["rows"])
+    n[:10] = 7.0                                   # 10 rows 1 m outside
+    n[10:20] = 6.05                                # 10 rows 5 cm outside: not counted
+    nc, share = OL.clip_to_bounds(cor, n)
+    assert _in_bounds(cor, nc, 0.0)
+    assert share == pytest.approx(10 / cor["rows"])
+
+
+# ── the optimiser on synthetic corridors ────────────────────────────────────
+
+@pytest.fixture(scope="module")
+def flat_rect():
+    cor, corners = _rect()
+    car = true_car()
+    res = OL.optimise(car, cor, None, {"A": OL.min_curvature(cor)}, log=lambda *a: None)
+    return cor, corners, car, res
+
+
+def test_late_apex_before_long_straight(flat_rect):
+    cor, corners, car, res = flat_rect
+    n = res["n"]
+    for k in (1, 3):                               # both corners onto the 600 m straight
+        after, _ = _apex(cor, n, corners[k])
+        assert after >= 5.0, (k, after)
+        # the exit uses the outside edge
+        c = OL._rows_s(cor)
+        b = corners[k][1]
+        ex = (c > b) & (c < b + 200)
+        assert n[ex].max() >= HALF_W - 0.1
+
+
+def test_banked_outside_goes_wider(flat_rect):
+    cor, corners, car, res = flat_rect
+    topo = _bank_topo(cor, corners[1])
+    banked = OL.optimise(car, cor, topo, {"A": OL.min_curvature(cor), "flat": res["n"]},
+                         log=lambda *a: None)
+    _, n_flat = _apex(cor, res["n"], corners[1])
+    _, n_bank = _apex(cor, banked["n"], corners[1])
+    assert n_bank >= n_flat + 1.0, (n_flat, n_bank)
+
+
+def _driven_like(cor, seed=3):
+    """A plausible but imperfect line: the minimum-curvature line pulled 40 %
+    towards the centre plus a smooth wiggle."""
+    rng = np.random.default_rng(seed)
+    c = OL._rows_s(cor)
+    L = cor["length_m"]
+    w = sum(0.4 * rng.standard_normal() * np.sin(2 * np.pi * k * c / L + rng.uniform(0, 6)) for k in (3, 7, 11))
+    return OL.clip_to_bounds(cor, 0.6 * OL.min_curvature(cor) + w)[0]
+
+
+@pytest.fixture(scope="module")
+def narrow_run():
+    """A shorter rectangle whose width varies along the lap (bounds test)."""
+    cor, _ = _rect(long=300.0, short=120.0)
+    c = OL._rows_s(cor)
+    L = cor["length_m"]
+    cor["b_left"] = list(5.0 + 1.5 * np.sin(2 * np.pi * 3 * c / L))
+    cor["b_right"] = list(5.0 + 1.5 * np.cos(2 * np.pi * 5 * c / L))
+    car = true_car()
+    n_d = _driven_like(cor)
+    res = OL.optimise(car, cor, None, {"B": n_d}, log=lambda *a: None)
+    return cor, car, n_d, res
+
+
+def test_never_slower_than_start(narrow_run):
+    cor, car, n_d, res = narrow_run
+    t_d = OL.lap_time(car, cor, None, n_d)
+    assert res["time_s"] <= t_d + 1e-6
+    assert res["time_s"] == pytest.approx(OL.lap_time(car, cor, None, res["n"]), abs=1e-9)
+    assert res["starts"]["B"] <= t_d + 1e-6
+    assert t_d - res["time_s"] > 0.05               # it actually improved the line
+
+
+def test_bounds_respected(narrow_run):
+    cor, car, n_d, res = narrow_run
+    assert _in_bounds(cor, res["n"])
+
+
+def test_deterministic():
+    cor, _ = _rect(long=250.0, short=100.0)
+    car = true_car()
+    starts = {"A": OL.min_curvature(cor), "B": _driven_like(cor)}
+    r1 = OL.optimise(car, cor, None, starts, max_iter=30, log=lambda *a: None)
+    r2 = OL.optimise(car, cor, None, starts, max_iter=30, log=lambda *a: None)
+    assert np.array_equal(r1["n"], r2["n"])
+    assert r1["time_s"] == r2["time_s"] and r1["starts"] == r2["starts"]
+
+
+def test_result_shape(narrow_run):
+    cor, car, n_d, res = narrow_run
+    for k in ("n", "time_s", "start", "history", "starts"):
+        assert k in res, k
+    assert res["start"] == "B" or res["start"] in res["starts"]
+    assert len(res["n"]) == cor["rows"]
+    assert OL.OPTIMAL_LINE_VERSION == 1

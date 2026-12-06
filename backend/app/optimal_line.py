@@ -1,0 +1,814 @@
+"""Optimal line, the optimiser (design 2026-12-04-optimal-line-design.md §5,
+§11 R1 / R4 / R5). No I/O.
+
+A line is n per corridor row (car centre, metres, + = right of travel) with
+-b_left <= n <= b_right. Its lap time is the ideal lap's solver on the line's
+own 3D geometry (line_geometry.line_from_offsets: ks, kv, grade and the bank
+offsets gy0 / gz0, the physically right tyre demand of §11 R1) with the plain
+model: mode "balanced", clamp=False, no measured-power offset p_off, no
+v_clamp (§5: there is no measurement on a new line).
+
+- min_curvature: start A, pure geometry (§5.1).
+- optimise: minimum time from each start (§5.3), the best one wins (R4: the
+  caller adds laps that beat the line as extra starts; Task 7's run_file).
+
+Method (design §12 leaves it to the builder; measured in the task-6 report):
+- Parameterisation: a periodic cubic B-spline on knots ~8 m apart in corners
+  and up to 30 m on straights (from the start line's |curvature|).
+  WHY a B-spline, not interpolation through the control points: its basis
+  functions are >= 0 and sum to 1, so every row is a convex combination of
+  the control points whose support covers it; with each control point boxed
+  by the tightest row bounds over its support, every row is inside its own
+  bounds by construction (no clipping, so the gradient stays exact). It is
+  also C2, so the line has no curvature spikes at the control points.
+- Objective: the solver's lap time on a FIXED number of grid points (the
+  start's), plus lambda * sum (dkappa_h/dsigma)^2 dsigma (§5.3, the stand-in
+  for the missing yaw inertia). WHY a fixed grid size: line_from_offsets
+  rounds path length / 2 m to the number of points, and a change of that
+  number is a small jump in the time that breaks the line search.
+- Gradient: an ADJOINT through the solver's own binding chain instead of
+  §5.3's windowed finite differences. In the solved profile every point's
+  speed is set by exactly one thing: its corner limit vc, a forward
+  (acceleration) step from the point before, or a backward (braking) step
+  from the point after. That makes a forest whose roots are the corner-limit
+  points; dT/dv is carried from the leaves to the roots in one pass, and the
+  local derivatives (vc, drive / brake demand, power, drag against v, the
+  lateral and the normal demand) are central differences of vectorised point
+  functions. The geometry's derivative against each control point is a
+  central difference of line_from_offsets (pure numpy, ~1 ms per call).
+  WHY: profiled 12/6/2026, solve() costs ~0.1 ms per point (0.25 s on a 5 km
+  lap); finite differences need one (windowed) re-solve per control point
+  (~300 on a real track) per gradient, the adjoint costs about one solve.
+  Every function value L-BFGS-B sees IS a full solve, so every accepted step
+  is checked against the full solver; the result is the best line by
+  lap_time() (the public grid) among the optima and the raw starts, so it is
+  never slower than a start.
+- Deterministic: no randomness anywhere; the optimiser is L-BFGS-B with
+  fixed options.
+"""
+from __future__ import annotations
+
+import math
+import time as _time
+
+import numpy as np
+from scipy import sparse
+from scipy.interpolate import BSpline
+from scipy.ndimage import gaussian_filter1d, maximum_filter1d
+from scipy.optimize import lsq_linear, minimize
+from scipy.sparse.linalg import spsolve
+
+from . import ideal_solver as SV
+from .ideal_state import G
+from .line_geometry import _menger, line_from_offsets
+from .track_corridor import world_at
+from .track_topography import _row_centres
+
+OPTIMAL_LINE_VERSION = 1
+MODE = "balanced"
+
+# control-point layout (design §5.3 [Opus]: ~8 m in corners, up to ~30 m on straights)
+CTRL_CORNER_M = 8.0
+CTRL_STRAIGHT_M = 30.0
+KAPPA_CORNER = 1.0 / 300.0       # |kappa| of the start line at or above which spacing is 8 m
+KAPPA_STRAIGHT = 1.0 / 1500.0    # ... at or below which it is 30 m (log-blend between)
+# WHY a 60 m max-filter on |kappa| before choosing the spacing: the line
+# moves across the track BEFORE the corner (turn-in from the outside) and
+# after it (the exit run to the edge), where the start line is still straight
+CTRL_REACH_M = 60.0
+KAPPA_LAYOUT_SIGMA_M = 5.0
+
+# smoothness penalty (§5.3): lambda so that it adds this to the objective on
+# the calibration start (B, the driven line, when given); design limit < 0.05 s
+SMOOTH_TARGET_S = 0.02
+
+# finite-difference steps
+FD_N_M = 0.005                   # geometry: control point offset (m)
+# how far a change of n reaches in line_from_offsets' output: kappa_h's
+# Gaussian (3.5 m, truncated at 4 sigma = 14 m) or the two 25 m moving
+# averages of grade and kappa_v (+-25 m), plus a row of interpolation
+GEOM_REACH_M = 45.0
+FD_V = 1e-3                      # point functions: speed (m/s)
+FD_G = 1e-4                      # ... lateral / normal demand (g)
+EDGE_BISECT = 40                 # 7.5 g / 2^40: exact to ~1e-11 g
+VC_BISECT = 36                   # from a 0.02 m/s bracket
+VC_BRACKET = 0.01
+# candidates of a point's speed within this of it count as tied (blended);
+# above the solver's own table interpolation error (~1-3e-3 m/s measured)
+TIE_V = 4e-3
+# points this close below their corner limit use the solver-consistent slopes (_adjoint)
+NEAR_V = 0.03
+
+# L-BFGS-B
+LBFGS_MAXITER = 400
+LBFGS_RESTARTS = 4               # a restart after an early stop (line-search failure on a kink)
+MIN_GAIN_S = 1e-4                # a restart that gains less ends the descent
+
+MINCURV_REG = 1e-4               # pull towards the previous iterate (straights are flat in kappa), 1/m^2
+MINCURV_FD = 1e-3                # m, the Jacobian's central difference
+MINCURV_GN_PER_ITER = 3          # Gauss-Newton steps per re-linearisation of the interface's `iters`
+
+
+# ── Bounds ───────────────────────────────────────────────────────────────────
+
+def _row_bounds(cor: dict) -> tuple[np.ndarray, np.ndarray]:
+    """(lo, hi) per row: -b_left, b_right."""
+    return -np.asarray(cor["b_left"], float), np.asarray(cor["b_right"], float)
+
+
+def clip_to_bounds(cor: dict, n) -> tuple[np.ndarray, float]:
+    """n clipped to [-b_left, b_right] per row, and the share of rows that were
+    clipped by more than 0.1 m (design §11 R3, `clipped_share`)."""
+    lo, hi = _row_bounds(cor)
+    n = np.asarray(n, float)
+    nc = np.minimum(np.maximum(n, lo), hi)
+    return nc, float(np.mean(np.abs(nc - n) > 0.1))
+
+
+# ── Start A: minimum curvature (§5.1) ────────────────────────────────────────
+
+def _rows_s(cor: dict) -> np.ndarray:
+    return _row_centres(float(cor["length_m"]), int(cor["rows"]), float(cor["row_step_m"]))
+
+
+def _right_vectors(cor: dict, c: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Unit right-of-travel vector per row (world_at is affine in n)."""
+    x0, z0 = world_at(cor, c, np.zeros(len(c)))
+    x1, z1 = world_at(cor, c, np.ones(len(c)))
+    return x1 - x0, z1 - z0
+
+
+def min_curvature(cor: dict, n0=None, iters: int = 4) -> np.ndarray:
+    """Start A (§5.1): n minimising sum kappa^2 over the rows, kappa the exact
+    three-point (Menger) curvature of the path P = C + n R through the rows,
+    box bounds, periodic. Each of `iters` re-linearisations is a Gauss-Newton
+    step: kappa linearised in n (its exact tridiagonal Jacobian), the box QP
+    min |kappa0 + J dn|^2 solved by _box_qp, then a backtracking line search
+    on the true sum. Pure geometry: the start, never the answer.
+    PREVIOUSLY (first draft) kappa was linearised as the second difference of
+    P with the row spacing held fixed: that curvature grows with the radius
+    (r dtheta^2 / h^2), so on a circle the "minimum" was the INSIDE edge
+    (test_min_curvature_circle_constant_width, 12/6/2026). Fix: the true
+    curvature, whose spacing moves with n.
+    PREVIOUSLY scipy's lsq_linear (trf + lsmr, as §5.1 suggests): 365 s for
+    the 926 rows of the test rectangle (12/6/2026). Fix: the box QP by a
+    primal-dual active set on the sparse normal equations (< 1 s)."""
+    N = int(cor["rows"])
+    c = _rows_s(cor)
+    lo, hi = _row_bounds(cor)
+    n = np.zeros(N) if n0 is None else clip_to_bounds(cor, n0)[0]
+    cx, cz = world_at(cor, c, np.zeros(N))
+    rx, rz = _right_vectors(cor, c)
+    r = np.arange(N)
+    kap = lambda nn: _menger(cx + nn * rx, cz + nn * rz)     # noqa: E731
+    eye = sparse.identity(N, format="csr")
+    for _ in range(max(1, iters) * MINCURV_GN_PER_ITER):
+        k0 = kap(n)
+        # exact Jacobian, 3 colours: kappa_r depends on n_{r-1}, n_r, n_{r+1}
+        # (rows past the last multiple of 3 get colours of their own, so no
+        # two rows of a colour are neighbours across the wrap)
+        rows, cols, vals = [], [], []
+        Nm = N - N % 3
+        for e in _mincurv_colours(N, Nm):
+            d = (kap(n + MINCURV_FD * e) - kap(n - MINCURV_FD * e)) / (2 * MINCURV_FD)
+            for off in (-1, 0, 1):
+                src = (r + off) % N                            # the perturbed row next to r
+                m = e[src] > 0
+                rows.append(r[m]), cols.append(src[m]), vals.append(d[m])
+        J = sparse.csr_matrix((np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))),
+                              shape=(N, N))
+        # WHY the small pull towards the current n: on a straight any linear n
+        # has kappa 0, so the problem has flat directions there (it also damps
+        # the Gauss-Newton step, Levenberg style)
+        H = (J.T @ J + MINCURV_REG ** 2 * eye).tocsr()
+        q = J.T @ (k0 - J @ n) - MINCURV_REG ** 2 * n
+        step = _box_qp(H, q, lo, hi, n) - n
+        f0 = float(k0 @ k0)
+        t = 1.0
+        while t > 1e-3:
+            k1 = kap(n + t * step)
+            if float(k1 @ k1) <= f0:
+                break
+            t *= 0.5
+        else:
+            break                                             # no descent: converged
+        n = np.minimum(np.maximum(n + t * step, lo), hi)
+    return n
+
+
+def _mincurv_colours(N: int, Nm: int) -> list[np.ndarray]:
+    r = np.arange(N)
+    out = [((r % 3) == k) & (r < Nm) for k in range(3)]
+    out += [r == j for j in range(Nm, N)]
+    return [m.astype(float) for m in out if m.any()]
+
+
+def _box_qp(H, q, lo, hi, x0, max_iter: int = 200) -> np.ndarray:
+    """min 0.5 x'Hx + q'x subject to lo <= x <= hi, H sparse symmetric
+    positive definite: primal-dual active set (a bound is active when the
+    Newton-diagonal step x - g / H_ii would cross it), each step one sparse
+    solve on the free variables; stops when the active sets repeat."""
+    x = np.minimum(np.maximum(np.asarray(x0, float), lo), hi)
+    Hd = np.maximum(H.diagonal(), 1e-30)
+    act_lo = act_hi = None
+    for _ in range(max_iter):
+        y = x - (H @ x + q) / Hd
+        new_lo = y <= lo
+        new_hi = (y >= hi) & ~new_lo
+        if act_lo is not None and np.array_equal(new_lo, act_lo) and np.array_equal(new_hi, act_hi):
+            break
+        act_lo, act_hi = new_lo, new_hi
+        x = x.copy()
+        x[act_lo], x[act_hi] = lo[act_lo], hi[act_hi]
+        F = ~(act_lo | act_hi)
+        if F.any():
+            Hc = H.tocsc()
+            HFF = Hc[F][:, F]
+            rhs = -(q[F] + Hc[F][:, ~F] @ x[~F])
+            x[F] = spsolve(HFF.tocsc(), rhs)
+    return np.minimum(np.maximum(x, lo), hi)
+
+
+# ── Lap time (the plain model) ───────────────────────────────────────────────
+
+def lap_time(car, cor: dict, topo: dict | None, n) -> float:
+    """The plain model's lap time (s) on the line n: line_from_offsets on its
+    default 2 m grid, ideal_solver.solve(car, ln, "balanced", clamp=False);
+    no p_off, no v_clamp (§5)."""
+    ln = line_from_offsets(_arrays(cor), _arrays(topo), np.asarray(n, float))
+    return float(SV.solve(car, ln, MODE, clamp=False)["time"])
+
+
+def _path_length(cor: dict, c: np.ndarray, n: np.ndarray) -> float:
+    px, pz = world_at(cor, c, n)
+    return float(np.hypot(np.roll(px, -1) - px, np.roll(pz, -1) - pz).sum())
+
+
+def _line_fixed(cor: dict, topo: dict | None, c: np.ndarray, n: np.ndarray, M: int) -> dict:
+    """line_from_offsets with exactly M grid points."""
+    LP = _path_length(cor, c, n)
+    ln = line_from_offsets(cor, topo, n, ds=LP / M)
+    if len(ln["ks"]) != M:                                # float rounding at x.5: nudge
+        ln = line_from_offsets(cor, topo, n, ds=LP / (M + 1e-9))
+    return ln
+
+
+def _smooth_term(ln: dict) -> float:
+    """sum (dkappa_h/dsigma)^2 dsigma over the closed line (1/m^3 * m)."""
+    k = ln["kappa_h"]
+    return float(np.sum((np.roll(k, -1) - k) ** 2) / ln["ds"])
+
+
+# ── Point functions (vectorised) and their derivatives ───────────────────────
+
+def _edge_demand(car, v, gy, gz, up: bool) -> np.ndarray:
+    """The strongest feasible drive (up) or braking demand (g) at (v, gy, gz),
+    like ideal_solver.demand_tables' edge but bisected to ~1e-11 g at the
+    exact state. No feasible seed among G_TRY: 0 (the solver's fallback)."""
+    feas = np.stack([SV._feasible(car, MODE, v, g, gy, gz) for g in SV.G_TRY])
+    ok = feas.any(0)
+    gt = np.asarray(SV.G_TRY, float)[:, None]
+    if up:
+        seed, bound = np.where(feas, gt, -np.inf).max(0), SV.GX_MAX
+    else:
+        seed, bound = np.where(feas, gt, np.inf).min(0), SV.GX_MIN
+    seed = np.where(ok, seed, 0.0)
+    top = SV._feasible(car, MODE, v, np.full(v.shape, bound), gy, gz)
+    lo, hi = seed.copy(), np.full(v.shape, bound)
+    for _ in range(EDGE_BISECT):
+        mid = 0.5 * (lo + hi)
+        good = SV._feasible(car, MODE, v, mid, gy, gz)
+        lo, hi = np.where(good, mid, lo), np.where(good, hi, mid)
+    out = np.where(top, bound, lo)
+    out = np.where(ok, out, 0.0)
+    return np.minimum(out, 0.0) if not up else out
+
+
+def _any_ok(car, v, gy, gz) -> np.ndarray:
+    ok = np.zeros(v.shape, bool)
+    for g in SV.G_TRY:
+        ok |= SV._feasible(car, MODE, v, g, gy, gz)
+    return ok
+
+
+def _vc_precise(car, ks, kv, gy0, gz0, vc0) -> tuple[np.ndarray, np.ndarray]:
+    """vc bisected in [vc0 - VC_BRACKET, vc0 + VC_BRACKET] to ~1e-12 m/s (its
+    feasible end), and a
+    mask of the points whose bracket held (lo feasible, hi not)."""
+    def ok(v):
+        gy = ks * v * v / G + gy0
+        gz = np.clip(kv * v * v / G + gz0, SV.GZ_MIN, SV.GZ_MAX)
+        return _any_ok(car, v, gy, gz)
+    lo, hi = vc0 - VC_BRACKET, vc0 + VC_BRACKET
+    good = ok(lo) & ~ok(hi)
+    for _ in range(VC_BISECT):
+        mid = 0.5 * (lo + hi)
+        g = ok(mid)
+        lo, hi = np.where(g, mid, lo), np.where(g, hi, mid)
+    # WHY lo, the feasible end: the demand edges are evaluated AT the limit
+    # (along-limit derivatives in _adjoint); the midpoint can lie 1e-12 on the
+    # infeasible side, where no demand is feasible and the edge jumps to 0
+    # (an along-limit derivative of -500 g/g on the test rectangle, 12/6/2026)
+    return lo, good
+
+
+def _accel_brake(car, v, gy, gz, gr):
+    """(A, use_power, Bk): the solver's forward-step acceleration
+    min(power(v, gy) - grade, up - drag - grade), whether power binds, and the
+    backward-step kinematic deceleration dn - drag - grade (negative)."""
+    up = _edge_demand(car, v, gy, gz, True)
+    dn = _edge_demand(car, v, gy, gz, False)
+    p = car.power(v, gy) - gr
+    g = up - car.drag(v) - gr
+    return np.where(p <= g, p, g), p <= g, dn - car.drag(v) - gr
+
+
+def _adjoint(car, ln: dict, sol: dict, debug: bool = False) -> dict:
+    """dT/d(ks, kv, gy0, gz0, grade) per grid point and dT/d(ds) of the solved
+    lap T = sum ds / v (module docstring). Also the share of points whose
+    parent was found only loosely (> 1e-3 m/s), a check of the chain."""
+    ks, kv, gr, gy0, gz0 = (np.asarray(ln[k], float) for k in ("ks", "kv", "grade", "gy0", "gz0"))
+    ds = float(ln["ds"])
+    v, vc = np.asarray(sol["v"], float), np.asarray(sol["vc"], float)
+    n = len(v)
+    gy = ks * v * v / G + gy0
+    gz_raw = kv * v * v / G + gz0
+    gz = np.clip(gz_raw, SV.GZ_MIN, SV.GZ_MAX)
+    unclipped = (gz_raw > SV.GZ_MIN) & (gz_raw < SV.GZ_MAX)
+
+    # the point functions at 7 states in one vectorised call:
+    # base, v +-, gy +-, gz +-
+    V = np.concatenate([v, v + FD_V, v - FD_V, v, v, v, v])
+    GY = np.concatenate([gy, gy, gy, gy + FD_G, gy - FD_G, gy, gy])
+    GZ = np.concatenate([gz, gz, gz, gz, gz, gz + FD_G, gz - FD_G])
+    GR = np.tile(gr, 7)
+    A7, P7, B7 = _accel_brake(car, V, GY, GZ, GR)
+    A7, B7 = A7.reshape(7, n), B7.reshape(7, n)
+    A, Bk = A7[0], B7[0]
+    dA_v = (A7[1] - A7[2]) / (2 * FD_V)
+    dA_gy = (A7[3] - A7[4]) / (2 * FD_G)
+    dA_gz = (A7[5] - A7[6]) / (2 * FD_G)
+    dB_v = (B7[1] - B7[2]) / (2 * FD_V)
+    dB_gy = (B7[3] - B7[4]) / (2 * FD_G)
+    dB_gz = (B7[5] - B7[6]) / (2 * FD_G)
+    # totals against v (gy and gz move with v along the line)
+    dgy_dv = 2 * ks * v / G
+    dgz_dv = np.where(unclipped, 2 * kv * v / G, 0.0)
+    dA_vt = dA_v + dA_gy * dgy_dv + dA_gz * dgz_dv
+    dB_vt = dB_v + dB_gy * dgy_dv + dB_gz * dgz_dv
+
+    # Points at (or within NEAR_V of) their corner limit.
+    # WHY: there the lateral room sqrt(A_j^2 - gy^2) has a square-root edge,
+    # so the drive / brake demand's derivatives against v, gy and gz are
+    # unbounded (a central difference at v = vc read 492 where a finite
+    # difference of the lap time read 17.6, 12/6/2026). The solver itself
+    # interpolates its demand table linearly over the last node interval
+    # below vc (~0.024 m/s at 25 m/s), so its own slope there is finite. Here:
+    # d/dv = the secant over NEAR_V below v (along the line), and d/dgy0,
+    # d/dgz0 = the derivative ALONG the moving limit (v = vc(theta) - delta)
+    # minus the secant times dvc/dtheta; for a point exactly at its limit the
+    # two terms sum to the along-limit derivative, which is finite.
+    capped = vc >= SV.VG[-1] - 1e-9
+    near = ((vc - v) < NEAR_V) & ~capped
+    dvc_gy = np.zeros(n)
+    dvc_gz = np.zeros(n)
+    r = np.flatnonzero(near | ((np.abs(vc - v) < TIE_V) & ~capped))
+    if len(r):
+        m = len(r)
+        K4 = lambda a: np.tile(a[r], 4)                      # noqa: E731
+        d_gy0 = np.concatenate([np.full(m, FD_G), np.full(m, -FD_G), np.zeros(m), np.zeros(m)])
+        d_gz0 = np.concatenate([np.zeros(m), np.zeros(m), np.full(m, FD_G), np.full(m, -FD_G)])
+        vcp, good = _vc_precise(car, K4(ks), K4(kv), K4(gy0) + d_gy0, K4(gz0) + d_gz0, K4(vc))
+        good4 = good.reshape(4, m).all(0)
+        vcp4 = vcp.reshape(4, m)
+        dvc_gy[r] = np.where(good4, (vcp4[0] - vcp4[1]) / (2 * FD_G), 0.0)
+        dvc_gz[r] = np.where(good4, (vcp4[2] - vcp4[3]) / (2 * FD_G), 0.0)
+        rn = np.flatnonzero(near[r])                     # positions in r of the near points
+        if len(rn):
+            q = r[rn]
+            mq = len(q)
+            delta = np.maximum(vc[q] - v[q], 0.0)
+            # along the limit: 4 perturbed states, plus the secant point
+            vq = np.concatenate([vcp4[k][rn] - delta for k in range(4)] + [v[q] - NEAR_V])
+            g0 = np.concatenate([gy0[q] + FD_G, gy0[q] - FD_G, gy0[q], gy0[q], gy0[q]])
+            z0 = np.concatenate([gz0[q], gz0[q], gz0[q] + FD_G, gz0[q] - FD_G, gz0[q]])
+            k5, kv5, gr5 = np.tile(ks[q], 5), np.tile(kv[q], 5), np.tile(gr[q], 5)
+            gyq = k5 * vq * vq / G + g0
+            gzq = np.clip(kv5 * vq * vq / G + z0, SV.GZ_MIN, SV.GZ_MAX)
+            Aq, _, Bq = _accel_brake(car, vq, gyq, gzq, gr5)
+            Aq, Bq = Aq.reshape(5, mq), Bq.reshape(5, mq)
+            ok = good4[rn]
+            sA = (A[q] - Aq[4]) / NEAR_V
+            sB = (Bk[q] - Bq[4]) / NEAR_V
+            aA_gy = (Aq[0] - Aq[1]) / (2 * FD_G)
+            aA_gz = (Aq[2] - Aq[3]) / (2 * FD_G)
+            aB_gy = (Bq[0] - Bq[1]) / (2 * FD_G)
+            aB_gz = (Bq[2] - Bq[3]) / (2 * FD_G)
+            dA_vt[q] = sA
+            dB_vt[q] = sB
+            dA_gy[q] = np.where(ok, aA_gy - sA * dvc_gy[q], 0.0)
+            dA_gz[q] = np.where(ok, aA_gz - sA * dvc_gz[q], 0.0)
+            dB_gy[q] = np.where(ok, aB_gy - sB * dvc_gy[q], 0.0)
+            dB_gz[q] = np.where(ok, aB_gz - sB * dvc_gz[q], 0.0)
+
+    # the three candidates per point j: its corner limit (root), the forward
+    # step from j-1, the backward step from j+1
+    idx = np.arange(n)
+    im, ip = (idx - 1) % n, (idx + 1) % n
+    qf = v[im] ** 2 + 2 * G * A[im] * ds
+    qb = v[ip] ** 2 - 2 * G * Bk[ip] * ds
+    vf = np.sqrt(np.maximum(qf, 4.0))
+    vb = np.sqrt(np.maximum(qb, 4.0))
+    err = np.abs(np.stack([vc - v, vf - v, vb - v]))
+    loose = float(np.mean(err.min(0) > TIE_V))
+    # WHY blended weights at ties, not the single closest candidate: where
+    # two constraints give the same speed (the corner limit and the exit's
+    # acceleration where they meet, every corner has such points) the speed
+    # is min() of both and has no gradient; taking one side gave the whole
+    # exit's sensitivity to one point's corner limit (492 against a finite
+    # difference of 17.6 on the test rectangle, 12/6/2026). The weights
+    # 1 - err / TIE_V of the candidates within TIE_V of the speed (normalised)
+    # average the two sides, as a finite difference across the kink does.
+    w = np.clip(1.0 - err / TIE_V, 0.0, None)
+    none = w.sum(0) <= 0
+    w[:, none] = 0.0
+    w[np.argmin(err[:, none], axis=0), np.flatnonzero(none)] = 1.0
+    w /= w.sum(0)
+    # a floored step (v 2 m/s) and the top-speed cap carry no sensitivity
+    w[1] = np.where(qf < 4.0, 0.0, w[1])
+    w[2] = np.where(qb < 4.0, 0.0, w[2])
+    w[0] = np.where(vc >= SV.VG[-1] - 1e-9, 0.0, w[0])
+
+    # local derivatives of point j's forward / backward candidate
+    vfs, vbs = np.maximum(vf, 1e-6), np.maximum(vb, 1e-6)
+    f_par = (v[im] + G * ds * dA_vt[im]) / vfs          # d vf_j / d v_{j-1}
+    f_gy = G * ds * dA_gy[im] / vfs                      # ... / d gy_{j-1}
+    f_gz = G * ds * dA_gz[im] / vfs
+    f_gr = -G * ds / vfs
+    f_ds = G * A[im] / vfs
+    b_par = (v[ip] - G * ds * dB_vt[ip]) / vbs          # d vb_j / d v_{j+1}
+    b_gy = -G * ds * dB_gy[ip] / vbs
+    b_gz = -G * ds * dB_gz[ip] / vbs
+    b_gr = G * ds / vbs
+    b_ds = -G * Bk[ip] / vbs
+
+    # roots: dvc/dgy0, dvc/dgz0 were found above (ks, kv follow by the
+    # implicit-function ratio v^2 / g)
+
+    # adjoint: lam_u = dT/dv_u (direct -ds / v^2) + the children's lam times
+    # their weight and step derivative; a periodic tridiagonal system (the
+    # weights make it a graph, not a tree, at ties)
+    d = -ds / (v * v)
+    cf = w[1] * f_par                       # point j depends on j-1 with this gain
+    cb = w[2] * b_par                       # ... on j+1
+    # (I - C^T) lam = d, C[j, j-1] = cf[j], C[j, j+1] = cb[j]
+    Cm = sparse.csr_matrix((np.concatenate([cf, cb]), (np.concatenate([idx, idx]),
+                                                       np.concatenate([im, ip]))), shape=(n, n))
+    Amat = (sparse.identity(n, format="csr") - Cm.T).tocsc()
+    lam = spsolve(Amat, d)
+    if not np.all(np.isfinite(lam)):
+        lam = d.copy()                       # degenerate cycle: direct terms only
+    g_gy = lam * w[0] * dvc_gy
+    g_gz = lam * w[0] * dvc_gz
+    g_gr = np.zeros(n)
+    lf, lb = lam * w[1], lam * w[2]
+    np.add.at(g_gy, im, lf * f_gy)
+    np.add.at(g_gz, im, lf * f_gz)
+    np.add.at(g_gr, im, lf * f_gr)
+    np.add.at(g_gy, ip, lb * b_gy)
+    np.add.at(g_gz, ip, lb * b_gz)
+    np.add.at(g_gr, ip, lb * b_gr)
+    g_ds = float(np.sum(1.0 / v) + np.sum(lf * f_ds) + np.sum(lb * b_ds))
+    v2g = v * v / G
+    if debug:
+        return dict(locals())
+    return dict(ks=g_gy * v2g, gy0=g_gy, kv=np.where(unclipped, g_gz * v2g, 0.0),
+                gz0=np.where(unclipped, g_gz, 0.0), grade=g_gr, ds=g_ds,
+                loose_share=loose, roots=int(np.sum(w[0] > 0.5)))
+
+
+# ── Control points (periodic cubic B-spline) ─────────────────────────────────
+
+def _knots(cor: dict, n_start: np.ndarray) -> np.ndarray:
+    """Knot positions (corridor s, increasing in [0, L)) from the start line's
+    |curvature|: CTRL_CORNER_M apart where it bends, up to CTRL_STRAIGHT_M on
+    straights (log-blend), CTRL_REACH_M max-filter."""
+    L = float(cor["length_m"])
+    step = float(cor["row_step_m"])
+    c = _rows_s(cor)
+    px, pz = world_at(cor, c, n_start)
+    kap = np.abs(gaussian_filter1d(_menger(px, pz), KAPPA_LAYOUT_SIGMA_M / step, mode="wrap"))
+    env = maximum_filter1d(kap, size=2 * int(round(CTRL_REACH_M / step)) + 1, mode="wrap")
+    u = np.clip((np.log(np.maximum(env, 1e-12)) - math.log(KAPPA_STRAIGHT))
+                / (math.log(KAPPA_CORNER) - math.log(KAPPA_STRAIGHT)), 0.0, 1.0)
+    spacing = CTRL_STRAIGHT_M * (CTRL_CORNER_M / CTRL_STRAIGHT_M) ** u
+    dens = gaussian_filter1d(1.0 / spacing, 2.0, mode="wrap")
+    cum = np.concatenate([[0.0], np.cumsum(dens * np.diff(np.append(c, c[0] + L)))])
+    total = cum[-1]
+    K = max(8, int(round(total)))
+    sx = np.append(c, c[0] + L)
+    t = np.interp(np.arange(K) * total / K, cum, sx)
+    return np.mod(t, L)
+
+
+def _basis(cor: dict, knots: np.ndarray) -> sparse.csr_matrix:
+    """Periodic cubic B-spline basis at the rows: B (rows x K), >= 0, rows sum to 1."""
+    L = float(cor["length_m"])
+    c = _rows_s(cor)
+    t = np.sort(np.asarray(knots, float))
+    K = len(t)
+    ext = np.concatenate([t - L, t, t + L, t + 2 * L])
+    rows, cols, vals = [], [], []
+    for j in range(K):
+        te = ext[K + j: K + j + 5]
+        be = BSpline.basis_element(te, extrapolate=False)
+        acc = np.zeros(len(c))
+        for sh in (-L, 0.0, L, 2 * L):
+            y = be(c + sh)
+            acc += np.nan_to_num(y, nan=0.0)
+        nz = np.flatnonzero(acc > 0)
+        rows.append(nz)
+        cols.append(np.full(len(nz), j))
+        vals.append(acc[nz])
+    B = sparse.csr_matrix((np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))),
+                          shape=(len(c), K))
+    return B
+
+
+def _ctrl_bounds(cor: dict, B: sparse.csr_matrix) -> tuple[np.ndarray, np.ndarray]:
+    """Per control point, the tightest row bounds over its support: then every
+    row (a convex combination) is inside its own bounds."""
+    lo_r, hi_r = _row_bounds(cor)
+    Bc = B.tocsc()
+    K = B.shape[1]
+    lo, hi = np.empty(K), np.empty(K)
+    for j in range(K):
+        r = Bc.indices[Bc.indptr[j]:Bc.indptr[j + 1]]
+        lo[j], hi[j] = lo_r[r].max(), hi_r[r].min()
+    bad = lo > hi
+    if bad.any():                                           # a row narrower than nothing: centre it
+        mid = 0.5 * (lo[bad] + hi[bad])
+        lo[bad] = hi[bad] = mid
+    return lo, hi
+
+
+# ── The objective with its gradient ──────────────────────────────────────────
+
+def _arrays(layout: dict | None) -> dict | None:
+    """A shallow copy of a corridor / topography layout with its per-row lists
+    as float arrays.
+    WHY: world_at / lookup_height call np.asarray on the layout's lists on
+    every call; on COTA (2747 rows) that was 0.7 of the 3.7 s of one objective
+    evaluation (12/6/2026). Values are unchanged (float64 either way)."""
+    if layout is None:
+        return None
+    out = dict(layout)
+    for k, v in layout.items():
+        if isinstance(v, list) and v and isinstance(v[0], (int, float)) and not isinstance(v[0], bool):
+            out[k] = np.asarray(v, float)
+    return out
+
+
+def _dlength_dn(cor: dict, c: np.ndarray, n: np.ndarray, rx, rz) -> np.ndarray:
+    """d(path length)/dn per row: the closed polyline through P_r = C_r + n_r R_r."""
+    px, pz = world_at(cor, c, n)
+    dx, dz = np.roll(px, -1) - px, np.roll(pz, -1) - pz
+    seg = np.maximum(np.hypot(dx, dz), 1e-12)
+    ux, uz = dx / seg, dz / seg                          # unit segment r -> r + 1
+    return (np.roll(ux, 1) - ux) * rx + (np.roll(uz, 1) - uz) * rz
+
+
+class _Objective:
+    """f(p) = T(B p) + lambda * smoothness, and its gradient (module docstring).
+
+    Geometry derivative by GROUPED central differences (Curtis-Powell-Reid
+    colouring): control points whose rows (padded by GEOM_REACH_M, the reach
+    of line_from_offsets' smoothing) do not overlap are moved together in one
+    line_from_offsets call, and each grid point's change is credited to the
+    control point whose padded window holds it. The path length (ds) part is
+    exact from d(length)/dn per row.
+    PREVIOUSLY two line_from_offsets calls per control point: 1087 calls, 2.6 of
+    the 3.7 s of one COTA evaluation (543 controls, 12/6/2026). Fix: ~20-30
+    groups. What a grouped difference leaves out is the re-gridding far from
+    a control point (the uniform grid shifts by the length change, < 1 cm),
+    which only moves where the lap is sampled (quadrature noise)."""
+
+    def __init__(self, car, cor, topo, B, M, lam, log):
+        self.car, self.cor, self.topo, self.B, self.M, self.lam = car, cor, topo, B, M, lam
+        self.c = _rows_s(cor)
+        self.Bc = B.tocsc()
+        self.lo_r, self.hi_r = _row_bounds(cor)
+        self.rx, self.rz = _right_vectors(cor, self.c)
+        self.best = (math.inf, None, math.inf)              # (f, p, T)
+        self.nfev = 0
+        self.log = log
+        self.loose = 0.0
+        self._groups()
+
+    def _groups(self):
+        N, K = int(self.cor["rows"]), self.B.shape[1]
+        pad = int(math.ceil(GEOM_REACH_M / float(self.cor["row_step_m"])))
+        self.window = []                                    # padded row mask per control
+        for j in range(K):
+            r = self.Bc.indices[self.Bc.indptr[j]:self.Bc.indptr[j + 1]]
+            m = np.zeros(N, bool)
+            m[r] = True
+            # dilate circularly by pad rows
+            idx = np.flatnonzero(m)
+            ext = (idx[:, None] + np.arange(-pad, pad + 1)[None, :]) % N
+            mm = np.zeros(N, bool)
+            mm[ext.ravel()] = True
+            self.window.append(mm)
+        groups, used = [], []
+        for j in range(K):                                  # greedy, in control order: deterministic
+            for g, u in zip(groups, used):
+                if not (u & self.window[j]).any():
+                    g.append(j)
+                    u |= self.window[j]
+                    break
+            else:
+                groups.append([j])
+                used.append(self.window[j].copy())
+        self.groups = groups
+        # owner row -> control, per group
+        self.owner = []
+        for g in groups:
+            o = np.full(N, -1, int)
+            for j in g:
+                o[self.window[j]] = j
+            self.owner.append(o)
+
+    def n_of(self, p):
+        return np.minimum(np.maximum(self.B @ p, self.lo_r), self.hi_r)
+
+    def geometry(self, n):
+        return _line_fixed(self.cor, self.topo, self.c, n, self.M)
+
+    def value(self, p) -> tuple[float, float, dict, dict] | None:
+        n = self.n_of(np.asarray(p, float))
+        ln = self.geometry(n)
+        try:
+            sol = SV.solve(self.car, ln, MODE, clamp=False)
+        except ValueError:                                  # §11 R5 on a wild trial line
+            return None
+        T = float(sol["time"])
+        return T + self.lam * _smooth_term(ln), T, ln, sol
+
+    def __call__(self, p):
+        p = np.asarray(p, float)
+        out = self.value(p)
+        if out is None:
+            return 1e6, np.zeros_like(p)
+        f, T, ln, sol = out
+        self.nfev += 1
+        if f < self.best[0]:
+            self.best = (f, p.copy(), T)
+        adj = _adjoint(self.car, ln, sol)
+        self.loose = max(self.loose, adj["loose_share"])
+        return f, self.gradient(p, ln, adj)
+
+    def gradient(self, p, ln, adj):
+        n = self.n_of(p)
+        N, K, M = len(n), len(p), len(ln["ks"])
+        step = float(self.cor["row_step_m"])
+        grow = np.clip((np.asarray(ln["lap_dist"]) / step).astype(int), 0, N - 1)   # grid point -> row
+        keys = ("ks", "kv", "gy0", "gz0", "grade")
+        grad = np.zeros(K)
+        for g, own in zip(self.groups, self.owner):
+            dn = np.zeros(N)
+            for j in g:
+                col = self.Bc.indices[self.Bc.indptr[j]:self.Bc.indptr[j + 1]]
+                dn[col] += self.Bc.data[self.Bc.indptr[j]:self.Bc.indptr[j + 1]]
+            lp = self.geometry(n + FD_N_M * dn)
+            lm = self.geometry(n - FD_N_M * dn)
+            per = np.zeros(M)
+            for k in keys:
+                per += np.asarray(adj[k]) * (np.asarray(lp[k]) - np.asarray(lm[k]))
+            if self.lam:
+                kp, km = np.asarray(lp["kappa_h"]), np.asarray(lm["kappa_h"])
+                ep = (np.roll(kp, -1) - kp) ** 2
+                em = (np.roll(km, -1) - km) ** 2
+                per += self.lam * (ep - em) / ln["ds"]
+            o = own[grow]
+            m = o >= 0
+            grad += np.bincount(o[m], weights=per[m], minlength=K)
+        grad /= 2 * FD_N_M
+        # the path length part, exact: ds = length / M
+        dL = _dlength_dn(self.cor, self.c, n, self.rx, self.rz)
+        d_ds = adj["ds"] - (self.lam * _smooth_term(ln) / ln["ds"] if self.lam else 0.0)
+        grad += d_ds * (self.Bc.T @ dL) / M
+        return grad
+
+
+def _descend(obj: _Objective, p0, lo, hi, deadline: float, name: str, hist: list, t0: float,
+             max_iter: int | None = None, stopped: dict | None = None):
+    """L-BFGS-B from p0, restarted after an early stop while it still gains.
+    Stops at the deadline (wall clock) or after max_iter iterations in all."""
+    bounds = list(zip(lo, hi))
+    p = np.clip(p0, lo, hi)
+    last = math.inf
+    it_total = [0]
+    stop = {"why": None}
+
+    def cb(xk):
+        it_total[0] += 1
+        hist.append({"start": name, "iter": it_total[0], "time_s": round(obj.best[2], 5),
+                     "f": round(obj.best[0], 6), "elapsed_s": round(_time.perf_counter() - t0, 2)})
+        if it_total[0] % 10 == 0:
+            obj.log(f"[optimal-line] {name}: iter {it_total[0]}  T {obj.best[2]:.4f} s  "
+                    f"({_time.perf_counter() - t0:.0f} s)")
+        if _time.perf_counter() > deadline:
+            stop["why"] = "budget"
+            raise StopIteration
+        if max_iter is not None and it_total[0] >= max_iter:
+            stop["why"] = "max_iter"
+            raise StopIteration
+
+    for k in range(LBFGS_RESTARTS + 1):
+        try:
+            res = minimize(obj, p, jac=True, method="L-BFGS-B", bounds=bounds, callback=cb,
+                           options=dict(maxiter=LBFGS_MAXITER, maxcor=20, ftol=1e-12, gtol=1e-7))
+            msg = str(res.message)
+        except StopIteration:                       # older scipy re-raises it
+            msg = "stopped"
+        msg = stop["why"] or msg
+        f_best, p_best = obj.best[0], obj.best[1]
+        obj.log(f"[optimal-line] {name}: descent {k + 1} stopped ({msg}); f {f_best:.4f}")
+        if stopped is not None:
+            stopped[name] = stop["why"] or "converged"
+        if stop["why"] or last - f_best < MIN_GAIN_S:
+            break
+        last = f_best
+        p = p_best.copy()
+    return obj.best
+
+
+def optimise(car, cor: dict, topo: dict | None, starts: dict, budget_s: float = 900.0,
+             log=print, max_iter: int | None = None) -> dict:
+    """Minimum lap time from each start (§5.3, R4). `starts`: {name: n per
+    corridor row} (A = min_curvature, B = the driven line, extra starts from
+    laps that beat the line; each clipped to the bounds first). Returns
+    {n, time_s, start, history, starts: {name: time_s of the best line from
+     that start}, start_raw: {name: time_s of the clipped start itself},
+     lambda, smooth_penalty_s (lambda * the term on the calibration start,
+     B when given), controls: {name: count}, loose_share, elapsed_s, stopped}.
+    time_s is lap_time() of n; n is the best of every optimum AND every
+    clipped start, so time_s <= every start's own time (V-T1).
+    budget_s is shared by the starts still to run (wall clock); max_iter caps
+    the L-BFGS-B iterations per start. Deterministic when every start stops
+    by convergence or max_iter, not by the budget (`stopped` says which)."""
+    t0 = _time.perf_counter()
+    if not starts:
+        raise ValueError("optimise needs at least one start")
+    cor, topo = _arrays(cor), _arrays(topo)
+    names = list(starts)
+    raw = {k: clip_to_bounds(cor, starts[k])[0] for k in names}
+    c = _rows_s(cor)
+    # the grid size and the smoothness weight come from the calibration start
+    cal = "B" if "B" in raw else names[0]
+    M = max(int(round(_path_length(cor, c, raw[cal]) / SV.DS)), 8)
+    S0 = _smooth_term(_line_fixed(cor, topo, c, raw[cal], M))
+    lam = SMOOTH_TARGET_S / S0 if S0 > 0 else 0.0
+    log(f"[optimal-line] {len(names)} start(s), {cor['rows']} rows, grid {M}, "
+        f"lambda {lam:.4g} (penalty {SMOOTH_TARGET_S} s on start {cal})")
+
+    cands = []                     # (time_s, name, n)
+    hist: list = []
+    stopped: dict = {}             # start -> why its descent ended
+    out_starts, raw_times, ctrls = {}, {}, {}
+    loose = 0.0
+    for k, name in enumerate(names):
+        n0 = raw[name]
+        T_raw = lap_time(car, cor, topo, n0)
+        raw_times[name] = T_raw
+        cands.append((T_raw, name, n0))
+        knots = _knots(cor, n0)
+        B = _basis(cor, knots)
+        lo, hi = _ctrl_bounds(cor, B)
+        p0 = lsq_linear(B, n0, bounds=(lo, hi + 1e-12), method="trf", lsq_solver="lsmr",
+                        tol=1e-10).x
+        p0 = np.clip(p0, lo, hi)
+        ctrls[name] = len(knots)
+        obj = _Objective(car, cor, topo, B, M, lam, log)
+        left = budget_s - (_time.perf_counter() - t0)
+        deadline = _time.perf_counter() + max(left, 0.0) / (len(names) - k)
+        hist.append({"start": name, "iter": 0, "time_s": round(T_raw, 5), "f": None,
+                     "elapsed_s": round(_time.perf_counter() - t0, 2)})
+        log(f"[optimal-line] start {name}: T {T_raw:.4f} s, {len(knots)} control points")
+        _f, p_best, _T = _descend(obj, p0, lo, hi, deadline, name, hist, t0, max_iter, stopped)
+        loose = max(loose, obj.loose)
+        out_starts[name] = T_raw
+        if p_best is not None:
+            n_opt = obj.n_of(p_best)
+            T_opt = lap_time(car, cor, topo, n_opt)
+            cands.append((T_opt, name, n_opt))
+            out_starts[name] = min(T_raw, T_opt)
+        log(f"[optimal-line] start {name}: {T_raw:.4f} -> {out_starts[name]:.4f} s "
+            f"({obj.nfev} solves, {_time.perf_counter() - t0:.0f} s)")
+    # deterministic choice: lowest time, then the start order
+    order = {nm: i for i, nm in enumerate(names)}
+    T_best, name_best, n_best = min(cands, key=lambda x: (x[0], order[x[1]]))
+    n_best, _ = clip_to_bounds(cor, n_best)
+    return dict(n=n_best, time_s=float(T_best), start=name_best, history=hist, starts=out_starts,
+                start_raw=raw_times, **{"lambda": lam}, smooth_penalty_s=lam * S0, controls=ctrls,
+                loose_share=loose, elapsed_s=round(_time.perf_counter() - t0, 2), stopped=stopped)
