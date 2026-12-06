@@ -51,6 +51,7 @@ MIN_FILE_EDGE_SAMPLES = 2        # a file's median of a row/side needs this many
 KERB_ALLOW_M = 0.8               # spec §3.3
 KERB_KIND = 5
 KERB_SEARCH_M = 2.0              # kerb paint up to this far outside the edge
+KERB_INSIDE_M = 0.5              # ... and from this far inside it (one paint cell)
 TRACK_SURFACES = (0, 1, 5, 6)    # dry, wet, kerb, special (R3); 2/3/4 grass/dirt/gravel
 DRIVEN_PCT_NO_SURFACE = 98.0     # R3: files without Surface Type
 MIN_SIGN_RATIO = 2.0             # spec §3.1: refuse below
@@ -281,10 +282,17 @@ def _heading_at(centres, heading, L, s):
 
 def _kerb_lookup(paint_layout: dict | None):
     """has_kerb(s_row, w, side): topography paint kind 5 on that side (side +1
-    right, -1 left) with its cell from w - half a cell to w + KERB_SEARCH_M,
-    in the paint row under s_row or its neighbours (controller ruling 12/4).
-    WHY from w - half a cell: kerbs straddle the edge, and the cell whose
-    centre is the edge itself is half outside it."""
+    right, -1 left) in a cell reaching from KERB_INSIDE_M inside the edge to
+    KERB_SEARCH_M outside it (cell extent [lat - cell/2, lat + cell/2]
+    overlapping [w - KERB_INSIDE_M, w + KERB_SEARCH_M]), in the paint row
+    under s_row or its neighbours (controller ruling 12/4).
+    WHY a reach inside the edge: kerbs straddle the edge, and the topography
+    paints only the cells a wheel touched, which near the edge are mostly the
+    kerb's inner part. PREVIOUSLY the cell CENTRE had to lie within half a
+    cell inside the edge: on the synthetic ring with 5 Hz scoring hold the
+    kerb (which starts at lat 5.5, edge 6.0) was painted in the 5.5 cell over
+    half its length and the allowance vanished there. Fix: overlap test with
+    KERB_INSIDE_M = one paint cell."""
     if not paint_layout or not paint_layout.get("paint"):
         return lambda s, w, side: False
     Lp = float(paint_layout["length_m"])
@@ -300,7 +308,8 @@ def _kerb_lookup(paint_layout: dict | None):
         pr = min(int(math.fmod(s, Lp) // step), rows_p - 1)
         for q in (pr - 1, pr, pr + 1):
             for lat in table.get(q % rows_p, ()):
-                if w - cell / 2 <= side * lat <= w + KERB_SEARCH_M:
+                if (side * lat + cell / 2 >= w - KERB_INSIDE_M
+                        and side * lat - cell / 2 <= w + KERB_SEARCH_M):
                     return True
         return False
     return has_kerb
@@ -554,7 +563,16 @@ def load_corridor(track_name: str, lap_length_m: float | None) -> dict | None:
         return None
     hit = _CACHE.get(str(p))
     if hit is None or hit[0] != mtime:
-        hit = (mtime, json.loads(p.read_text(encoding="utf-8")))
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as e:
+            # WHY None, not an exception: a damaged reference file must not
+            # break /trackmap or the analysis; the line is simply unavailable
+            print(f"[corridor] {p.name}: unreadable ({type(e).__name__}: {e})")
+            return None
+        if not isinstance(data, dict):
+            return None
+        hit = (mtime, data)
         _CACHE[str(p)] = hit
     c = hit[1]
     if lap_length_m:

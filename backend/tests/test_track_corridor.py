@@ -25,11 +25,37 @@ def _row_s(lay):
     return tt._row_centres(lay["length_m"], lay["rows"], lay["row_step_m"])
 
 
-@pytest.fixture(scope="module")
-def three(tmp_path_factory):
+@pytest.fixture(scope="module", params=[False, True], ids=["plain", "scoring_hold"])
+def three(request, tmp_path_factory):
+    """The three-lap ring; also with scoring_hold (Lap Dist / Path Lateral /
+    Track Edge written twice per 5 Hz value, as in real HF1 files)."""
     path = write_hilly_session(tmp_path_factory.mktemp("corr") / "ring.duckdb",
-                               lap_offsets=(0.0, 1.5, -1.5))
+                               lap_offsets=(0.0, 1.5, -1.5), scoring_hold=request.param)
     return path, _layout(path)
+
+
+@pytest.fixture(scope="module")
+def plain_group(tmp_path_factory):
+    """Collected samples of the plain three-lap ring, for tests that edit
+    samples before build_layout_corridor."""
+    path = write_hilly_session(tmp_path_factory.mktemp("corrg") / "ring.duckdb",
+                               lap_offsets=(0.0, 1.5, -1.5))
+    groups = tc._collect([path], {})
+    assert len(groups) == 1 and all(groups[0]["qualifying"])
+    return groups[0]
+
+
+def _edit_te(group, keep_te):
+    """Copies of the group's samples with te_abs set NaN where keep_te(sample
+    dict) returns False (a boolean array per sample set)."""
+    out = []
+    for sm in group["samples"]:
+        sm = dict(sm)
+        te = np.asarray(sm["te_abs"], float).copy()
+        te[~keep_te(sm)] = np.nan
+        sm["te_abs"] = te
+        out.append(sm)
+    return out
 
 
 def test_centre_recovered(three):
@@ -138,32 +164,158 @@ def test_bounds_and_world_periodic(three):
     assert br == pytest.approx(TRACK_EDGE_M, abs=0.05)
 
 
-def test_driven_side_ignores_offtrack(three, tmp_path):
-    """Lap 0 (offset 0) reads lat 9 with its right wheels on grass on the
-    first straight (s 300-340, world x = s, z = 0): an off, not track."""
-    path, lay = three
-    off = tmp_path / "off.duckdb"
-    shutil.copy(path, off)
-    con = duckdb.connect(str(off))
+def _lat9_copy(src, dst, grass: bool):
+    """Lap 0 (offset 0) of a copy reads lat 9 on the first straight (s 300-340,
+    world x = s, z = 0); with grass=True its right wheels read grass there."""
+    shutil.copy(src, dst)
+    con = duckdb.connect(str(dst))
     try:
         n_slow = con.execute('SELECT count(*) FROM "Lap Dist"').fetchone()[0]
-        lap0_slow = n_slow // 3
-        con.execute('UPDATE "Path Lateral" SET value = 9.0 WHERE rowid IN '
+        # WHY not a constant 9.0: telemetry.held_rows treats a constant run
+        # of Path Lateral while moving as held repeats and interpolates over
+        # it, so the excursion would shrink to one row. 9.00-9.09 m instead.
+        con.execute('UPDATE "Path Lateral" SET value = 9.0 + 0.001 * (rowid % 97) WHERE rowid IN '
                     '(SELECT rowid FROM "Lap Dist" WHERE value BETWEEN 300 AND 340 '
-                    f'AND rowid < {lap0_slow})')
-        n_fast = con.execute('SELECT count(*) FROM "Pos X"').fetchone()[0]
-        # grass wider than the lat excursion: the interpolated ramp in and
-        # out of lat 9 is off track too
-        con.execute('UPDATE "Surface Type" SET value2 = 2, value4 = 2 WHERE rowid IN '
-                    '(SELECT rowid FROM "Pos X" WHERE value BETWEEN 285 AND 355 '
-                    f'AND rowid < {n_fast // 3})')
+                    f'AND rowid < {n_slow // 3})')
+        if grass:
+            n_fast = con.execute('SELECT count(*) FROM "Pos X"').fetchone()[0]
+            # grass wider than the lat excursion: the interpolated ramp in and
+            # out of lat 9 is off track too
+            con.execute('UPDATE "Surface Type" SET value2 = 2, value4 = 2 WHERE rowid IN '
+                        '(SELECT rowid FROM "Pos X" WHERE value BETWEEN 285 AND 355 '
+                        f'AND rowid < {n_fast // 3})')
     finally:
         con.close()
-    lay_off = _layout(off)
+    return dst
+
+
+def test_driven_side_ignores_offtrack(three, tmp_path):
+    """An off (right wheels on grass at lat 9) does not widen b_right."""
+    path, _ = three
+    lay_off = _layout(_lat9_copy(path, tmp_path / "off.duckdb", grass=True))
     s = _row_s(lay_off)
     zone = (s >= 300) & (s <= 340)
     b = np.asarray(lay_off["b_right"], float)
     assert np.all(b[zone] <= TRACK_EDGE_M + 0.05), b[zone].max()
+    # only lap 1 (offset 1.5) is left on the right there
+    dr = np.asarray(lay_off["driven_right"], float)
+    assert np.all(dr[zone] <= 1.5 + 0.05), dr[zone].max()
+
+
+def test_driven_side_control_on_track(three, tmp_path):
+    """Negative control: the same lat-9 edit with the wheels on track widens
+    b_right to ~9, so the edit above provably lands in the zone."""
+    path, _ = three
+    lay_on = _layout(_lat9_copy(path, tmp_path / "on.duckdb", grass=False))
+    s = _row_s(lay_on)
+    zone = (s >= 302) & (s <= 338)
+    b = np.asarray(lay_on["b_right"], float)
+    dr = np.asarray(lay_on["driven_right"], float)
+    assert np.all(b[zone] >= 8.9), b[zone].min()
+    assert np.all(dr[zone] >= 8.9), dr[zone].min()
+    assert np.asarray(lay_on["src_right"])[zone].tolist() == [2] * int(zone.sum())
+
+
+def test_kerb_left_side(three):
+    """Kerb paint mirrored to the left (negative lat): b_left = w + 0.8 there,
+    the right side keeps 6.0."""
+    path, _ = three
+    topo = tt.build_topography([path], "synthetic", "Synthetic")
+    paint = dict(tt.pick_layout(topo, None))
+    assert any(int(k) == tc.KERB_KIND for _, _, k in paint["paint"])
+    paint["paint"] = [[r, -c, k] for r, c, k in paint["paint"]]
+    g = tc._collect([path], {})[0]
+    lay = tc.build_layout_corridor(g["samples"], g["qualifying"], g["survey"],
+                                   g["length_m"], paint)
+    s = _row_s(lay)
+    on_kerb = (s >= 600) & (s <= 640)
+    bl, sl = np.asarray(lay["b_left"], float), np.asarray(lay["src_left"])
+    assert np.allclose(bl[on_kerb], TRACK_EDGE_M + tc.KERB_ALLOW_M, atol=0.05)
+    assert np.all(sl[on_kerb] == 3)
+    away = (s < 560) | (s > 690)
+    assert np.allclose(bl[away & (sl >= 2)], TRACK_EDGE_M, atol=0.05)
+    br, sr = np.asarray(lay["b_right"], float), np.asarray(lay["src_right"])
+    assert not np.any(sr == 3)
+    # right side: the edge, or lap 1's own kerb run (lat 5.0) where it is wider
+    assert np.all(br[sr >= 2] <= TRACK_EDGE_M + 0.05)
+
+
+def test_unstable_rows_take_smaller_file_median(tmp_path):
+    """Two files of the same ring; the second reads Track Edge 7.0 (not 6.0)
+    on s 200-260: those rows are unstable and take the smaller median."""
+    a = write_hilly_session(tmp_path / "a.duckdb", lap_offsets=(0.0, 1.5, -1.5))
+    b = tmp_path / "b.duckdb"
+    shutil.copy(a, b)
+    con = duckdb.connect(str(b))
+    try:
+        con.execute('UPDATE "Track Edge" SET value = sign(value) * 7.0 WHERE rowid IN '
+                    '(SELECT rowid FROM "Lap Dist" WHERE value BETWEEN 200 AND 260)')
+    finally:
+        con.close()
+    c = tc.build_corridor([a, b], "synthetic-corridor-test", "Synthetic", {})
+    assert c is not None and len(c["layouts"]) == 1
+    lay = c["layouts"][0]
+    assert lay["sources"]["files"] == 2
+    s = _row_s(lay)
+    inner = (s >= 206) & (s <= 254)       # away from the interpolated ends
+    outer = (s < 190) | (s > 270)
+    unst = np.asarray(lay["unstable"])
+    for side in ("left", "right"):
+        w = np.asarray(lay[f"w_{side}"], float)
+        u = np.asarray(lay[f"unstable_{side}"])
+        assert np.all(u[inner]), side
+        assert np.allclose(w[inner], TRACK_EDGE_M, atol=0.05), side
+        assert not np.any(u[outer]), side
+    assert np.all(unst[inner]) and not np.any(unst[outer])
+    # the pooled median there would be 6.5 (half the samples read 7.0)
+    assert np.allclose(np.asarray(lay["b_right"], float)[inner], TRACK_EDGE_M, atol=0.05)
+
+
+def test_min_edge_samples_gate(plain_group):
+    """Row s 100-102: the left side has exactly 5 edge samples per row (one
+    lap at -1.5, 100 Hz at 40 m/s). Keeping 4 makes the edge unknown there
+    (driven only: b = 1.5, src 1); keeping 5 keeps it known."""
+    g = plain_group
+    L = g["length_m"]
+
+    def build(n_keep):
+        def keep(sm):
+            m = np.ones(len(sm["s"]), bool)
+            left_row = np.flatnonzero((sm["s"] >= 100.0) & (sm["s"] < 102.0) & (sm["lat"] < 0))
+            m[left_row[n_keep:]] = False
+            return m
+        return tc.build_layout_corridor(_edit_te(g, keep), g["qualifying"], g["survey"], L, None)
+
+    r = 50                                         # the row of s 100-102
+    lay5 = build(5)
+    assert lay5["n"][r] >= 15
+    assert lay5["src_left"][r] == 2 and lay5["w_left"][r] == pytest.approx(TRACK_EDGE_M, abs=0.05)
+    lay4 = build(4)
+    assert lay4["w_left"][r] is None
+    assert lay4["src_left"][r] == 1
+    assert lay4["b_left"][r] == pytest.approx(1.5, abs=0.05)
+    assert lay4["driven_left"][r] == pytest.approx(1.5, abs=0.05)
+    # the right side of that row and the neighbouring rows are unaffected
+    assert lay4["src_right"][r] == 2
+    assert lay4["src_left"][r - 1] == 2 and lay4["src_left"][r + 1] == 2
+
+
+def test_unknown_edge_uses_driven_extent(plain_group):
+    """No Track Edge at all on s 100-140: both sides fall back to what was
+    driven (src 1): right 1.5 (lap 1), left 1.5 (lap 2)."""
+    g = plain_group
+    samples = _edit_te(g, lambda sm: ~((sm["s"] >= 100.0) & (sm["s"] < 140.0)))
+    lay = tc.build_layout_corridor(samples, g["qualifying"], g["survey"], g["length_m"], None)
+    s = _row_s(lay)
+    zone = (s > 100) & (s < 140)
+    for side in ("left", "right"):
+        src = np.asarray(lay[f"src_{side}"])
+        assert np.all(src[zone] == 1), side
+        assert all(v is None for v, z in zip(lay[f"w_{side}"], zone) if z), side
+        assert np.allclose(np.asarray(lay[f"b_{side}"], float)[zone], 1.5, atol=0.05), side
+        # (rows right after the line are left out: the lap blends there)
+        assert np.all(src[((s > 10) & (s < 90)) | ((s > 150) & (s < 500))] == 2), side
+    assert lay["coverage"]["none"] >= 20 / lay["rows"] - 1e-9
 
 
 def test_save_load_roundtrip(three, tmp_path, monkeypatch):
@@ -178,6 +330,15 @@ def test_save_load_roundtrip(three, tmp_path, monkeypatch):
     assert lay is not None and lay["rows"] == c["layouts"][0]["rows"]
     assert tc.load_corridor("Synthetic Hill Ring", 2000.0) is None
     assert tc.load_corridor("Synthetic Hill Ring", None) is not None
+
+
+def test_load_corridor_corrupt_json(tmp_path, monkeypatch):
+    import app.track_reference as tr
+    monkeypatch.setattr(tr, "_reference_dir", lambda: tmp_path)
+    monkeypatch.setattr(tc, "slug_for_track", lambda name: "broken-track")
+    (tmp_path / "broken-track.corridor.json").write_text("{not json", encoding="utf-8")
+    assert tc.load_corridor("Broken Track", 1200.0) is None
+    assert tc.load_corridor("Broken Track", None) is None
 
 
 def test_refuse_without_lateral_variety(tmp_path):
@@ -197,11 +358,10 @@ def test_survey_laps_not_driven(tmp_path):
     lay_sv = _layout(path, {path.name: {2}})
     assert lay_sv["sources"]["survey_files"] == 1
     assert lay_all["sources"]["survey_files"] == 0
-    # straight rows away from the lap blends
+    # straight rows away from the lap blends. The edge (6.0) dominates b there
+    # either way, so the driven extent is checked on driven_right: 2.0 with
+    # every lap, 1.0 once the lap at 2.0 is a survey lap.
     s = _row_s(lay_sv)
     mid = (s > 100) & (s < 300)
-    # edges known on both sides; driven right bound would be 2.0 / 1.0 but the
-    # edge (6.0) dominates either way: check the driven part via unknown-edge
-    # logic instead -> compare internal driven arrays
     assert np.allclose(np.asarray(lay_all["driven_right"])[mid], 2.0, atol=0.05)
     assert np.allclose(np.asarray(lay_sv["driven_right"])[mid], 1.0, atol=0.05)
