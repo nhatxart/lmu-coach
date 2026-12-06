@@ -456,9 +456,19 @@ def _corridor_length(lap) -> float | None:
     return float(ld[i]) + tail
 
 
-def _centre_rows(cx, cz, row, N, ds=None, ux=None, uz=None):
+def _centre_rows(cx, cz, row, N, ds=None, ux=None, uz=None, lap_id=None):
     """Row medians, rows without samples filled periodically, smoothed along
     s (Gaussian, SMOOTH_ROWS, wrap), heading from the smoothed polyline.
+
+    lap_id (one per sample): one vote per lap and row - the median of each
+    lap's samples in the row first, then the median of those.
+    PREVIOUSLY every sample was a vote. On Sarthe (12/6/2026) a lap that went
+    off at s ~12.2 km stood almost still on a few Lap Dist values: 80+ of its
+    samples in row 6100 against ~40 from all other laps together, so the row
+    median WAS that lap, the centre path tied a knot (rows 1.6, 1.3, 0.4 m
+    apart) and the V-G curvature there read 274 g. The pass-1 outlier test
+    could not catch it (pass 1 was built from the same piled-up samples).
+    Fix: a lap's weight in a row no longer grows with the time it spent there.
 
     ds, (ux, uz): each sample's distance to its row's centre s and its unit
     travel direction; the sample is slid along it onto the row centre first.
@@ -470,12 +480,27 @@ def _centre_rows(cx, cz, row, N, ds=None, ux=None, uz=None):
     move each sample by ds along travel before the median."""
     if ds is not None:
         cx, cz = cx + ds * ux, cz + ds * uz
-    order, starts = _row_slices(row, N)
     mx, mz = np.full(N, np.nan), np.full(N, np.nan)
-    for r in range(N):
-        idx = order[starts[r]:starts[r + 1]]
-        if len(idx):
-            mx[r], mz[r] = np.median(cx[idx]), np.median(cz[idx])
+    if lap_id is None:
+        order, starts = _row_slices(row, N)
+        for r in range(N):
+            idx = order[starts[r]:starts[r + 1]]
+            if len(idx):
+                mx[r], mz[r] = np.median(cx[idx]), np.median(cz[idx])
+    else:
+        lap_id = np.asarray(lap_id)
+        order = np.lexsort((lap_id, row))           # by row, then lap
+        rs, ls = row[order], lap_id[order]
+        starts = np.searchsorted(rs, np.arange(N + 1))
+        for r in range(N):
+            a, b = starts[r], starts[r + 1]
+            if a == b:
+                continue
+            idx = order[a:b]
+            cut = np.flatnonzero(np.diff(ls[a:b])) + 1
+            px = [np.median(g) for g in np.split(cx[idx], cut)]
+            pz = [np.median(g) for g in np.split(cz[idx], cut)]
+            mx[r], mz[r] = np.median(px), np.median(pz)
     x, z = _smooth_wrap(_periodic_fill(mx, N)), _smooth_wrap(_periodic_fill(mz, N))
     dx, dz = np.roll(x, -1) - np.roll(x, 1), np.roll(z, -1) - np.roll(z, 1)
     return x, z, np.arctan2(dz, dx), np.bincount(row, minlength=N)
@@ -553,6 +578,7 @@ def build_layout_corridor(samples: list[dict], qualifying: list[bool], survey: l
     driven = rep([bool(q) and not bool(v) for q, v in zip(qualifying, survey)]).astype(bool)
     has_surf = rep([bool(sm.get("has_surface", False)) for sm in samples]).astype(bool)
     row = _rows_of(s, L, N)
+    lap_id = rep(np.arange(len(samples))).astype(int)
 
     # Centre: pass 1 with the per-sample velocity normal (spec §3.1); pass 2
     # with the normal of the pass-1 centre path at the sample's s.
@@ -564,7 +590,7 @@ def build_layout_corridor(samples: list[dict], qualifying: list[bool], survey: l
     # (rx, rz) = (vz, -vx)/|v| unsigned, so (-rz, rx) is the travel direction
     ds = centres[row] - np.mod(s, L)
     cx, cz = x - sign * lat * rx, z - sign * lat * rz
-    cxr, czr, head, count = _centre_rows(cx, cz, row, N, ds, -rz, rx)
+    cxr, czr, head, count = _centre_rows(cx, cz, row, N, ds, -rz, rx, lap_id)
     hx, hz = _heading_at(centres, head, L, s)
     cx, cz = x - lat * sign * hz, z + lat * sign * hx
     # PREVIOUSLY every sample went into the row medians. On Sarthe (12/6/2026)
@@ -583,7 +609,8 @@ def build_layout_corridor(samples: list[dict], qualifying: list[bool], survey: l
     if inl.sum() < 0.5 * len(inl):
         inl[:] = True                 # a broken pass 1, not outliers: keep all
     cnt_all = np.bincount(row, minlength=N)
-    cxr, czr, head, _ = _centre_rows(cx[inl], cz[inl], row[inl], N, ds[inl], hx[inl], hz[inl])
+    cxr, czr, head, _ = _centre_rows(cx[inl], cz[inl], row[inl], N, ds[inl], hx[inl], hz[inl],
+                                     lap_id[inl])
     count = cnt_all
 
     has_kerb = _kerb_lookup(paint_layout)

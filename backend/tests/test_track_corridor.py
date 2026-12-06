@@ -382,3 +382,19 @@ def test_corridor_length_line_between_rows(tmp_path, cross):
         assert tc._corridor_length(lap) == pytest.approx(1200.0, abs=1.5), lap.lap_number
     lay = _layout(path)
     assert lay["length_m"] == pytest.approx(1200.0, abs=1.5)
+
+def test_centre_one_vote_per_lap():
+    """A lap that stood still on a few Lap Dist values (an off, a spin) must
+    not own the row: PREVIOUSLY its 80+ samples outvoted the ~40 of all other
+    laps together (Sarthe s ~12.2 km, 12/6/2026) and the centre path tied a
+    knot. Rows 0..9; three laps at z = 0 with 5 samples per row, one lap with
+    100 samples in row 5 at z = 8."""
+    N = 10
+    row = np.concatenate([np.repeat(np.arange(N), 5)] * 3 + [np.full(100, 5)])
+    lap = np.concatenate([np.full(5 * N, i) for i in range(3)] + [np.full(100, 3)])
+    cx = row * 2.0 + 1.0
+    cz = np.where(lap == 3, 8.0, 0.0)
+    _, z_old, _, _ = tc._centre_rows(cx, cz, row, N)
+    _, z_new, _, _ = tc._centre_rows(cx, cz, row, N, lap_id=lap)
+    assert z_old[5] > 1.0                     # the old per-sample median: pulled away
+    assert np.allclose(z_new, 0.0, atol=1e-9)

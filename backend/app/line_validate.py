@@ -28,7 +28,7 @@ VG_LAT_RMS_MAX = 0.10
 VG_BIAS_MAX = 0.02
 VG_VERT_RMS_MAX = 0.10
 VG_MIN_SPEED_MS = 20.0
-LAT_SMOOTH_S = 0.5           # the lap's own lat before it becomes the line n (§4)
+LAT_SMOOTH_S = 0.2           # the lap's own lat before it becomes the line n (§4)
 GY_SMOOTH_S = 0.3            # line_of: ks from gy over 15 samples at 50 Hz
 GZ_SMOOTH_S = 0.5            # line_of: kv from gz over 25 samples
 # WHY exclude the start/finish: a lap's lat at its start and at its end
