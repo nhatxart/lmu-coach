@@ -142,7 +142,9 @@ A line is n(s) on the corridor rows (car centre, + = right), with `-b_left <= n 
   mapped back to Lap Dist for the UI.
 
 Validation V-G (geometry, the gate for everything after it). For every qualifying lap of every
-file of the track: n = that lap's own lat (smoothed 0.5 s), its own speed; predicted gy and gz
+file of the track: n = that lap's 100 Hz positions projected onto the corridor (smoothed 0.1 s;
+the Path Lateral form, 0.2 s, reported beside it: the 5 Hz signal loses the line's curvature,
+see R6), its own speed; predicted gy and gz
 vs the recorded `G Force Lat` / `G Force Vert` (smoothed 0.3 s / 0.5 s like `line_of`). Limits
 [Opus]: lateral RMS <= 0.10 g and |bias| <= 0.02 g per lap at v > 20 m/s; vertical RMS <= 0.10 g;
 and on the 10 % of rows with the largest |bank|, the lateral RMS with banking must be lower than
@@ -277,6 +279,19 @@ the file; a remaining violation is a failure to investigate, not a tolerance to 
 R5 `corner_limit` with offsets: with constant per-point `gy0`, |gy| first falls then rises with v;
 feasibility at the low end still holds while |gy0| < the grip, so the bisection stays valid. Add
 an assertion (a point infeasible at 6 m/s while feasible above it is an error).
+
+R6 V-G's n (12/6/2026, Task 5; replaces "n = that lap's own lat (smoothed 0.5 s)" of §4). n = the
+lap's 100 Hz positions projected onto the corridor (`track_corridor.project_on_corridor`, smoothed
+0.1 s); the same score with n = its Path Lateral (smoothed 0.2 s, one 5 Hz update period) is
+reported beside it. Reason, measured: the 0.5 s smoothing alone cost 0.12-0.14 g lateral RMS
+(COTA, Road Atlanta); the trajectory's own curvature vs G Force Lat scores 0.025-0.066 g and the
+corridor with the projected n the same, while with Path Lateral as n COTA 32/39, Daytona 4/5 and
+Road Atlanta 28/51 laps pass (0.100-0.127 g): the 5 Hz Path Lateral loses the line's curvature
+between updates (retiming, cubic interpolation, median lags and a smoother centre path were
+tried). Caveat: with projected n the corridor centre's own wiggles fold into n, so V-G does not
+test the centre's smoothness by itself (2-3 rows more centre smoothing changed the Path Lateral
+form by at most 3 %). Limits unchanged. Slides (mean |rear slip| > 10 deg, +-0.5 s) and files on
+the first v4 recorder's 5 Hz clock are not scored and are counted.
 
 ## 12. Left to the builder
 Exact smoothing constants within the stated intents, the control-point layout, the gradient
