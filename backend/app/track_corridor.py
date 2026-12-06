@@ -61,6 +61,7 @@ SMOOTH_ROWS = 2.0                # Gaussian sigma along s, rows
 VEL_SMOOTH_S = 0.1               # velocity smoothing for the per-sample normal
 TE_CROSS_WINDOW_S = 0.1          # one 10 Hz step either side of a Track Edge sign flip
 RETIME_MIN_SPEED_MS = 10.0       # below this the position says little about the time
+WINDOW_SHIFT_UPDATES = 12        # +-12 scoring updates (~5 s) for the local lag (retime_lap)
 # A sample whose centre point lies this far across the pass-1 centre path is
 # left out of the pass-2 centre (an off, a spin: see build_layout_corridor).
 CENTRE_OUTLIER_CROSS_M = 1.5
@@ -263,10 +264,23 @@ def update_lags(lap, upd: dict, layout: dict, lateral_sign: int) -> dict | None:
     return {"k": k, "lam": lam, "w": hi[k] - upd["lo"][k], "L": L}
 
 
+def _rolling_median(a: np.ndarray, ok: np.ndarray, half: int) -> np.ndarray:
+    """Median of a[ok] over the updates i-half..i+half (the lap's median
+    where that window has no ok value)."""
+    out = np.empty(len(a))
+    whole = float(np.median(a[ok])) if ok.any() else 0.0
+    for i in range(len(a)):
+        lo, hi = max(0, i - half), min(len(a), i + half + 1)
+        sel = a[lo:hi][ok[lo:hi]]
+        out[i] = float(np.median(sel)) if len(sel) else whole
+    return out
+
+
 def retime_lap(lap, upd: dict, lags: dict, anchor_s: float = 0.0) -> float:
     """Rewrite the lap's Lap Dist (lap_dist_raw and channels['Lap Dist']) and
     Path Lateral with every update at hi - lag, lag = lam + anchor_s clipped
-    to its window [0, w); updates without lam take the lap's median lag.
+    to its window [0, w) (moved by the local median lag where that lies
+    outside it, see below); updates without lam take the lap's median lag.
     Returns the share of updates whose lag was clipped by > 10 ms (positions
     and the window disagree)."""
     win = _lap_window(upd, lap)
@@ -279,8 +293,20 @@ def retime_lap(lap, upd: dict, lags: dict, anchor_s: float = 0.0) -> float:
     fill = float(np.median(lag[fin])) if fin.any() else float(np.median(w)) / 2.0
     lag = np.where(fin, lag, fill)
     hi_room = np.maximum(w - 1e-4, 0.0)
-    clipped = (lag < -0.01) | (lag > hi_room + 0.01)
-    lag = np.clip(lag, 0.0, hi_room)
+    # PREVIOUSLY the window [0, w) was a hard limit for every update. On some
+    # hf1 files (Road Atlanta Ferrari 10/18, Manthey 10/26) the scoring value
+    # sits a steady 15-31 ms AHEAD of the positions (lam p10..p90 within
+    # 20 ms, all below 0; the same files agree with the corridor at the line,
+    # crossing_lag ~0): every update was clipped to 0, the lap kept a -1.7 m
+    # along-track offset and V-C1 read 1.82 m. Fix: the window moves by the
+    # part of the LOCAL median lag (WINDOW_SHIFT_UPDATES either side) that
+    # lies outside it; a lap whose lags sit inside the window (every v4 lap)
+    # keeps [0, w) exactly, and single updates still cannot leave it.
+    med = _rolling_median(lag, fin, WINDOW_SHIFT_UPDATES)
+    shift = med - np.clip(med, 0.0, hi_room)
+    lo_b, hi_b = shift, hi_room + shift
+    clipped = (lag < lo_b - 0.01) | (lag > hi_b + 0.01)
+    lag = np.clip(lag, lo_b, hi_b)
     # updates outside the lap keep their row times: the lap's ends interpolate
     # toward them like the loader did
     t_u = upd["hi"].copy()

@@ -28,7 +28,15 @@ VG_LAT_RMS_MAX = 0.10
 VG_BIAS_MAX = 0.02
 VG_VERT_RMS_MAX = 0.10
 VG_MIN_SPEED_MS = 20.0
-LAT_SMOOTH_S = 0.2           # the lap's own lat before it becomes the line n (§4)
+# The lap's own lat before it becomes the line n.
+# PREVIOUSLY 0.5 s (the design's §4 wording). Measured 12/6/2026: with the
+# lap's EXACT offset (its positions projected on the corridor) the 0.5 s box
+# alone gave 0.12-0.14 g lateral RMS against 0.03 g unsmoothed (COTA, Road
+# Atlanta): it removes real line changes (turn-in, kerb use) of 20-30 m.
+# Fix: one Path Lateral update period (5 Hz -> 0.2 s), which takes out the
+# kinks of the linear interpolation between updates and little else; on one
+# COTA lap 0.0 / 0.1 / 0.2 / 0.3 s gave 0.100 / 0.082 / 0.062 / 0.068 g.
+LAT_SMOOTH_S = 0.2
 GY_SMOOTH_S = 0.3            # line_of: ks from gy over 15 samples at 50 Hz
 GZ_SMOOTH_S = 0.5            # line_of: kv from gz over 25 samples
 # WHY exclude the start/finish: a lap's lat at its start and at its end
@@ -38,6 +46,16 @@ GZ_SMOOTH_S = 0.5            # line_of: kv from gz over 25 samples
 # curvature over the blend (0.5 m over 60 m is ~0.2 g at 60 m/s), so the
 # rows within 40 m of the line are left out of the score instead.
 WRAP_EXCLUDE_M = 40.0
+# WHY slides are left out: G Force Lat is the acceleration along the CAR's
+# left axis, the prediction is the one normal to the PATH. They agree while
+# the body slip beta is small (error ~ sin(beta) x the longitudinal g); in a
+# spin they do not (Sarthe Genesis 10/18 L1: rear slip ~50 deg, yaw 1.4 rad/s
+# while the path barely turned, recorded -1.0 g against the trajectory's own
+# +0.0 g; that lap's trajectory curvature alone scored 0.18 g). Samples where
+# the mean |rear slip angle| exceeds SLIDE_MAX_DEG, +-SLIDE_MARGIN_S, are not
+# scored and counted in "slide_samples". Files without Slip Angle: no mask.
+SLIDE_MAX_DEG = 10.0
+SLIDE_MARGIN_S = 0.5
 
 
 def _hz(t) -> float:
@@ -81,12 +99,27 @@ def lap_line_offsets(cor: dict, t, lap_dist_raw, lat) -> np.ndarray:
     return np.interp(rows, ldu[keep], lat_s[keep], period=L)
 
 
-def vg_lap(cor: dict, topo: dict | None, t, v, lap_dist_raw, lat, gy, gz=None) -> dict:
+def slide_mask(t, rear_slip_rad) -> np.ndarray | None:
+    """True where the car slides (see SLIDE_MAX_DEG): rear_slip_rad = the
+    rear wheels' slip angles (rad), one array each, or None."""
+    if not rear_slip_rad:
+        return None
+    a = np.nanmean(np.abs(np.vstack([np.asarray(r, float) for r in rear_slip_rad])), axis=0)
+    bad = np.nan_to_num(a) > math.radians(SLIDE_MAX_DEG)
+    h = int(round(SLIDE_MARGIN_S * _hz(t)))
+    if h > 0 and bad.any():
+        bad = np.convolve(bad.astype(float), np.ones(2 * h + 1), mode="same") > 0
+    return bad
+
+
+def vg_lap(cor: dict, topo: dict | None, t, v, lap_dist_raw, lat, gy, gz=None,
+           rear_slip_rad=None) -> dict:
     """V-G of one lap. t (s), v (m/s), lap_dist_raw (the game's Lap Dist),
     lat (+ right, signed with the corridor's lateral sign), gy / gz the
-    recorded G Force Lat / Vert (gz None: no vertical score). Returns the
-    errors predicted - recorded: lat_rms, lat_bias, vert_rms (g), samples,
-    and pass flags."""
+    recorded G Force Lat / Vert (gz None: no vertical score), rear_slip_rad
+    the rear wheels' Slip Angle arrays (slides are not scored; None: all
+    scored). Returns the errors predicted - recorded: lat_rms, lat_bias,
+    vert_rms (g), samples, slide_samples, and pass flags."""
     L = float(cor["length_m"])
     t, v = np.asarray(t, float), np.asarray(v, float)
     hz = _hz(t)
@@ -99,7 +132,13 @@ def vg_lap(cor: dict, topo: dict | None, t, v, lap_dist_raw, lat, gy, gz=None) -
     rec_y = smooth(np.nan_to_num(np.asarray(gy, float)), max(1, int(round(GY_SMOOTH_S * hz))))
     d0 = np.minimum(s, L - s)
     m = np.isfinite(s) & (v > VG_MIN_SPEED_MS) & (d0 > WRAP_EXCLUDE_M)
-    out = {"samples": int(m.sum()), "lat_rms": None, "lat_bias": None, "vert_rms": None}
+    sl = slide_mask(t, rear_slip_rad)
+    n_slide = 0
+    if sl is not None:
+        n_slide = int((m & sl).sum())
+        m &= ~sl
+    out = {"samples": int(m.sum()), "slide_samples": n_slide,
+           "lat_rms": None, "lat_bias": None, "vert_rms": None}
     if m.sum() < 10:
         out.update(pass_lat=False, pass_vert=False, ok=False)
         return out

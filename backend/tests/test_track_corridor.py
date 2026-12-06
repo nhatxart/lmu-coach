@@ -398,3 +398,47 @@ def test_centre_one_vote_per_lap():
     _, z_new, _, _ = tc._centre_rows(cx, cz, row, N, lap_id=lap)
     assert z_old[5] > 1.0                     # the old per-sample median: pulled away
     assert np.allclose(z_new, 0.0, atol=1e-9)
+
+class _Lap:
+    def __init__(self, t):
+        self.lap_number = 1
+        self.time_s = t
+        self.lap_dist_raw = None
+        self.channels = {}
+
+
+def _upd(lead_s, n=200, v=50.0):
+    """Scoring updates every 0.1 s of a car at v m/s; each value is what the
+    car reached lead_s AFTER the row that shows it (lead_s > 0: the value
+    runs ahead of the positions, lam = -lead_s)."""
+    hi = np.arange(n) * 0.1
+    return {"hi": hi, "lo": hi - 0.1, "ld": v * (hi + lead_s), "wraps": np.zeros(n),
+            "pl": np.zeros(n), "starts": {1: 0.0}}
+
+
+@pytest.mark.parametrize("lam", [-0.031, 0.04])
+def test_retime_window_follows_steady_lag(lam):
+    """PREVIOUSLY the window [0, w) clipped every update: an hf1 file whose
+    scoring runs a steady 31 ms ahead of the positions (Road Atlanta Ferrari
+    10/18) kept a 1.5 m along-track offset. Now the window moves by the part
+    of the local median lag outside it; a lag inside the window is kept as
+    it was."""
+    upd = _upd(-lam)
+    t = np.arange(1000, 1700) * 0.01                  # 10-17 s of the session
+    k = np.flatnonzero((upd["hi"] >= t[0] - 1) & (upd["hi"] <= t[-1] + 1))
+    lags = {"k": k, "lam": np.full(len(k), lam), "w": np.full(len(k), 0.1), "L": 1e6}
+    lap = _Lap(t)
+    clipped = tc.retime_lap(lap, upd, lags)
+    assert clipped == 0.0
+    assert np.allclose(lap.lap_dist_raw, 50.0 * t, atol=1e-6)
+
+
+def test_retime_single_update_cannot_leave_window():
+    """One stray lag among in-window ones is still clipped to [0, w)."""
+    upd = _upd(0.0)
+    t = np.arange(1000, 1700) * 0.01
+    k = np.flatnonzero((upd["hi"] >= t[0] - 1) & (upd["hi"] <= t[-1] + 1))
+    lam = np.full(len(k), 0.05)
+    lam[len(k) // 2] = -0.08
+    lags = {"k": k, "lam": lam, "w": np.full(len(k), 0.1), "L": 1e6}
+    assert tc.retime_lap(_Lap(t), upd, lags) == pytest.approx(1.0 / len(k))

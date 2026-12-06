@@ -109,7 +109,8 @@ def validate_track(slug: str, files: list[Path], survey: dict) -> dict:
             gz = ch.get("G Force Vert")
             r = lv.vg_lap(cor, topo, lap.time_s, np.asarray(ch["Ground Speed"], float) / 3.6,
                           lap.lap_dist_raw, sign * np.asarray(ch["Path Lateral"], float),
-                          ch.get("G Force Lat"), gz)
+                          ch.get("G Force Lat"), gz,
+                          [ch[k] for k in ("Slip Angle RL", "Slip Angle RR") if k in ch] or None)
             r.update(file=f.name, lap=int(lap.lap_number), vc1=rms, heights=topo is not None,
                      clipped=clipped)
             rows.append(r)
@@ -121,6 +122,7 @@ def validate_track(slug: str, files: list[Path], survey: dict) -> dict:
               f"lat_rms={_f(r['lat_rms'])} bias={_f(r['lat_bias'], '{:+.3f}')} "
               f"vert_rms={_f(r['vert_rms'])}{'' if r['heights'] else ' (flat: no heights)'} "
               f"{'' if r['clipped'] is None else 'clip=%.0f%% ' % (100 * r['clipped'])}"
+              f"{'slide=%.1fs ' % (r['slide_samples'] / 100.0) if r.get('slide_samples') else ''}"
               f"{'PASS' if r['ok'] else 'FAIL'}")
     npass = sum(r["ok"] for r in rows)
     print(f"{slug}: V-G {npass}/{len(rows)} laps pass  "
