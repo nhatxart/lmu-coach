@@ -211,6 +211,7 @@ def write_hilly_session(path: Path, lap_offsets=(0.0, 1.5, -1.5), with_pose=True
                         lap_dist_scale: float = 1.0, speed_scale: float = 1.0,
                         speed_wave: float = 0.0, with_gps: bool = True,
                         with_lap_dist: bool = True,
+                        g_vert: bool = False,
                         gps_ref: tuple[float, float] = (GPS_REF_LAT, GPS_REF_LON)) -> Path:
     """cross_offset_ticks moves every crossing but the first off its 10 Hz row
     (-8: the first 10 Hz row after it reads ~3 m), like the real game, where
@@ -245,7 +246,8 @@ def write_hilly_session(path: Path, lap_offsets=(0.0, 1.5, -1.5), with_pose=True
     2 pi u) times the mean, lap time unchanged. Against a constant-speed lap
     the time delta then rises in some parts of the lap and falls in others.
     with_gps=False: no GPS Latitude/Longitude tables (positions only as Pos
-    X/Z, like recorder v1). with_lap_dist=False: no Lap Dist table."""
+    X/Z, like recorder v1). with_lap_dist=False: no Lap Dist table.
+    g_vert: also write G Force Vert (kinematic, along the chassis' up axis)."""
     path = Path(path)
     offsets = tuple(float(o) for o in lap_offsets)
     n_laps = len(offsets)
@@ -397,6 +399,12 @@ def write_hilly_session(path: Path, lap_offsets=(0.0, 1.5, -1.5), with_pose=True
         scalar("Steering Pos", np.clip(yaw_rate * 20.0, -100, 100), hz, "%")
     scalar("G Force Lat", speed * yaw_rate / 9.81, hz, "G")
     scalar("G Force Long", np.zeros(n), hz, "G")
+    if g_vert:
+        # kinematic like the recorder's (mLocalAccel.y / 9.81, no gravity):
+        # the path's acceleration along the chassis' up axis. Opt-in, so the
+        # files of every older test stay as they were.
+        acc = np.gradient(np.gradient(pos, t, axis=0), t, axis=0)
+        scalar("G Force Vert", np.sum(acc * c_up, axis=1) / 9.81, hz, "G")
     if with_pose:
         for r in range(3):
             for c, a in enumerate("XYZ"):
