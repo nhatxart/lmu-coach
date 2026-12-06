@@ -365,3 +365,20 @@ def test_survey_laps_not_driven(tmp_path):
     mid = (s > 100) & (s < 300)
     assert np.allclose(np.asarray(lay_all["driven_right"])[mid], 2.0, atol=0.05)
     assert np.allclose(np.asarray(lay_sv["driven_right"])[mid], 1.0, atol=0.05)
+
+
+@pytest.mark.parametrize("cross", [3, -8])
+def test_corridor_length_line_between_rows(tmp_path, cross):
+    """Crossings between two 10 Hz rows (real laps): the lap's first rows still
+    read the previous lap's last Lap Dist. PREVIOUSLY _corridor_length took
+    that as the lap's largest value and integrated the whole lap after it
+    (2400 m for the 1200 m ring; Fuji 9010 m on the 12/6/2026 rebuild)."""
+    from app.telemetry import load_telemetry_file
+    path = write_hilly_session(tmp_path / "x.duckdb", lap_offsets=(0.0, 1.5, -1.5),
+                               cross_offset_ticks=cross, scoring_hold=True)
+    laps = [l for l in load_telemetry_file(path, grid_hz=tc.CORRIDOR_GRID_HZ) if l.is_complete]
+    assert len(laps) == 3
+    for lap in laps:
+        assert tc._corridor_length(lap) == pytest.approx(1200.0, abs=1.5), lap.lap_number
+    lay = _layout(path)
+    assert lay["length_m"] == pytest.approx(1200.0, abs=1.5)

@@ -1,0 +1,118 @@
+"""Validation gates of the optimal line's geometry (design 12/4/2026 §4 V-G,
+§10 P0 V-C1, §11 R1), scored per lap. No I/O; the tool
+`backend/tools/optimal_line.py --validate` runs them on the recordings.
+
+V-C1: a lap's recorded world positions (Pos X / Pos Z) rebuilt from the
+corridor as world_at(s, lat) with the lap's own Lap Dist s and lat; per lap
+the RMS distance, per track median and p95 over the qualifying laps.
+
+V-G: the lap's own line n = its lat (smoothed 0.5 s) through
+line_geometry.line_from_offsets, and the KINEMATIC part of the demand
+(R1: G Force Lat / Vert are mLocalAccel / g) against the recording at
+v > 20 m/s: ks v^2 / g vs G Force Lat (smoothed 0.3 s, like line_of) and
+kv v^2 / g vs G Force Vert (0.5 s).
+"""
+from __future__ import annotations
+
+import math
+
+import numpy as np
+
+from .ideal_state import G, smooth
+from .line_geometry import line_from_offsets
+from .track_corridor import _centres, world_at
+
+VC1_MEDIAN_MAX_M = 0.5
+VC1_P95_MAX_M = 1.5
+VG_LAT_RMS_MAX = 0.10
+VG_BIAS_MAX = 0.02
+VG_VERT_RMS_MAX = 0.10
+VG_MIN_SPEED_MS = 20.0
+LAT_SMOOTH_S = 0.5           # the lap's own lat before it becomes the line n (§4)
+GY_SMOOTH_S = 0.3            # line_of: ks from gy over 15 samples at 50 Hz
+GZ_SMOOTH_S = 0.5            # line_of: kv from gz over 25 samples
+# WHY exclude the start/finish: a lap's lat at its start and at its end
+# differ (the car is not on the same line twice), so n(s) is not periodic and
+# the closed line gets a kink at s = 0 that the car never drove. Blending the
+# last metres into the first value would replace the kink by a made-up
+# curvature over the blend (0.5 m over 60 m is ~0.2 g at 60 m/s), so the
+# rows within 40 m of the line are left out of the score instead.
+WRAP_EXCLUDE_M = 40.0
+
+
+def _hz(t) -> float:
+    return 1.0 / float(np.median(np.diff(np.asarray(t, float))))
+
+
+def vc1_lap_rms(cor: dict, samples: dict) -> float | None:
+    """RMS (m) of world_at(cor, s, lat) against the recorded positions of one
+    lap's track_corridor.corridor_samples. None without samples."""
+    s, lat = np.asarray(samples["s"], float), np.asarray(samples["lat"], float)
+    if len(s) == 0:
+        return None
+    x, z = world_at(cor, s, lat)
+    return float(np.sqrt(np.mean((x - samples["x"]) ** 2 + (z - samples["z"]) ** 2)))
+
+
+def track_vc1(rms: list[float]) -> dict:
+    a = np.asarray([r for r in rms if r is not None and math.isfinite(r)], float)
+    if len(a) == 0:
+        return {"laps": 0, "median": None, "p95": None, "pass": False}
+    med, p95 = float(np.median(a)), float(np.percentile(a, 95))
+    return {"laps": int(len(a)), "median": med, "p95": p95,
+            "pass": bool(med <= VC1_MEDIAN_MAX_M and p95 <= VC1_P95_MAX_M)}
+
+
+def lap_line_offsets(cor: dict, t, lap_dist_raw, lat) -> np.ndarray:
+    """The lap's own lat (+ right, already signed) on the corridor rows:
+    smoothed LAT_SMOOTH_S in time, then by Lap Dist (one lap, unwrapped:
+    the first rows still reading the previous lap's end are dropped)."""
+    from .ideal_solver import unwrap_lap_dist
+    L = float(cor["length_m"])
+    t = np.asarray(t, float)
+    ld = np.asarray(lap_dist_raw, float)
+    lat = np.asarray(lat, float)
+    ok = np.isfinite(ld) & np.isfinite(lat)
+    ldu = unwrap_lap_dist(ld[ok], L)
+    lat_s = smooth(lat[ok], max(1, int(round(LAT_SMOOTH_S * _hz(t)))))
+    adv = np.concatenate([[True], np.diff(ldu) > 0])
+    keep = adv & (ldu >= 0) & (ldu < L)
+    rows = _centres(cor)
+    return np.interp(rows, ldu[keep], lat_s[keep], period=L)
+
+
+def vg_lap(cor: dict, topo: dict | None, t, v, lap_dist_raw, lat, gy, gz=None) -> dict:
+    """V-G of one lap. t (s), v (m/s), lap_dist_raw (the game's Lap Dist),
+    lat (+ right, signed with the corridor's lateral sign), gy / gz the
+    recorded G Force Lat / Vert (gz None: no vertical score). Returns the
+    errors predicted - recorded: lat_rms, lat_bias, vert_rms (g), samples,
+    and pass flags."""
+    L = float(cor["length_m"])
+    t, v = np.asarray(t, float), np.asarray(v, float)
+    hz = _hz(t)
+    n = lap_line_offsets(cor, t, lap_dist_raw, lat)
+    ln = line_from_offsets(cor, topo, n)
+    s = np.mod(np.asarray(lap_dist_raw, float), L)
+    at = lambda key: np.interp(s, ln["lap_dist"], ln[key], period=L)    # noqa: E731
+    v2g = v * v / G
+    pred_y, pred_z = at("ks") * v2g, at("kv") * v2g
+    rec_y = smooth(np.nan_to_num(np.asarray(gy, float)), max(1, int(round(GY_SMOOTH_S * hz))))
+    d0 = np.minimum(s, L - s)
+    m = np.isfinite(s) & (v > VG_MIN_SPEED_MS) & (d0 > WRAP_EXCLUDE_M)
+    out = {"samples": int(m.sum()), "lat_rms": None, "lat_bias": None, "vert_rms": None}
+    if m.sum() < 10:
+        out.update(pass_lat=False, pass_vert=False, ok=False)
+        return out
+    ey = pred_y[m] - rec_y[m]
+    out["lat_rms"] = float(np.sqrt(np.mean(ey ** 2)))
+    out["lat_bias"] = float(np.mean(ey))
+    out["pass_lat"] = bool(out["lat_rms"] <= VG_LAT_RMS_MAX and abs(out["lat_bias"]) <= VG_BIAS_MAX)
+    if gz is not None:
+        rec_z = smooth(np.nan_to_num(np.asarray(gz, float)), max(1, int(round(GZ_SMOOTH_S * hz))))
+        ez = pred_z[m] - rec_z[m]
+        out["vert_rms"] = float(np.sqrt(np.mean(ez ** 2)))
+        out["pass_vert"] = bool(out["vert_rms"] <= VG_VERT_RMS_MAX)
+    else:
+        out["pass_vert"] = None
+    out["ok"] = bool(out["pass_lat"] and out["pass_vert"] is not False)
+    return out

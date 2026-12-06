@@ -60,6 +60,11 @@ SIGN_SPREAD_FLOOR_M = 1e-3
 SMOOTH_ROWS = 2.0                # Gaussian sigma along s, rows
 VEL_SMOOTH_S = 0.1               # velocity smoothing for the per-sample normal
 TE_CROSS_WINDOW_S = 0.1          # one 10 Hz step either side of a Track Edge sign flip
+RETIME_MIN_SPEED_MS = 10.0       # below this the position says little about the time
+# A sample whose centre point lies this far across the pass-1 centre path is
+# left out of the pass-2 centre (an off, a spin: see build_layout_corridor).
+CENTRE_OUTLIER_CROSS_M = 1.5
+CENTRE_OUTLIER_ALONG_M = 6.0
 
 
 class CorridorRefused(Exception):
@@ -137,6 +142,204 @@ def corridor_samples(lap, lateral_sign: int) -> dict:
             "rx": rx[keep], "rz": rz[keep], "te_abs": te_abs[keep],
             "surf_left_ok": left_ok[keep], "surf_right_ok": right_ok[keep],
             "has_surface": bool(has_surface), "lateral_sign": int(lateral_sign)}
+
+
+# ── Scoring timing (Lap Dist / Path Lateral against the 100 Hz positions) ───
+# WHY: Lap Dist and Path Lateral are the game's 5 Hz scoring values on the
+# recorder's 10 Hz gate. A value is stamped with the time of the first gate
+# row that shows it, so it is 0..0.1 s late (the window from the last row
+# still showing the old value to the first row with the new one). Measured on
+# the 12/6/2026 rebuild against the 100 Hz positions: hf1 files a constant lag
+# per stretch of session (-50..+60 ms against the corridor; it changes where
+# the gate re-anchors after skipped ticks), v4 files +-50 ms from update to
+# update. At 50-80 m/s that is 2-4 m along the track: V-C1 failed on 6 of 8
+# tracks and the corridor's centre was a blend of shifted laps.
+# Fix (Task 5): place every update inside its window where the positions put
+# it (retime_lap), with the window as a hard limit.
+
+def scoring_updates(path) -> dict | None:
+    """The scoring updates of one recording: per update the window (lo, hi]
+    in game time it happened in, the Lap Dist (session-unwrapped, `ldu`) and
+    the wrap offset the unwrap added (`wrap`), Path Lateral (`pl`, or None),
+    and each lap's start time (`starts`: lap number -> game time). None for a
+    file without Lap Dist rows on the 10 Hz axis (native exports, v1)."""
+    import duckdb
+    from . import telemetry as T
+    con = duckdb.connect(str(path), read_only=True)
+    try:
+        tf, ts = T.session_time_axes(con)
+        if tf is None or ts is None:
+            return None
+        try:
+            ld = np.array(con.execute('SELECT value FROM "Lap Dist" ORDER BY rowid').fetchall(),
+                          float).ravel()
+        except duckdb.CatalogException:
+            return None
+        try:
+            pl = np.array(con.execute('SELECT value FROM "Path Lateral" ORDER BY rowid').fetchall(),
+                          float).ravel()
+        except duckdb.CatalogException:
+            pl = None
+        try:
+            gs = np.array(con.execute('SELECT value FROM "Ground Speed" ORDER BY rowid').fetchall(),
+                          float).ravel()
+        except duckdb.CatalogException:
+            gs = None
+        bounds = T._get_lap_boundaries(con)
+    finally:
+        con.close()
+    if len(ld) != len(ts) or len(ld) < 3:
+        return None
+    if pl is not None and len(pl) != len(ts):
+        pl = None
+    sp = np.interp(ts, tf, gs) if gs is not None and len(gs) == len(tf) else None
+    keep = ~T.held_rows(ld, sp)
+    idx = np.flatnonzero(keep)
+    lo = ts[np.maximum(idx - 1, 0)]                  # row 0: a zero-width window
+    # wraps: how many times Lap Dist fell back to ~0 up to the row. The value
+    # on one scale is ld + L * wraps with the layout's L (_ldu).
+    # WHY not telemetry's unwrap: it holds the signal flat across the wrap
+    # row (the crossing update then repeats the previous value, and nothing
+    # can say when the car reached it).
+    fin = np.isfinite(ld)
+    half = 0.5 * float(np.nanmax(ld)) if fin.any() else 0.0
+    drop = np.concatenate([[False], np.diff(np.where(fin, ld, 0.0)) < -half])
+    wraps = np.cumsum(drop)
+    return {"hi": ts[idx], "lo": lo, "ld": ld[idx], "wraps": wraps[idx].astype(float),
+            "pl": None if pl is None else pl[idx],
+            "starts": {int(n): float(a) for n, a, _ in bounds}}
+
+
+def _ldu(upd: dict, L: float) -> np.ndarray:
+    return upd["ld"] + float(L) * upd["wraps"]
+
+
+def _lap_window(upd: dict, lap) -> tuple[np.ndarray, np.ndarray] | None:
+    """(absolute grid times of the lap, update indices covering it +-1 s)."""
+    start = upd["starts"].get(int(lap.lap_number))
+    if start is None:
+        return None
+    T = start + np.asarray(lap.time_s, float)
+    k = np.flatnonzero((upd["hi"] >= T[0] - 1.0) & (upd["hi"] <= T[-1] + 1.0))
+    return (T, k) if len(k) >= 3 else None
+
+
+def update_lags(lap, upd: dict, layout: dict, lateral_sign: int) -> dict | None:
+    """For the updates within this lap: lam = hi - (the time the car's
+    position reached the update's Lap Dist on the corridor). The along-track
+    error of world_at(Lap Dist, lat) against Pos X/Z, added to the lap's Lap
+    Dist, is the Lap Dist of the position (to first order); lam is where that
+    crosses the update's value. {k (update indices), lam (s; NaN where the
+    car was too slow or the value is not reached), w (hi - lo)}."""
+    win = _lap_window(upd, lap)
+    ch = lap.channels
+    if win is None or lap.lap_dist_raw is None or "Pos X" not in ch or "Path Lateral" not in ch:
+        return None
+    T, k = win
+    L = float(layout["length_m"])
+    hi, ldu, wrap = upd["hi"], _ldu(upd, L), L * upd["wraps"]
+    # the lap's Lap Dist on the session-unwrapped scale, from the update rows
+    ldu_g = np.interp(T, hi, ldu)
+    wrap_g = wrap[np.clip(np.searchsorted(hi, T, side="right") - 1, 0, len(hi) - 1)]
+    raw = ldu_g - wrap_g
+    lat = int(lateral_sign) * np.asarray(ch["Path Lateral"], float)
+    px, pz = np.asarray(ch["Pos X"], float), np.asarray(ch["Pos Z"], float)
+    _, _, hx, hz = centre_at(layout, raw)
+    wx, wz = world_at(layout, raw, lat)
+    s_pos = ldu_g + np.nan_to_num((px - wx) * hx + (pz - wz) * hz)
+    v = np.hypot(np.gradient(px, T), np.gradient(pz, T))
+    ok = np.isfinite(s_pos) & (v > RETIME_MIN_SPEED_MS)
+    lam = np.full(len(k), np.nan)
+    if ok.sum() >= 3:
+        sm = np.maximum.accumulate(s_pos[ok])           # monotonic for the inverse
+        tt = T[ok]
+        target = ldu[k]
+        inside = (target >= sm[0]) & (target <= sm[-1])
+        # the slow parts must not count: an update reached where v is low
+        t_solve = np.interp(target, sm, tt)
+        vs = np.interp(t_solve, T, v)
+        good = inside & (vs > RETIME_MIN_SPEED_MS)
+        lam[good] = hi[k][good] - t_solve[good]
+    return {"k": k, "lam": lam, "w": hi[k] - upd["lo"][k], "L": L}
+
+
+def retime_lap(lap, upd: dict, lags: dict, anchor_s: float = 0.0) -> float:
+    """Rewrite the lap's Lap Dist (lap_dist_raw and channels['Lap Dist']) and
+    Path Lateral with every update at hi - lag, lag = lam + anchor_s clipped
+    to its window [0, w); updates without lam take the lap's median lag.
+    Returns the share of updates whose lag was clipped by > 10 ms (positions
+    and the window disagree)."""
+    win = _lap_window(upd, lap)
+    if win is None or lags is None:
+        return 0.0
+    T, _ = win
+    k, w = lags["k"], lags["w"]
+    lag = lags["lam"] + float(anchor_s)
+    fin = np.isfinite(lag)
+    fill = float(np.median(lag[fin])) if fin.any() else float(np.median(w)) / 2.0
+    lag = np.where(fin, lag, fill)
+    hi_room = np.maximum(w - 1e-4, 0.0)
+    clipped = (lag < -0.01) | (lag > hi_room + 0.01)
+    lag = np.clip(lag, 0.0, hi_room)
+    # updates outside the lap keep their row times: the lap's ends interpolate
+    # toward them like the loader did
+    t_u = upd["hi"].copy()
+    t_u[k] = upd["hi"][k] - lag
+    t_u = np.maximum.accumulate(t_u)
+    L = float(lags["L"])
+    ldu_g = np.interp(T, t_u, _ldu(upd, L))
+    wrap_g = (L * upd["wraps"])[np.clip(np.searchsorted(t_u, T, side="right") - 1, 0, len(t_u) - 1)]
+    lap.lap_dist_raw = ldu_g - wrap_g
+    lap.channels["Lap Dist"] = ldu_g - ldu_g[0]
+    if upd["pl"] is not None:
+        lap.channels["Path Lateral"] = np.interp(T, t_u, upd["pl"])
+    return float(np.mean(clipped[fin])) if fin.any() else 0.0
+
+
+def crossing_lag(lap, layout: dict, lateral_sign: int) -> float | None:
+    """The corridor's own lag at the start/finish line, from one lap: the
+    lap starts at its crossing, where the true Lap Dist is 0. If the corridor
+    was built from Lap Dist values stamped lam late, its s = 0 point lies
+    v * lam beyond where the car is at the crossing, so lam = -(along error
+    of the car against world_at(0, lat)) / v. None below 20 m/s or without
+    positions.
+    WHY only recorder.py (hf) files: they stamp the crossing at the physics
+    tick where mLapNumber changes (<= 10 ms late, taken as 0); the v4 recorder
+    stamped it with scoring time (5 Hz)."""
+    ch = lap.channels
+    if "Pos X" not in ch or "Path Lateral" not in ch or "Ground Speed" not in ch:
+        return None
+    if " hf" not in str((lap.meta or {}).get("RecordedBy", "")):
+        return None
+    v0 = float(ch["Ground Speed"][0]) / 3.6
+    if not math.isfinite(v0) or v0 < 20.0:
+        return None
+    lat0 = int(lateral_sign) * float(ch["Path Lateral"][0])
+    _, _, hx, hz = centre_at(layout, 0.0)
+    wx, wz = world_at(layout, 0.0, lat0)
+    e = (float(ch["Pos X"][0]) - float(wx)) * float(hx) + (float(ch["Pos Z"][0]) - float(wz)) * float(hz)
+    return -e / v0
+
+
+def retime_anchor(all_lags: list[dict], crossings: list[float] | None = None) -> float:
+    """The pass-1 corridor's own lag. With crossings (crossing_lag of the hf
+    laps) their median: the line is the one place where the true Lap Dist is
+    known at a known time.
+    Fallback (v4-only tracks): the true lags are uniform over each update's
+    window when pooled over updates whose window phase varies (the v4
+    recorder's does), so median(lam) = median(w) / 2 - corridor lag.
+    PREVIOUSLY (first try, 12/6/2026) the fallback was the only anchor: on
+    the synthetic ring, whose values are exact at their rows (lag 0), it
+    shifted the corridor 50 ms (2 m) and V-C1 failed there."""
+    c = [x for x in (crossings or []) if x is not None and math.isfinite(x)]
+    if c:
+        return float(np.median(c))
+    lam = np.concatenate([d["lam"] for d in all_lags if d is not None] or [np.zeros(0)])
+    w = np.concatenate([d["w"] for d in all_lags if d is not None] or [np.zeros(0)])
+    lam = lam[np.isfinite(lam)]
+    if len(lam) == 0:
+        return 0.0
+    return float(np.median(w) / 2.0 - np.median(lam))
 
 
 # ── Row helpers ──────────────────────────────────────────────────────────────
@@ -226,11 +429,19 @@ def _corridor_length(lap) -> float | None:
     raw = getattr(lap, "lap_dist_raw", None)
     if raw is None or len(raw) < 3:
         return None
-    ld = np.asarray(raw, dtype=float)
     t = np.asarray(lap.time_s, dtype=float)
-    ok = np.isfinite(ld)
+    ok = np.isfinite(np.asarray(raw, dtype=float))
     if not ok.any():
         return None
+    # PREVIOUSLY nanargmax ran on the raw Lap Dist. When the line falls
+    # between two 10 Hz rows (most real laps) the lap's first rows still
+    # read the previous lap's last value, the largest of the lap, so i was 0
+    # and the "tail" integrated the whole lap: Fuji 9010 m, Road Atlanta
+    # 8121 m (12/6/2026 rebuild). Fix: unwrap first (those rows go negative,
+    # ideal_solver.unwrap_lap_dist), then take the largest value.
+    from .ideal_solver import unwrap_lap_dist
+    ld = np.asarray(raw, dtype=float).copy()
+    ld[ok] = unwrap_lap_dist(ld[ok], float(np.nanmax(ld)))
     i = int(np.nanargmax(ld))
     gs = lap.channels.get("Ground Speed")
     if gs is not None and len(gs) == len(t):
@@ -356,7 +567,24 @@ def build_layout_corridor(samples: list[dict], qualifying: list[bool], survey: l
     cxr, czr, head, count = _centre_rows(cx, cz, row, N, ds, -rz, rx)
     hx, hz = _heading_at(centres, head, L, s)
     cx, cz = x - lat * sign * hz, z + lat * sign * hx
-    cxr, czr, head, count = _centre_rows(cx, cz, row, N, ds, hx, hz)
+    # PREVIOUSLY every sample went into the row medians. On Sarthe (12/6/2026)
+    # one lap went off at s ~12.2 km (11.6 s for 200 m, 292 m of path): its
+    # positions no longer matched its Lap Dist / lat, piled up in a few rows
+    # (125 samples against ~40) and pulled the centre 10 m aside; the curvature
+    # there read 87 g. Fix: samples whose centre point lies more than
+    # CENTRE_OUTLIER_CROSS_M across (or CENTRE_OUTLIER_ALONG_M along) the
+    # pass-1 centre at their s are left out of the pass-2 centre. Edges and
+    # driven extents still use every sample.
+    px1 = np.interp(np.mod(s, L), centres, cxr, period=L)
+    pz1 = np.interp(np.mod(s, L), centres, czr, period=L)
+    ex, ez = cx - px1, cz - pz1
+    inl = ((np.abs(ex * hz - ez * hx) <= CENTRE_OUTLIER_CROSS_M)
+           & (np.abs(ex * hx + ez * hz) <= CENTRE_OUTLIER_ALONG_M))
+    if inl.sum() < 0.5 * len(inl):
+        inl[:] = True                 # a broken pass 1, not outliers: keep all
+    cnt_all = np.bincount(row, minlength=N)
+    cxr, czr, head, _ = _centre_rows(cx[inl], cz[inl], row[inl], N, ds[inl], hx[inl], hz[inl])
+    count = cnt_all
 
     has_kerb = _kerb_lookup(paint_layout)
     order, starts = _row_slices(row, N)
@@ -532,6 +760,11 @@ def _collect(files: list, survey: dict) -> list[dict]:
             print(f"  {f.name}: skipped ({type(e).__name__}: {e})")
             continue
         pit_laps = _read_pit_laps(f)
+        try:
+            upd = scoring_updates(f)
+        except Exception as e:                    # timing stays as loaded
+            print(f"  {f.name}: scoring rows unreadable, not retimed ({type(e).__name__}: {e})")
+            upd = None
         qual = {int(l.lap_number) for l in qualifying_laps(laps, pit_laps)}
         for lap in laps:
             if not (lap.is_complete and MIN_LAP_S <= lap.lap_time_s <= MAX_LAP_S):
@@ -542,7 +775,7 @@ def _collect(files: list, survey: dict) -> list[dict]:
             if "Pos X" not in lap.channels or "Path Lateral" not in lap.channels:
                 continue                          # native export / recorder v1
             sv = _survey_flag(survey, f.name, lap.lap_number)
-            info.append({"lap": lap, "file": f.name, "length": length,
+            info.append({"lap": lap, "file": f.name, "length": length, "upd": upd,
                          "corridor_length": _corridor_length(lap) or length,
                          "qualifying": int(lap.lap_number) in qual and not sv, "survey": sv})
     groups = []
@@ -563,10 +796,68 @@ def _collect(files: list, survey: dict) -> list[dict]:
             sm = corridor_samples(m["lap"], sign)
             sm["file"] = m["file"]
             samples.append(sm)
-        groups.append({"samples": samples, "qualifying": [m["qualifying"] for m in members],
+        groups.append({"samples": samples, "laps": [m["lap"] for m in members],
+                       "upds": [m["upd"] for m in members],
+                       "qualifying": [m["qualifying"] for m in members],
                        "survey": [m["survey"] for m in members], "length_m": length_m,
                        "lateral_sign": {"value": sign, "confidence": conf, "evidence": evidence}})
     return groups
+
+
+def _retime_and_rebuild(g: dict, lay: dict, paint: dict | None) -> dict:
+    """Pass 2 of the layout (see "Scoring timing"): the scoring updates of
+    every lap placed in their windows against the pass-1 corridor, the
+    corridor rebuilt from the retimed laps. `timing` in the layout says what
+    was done: anchor_s (the pass-1 corridor's own lag, retime_anchor), the
+    updates retimed, and the share clipped to their window."""
+    sign = int(g["lateral_sign"]["value"])
+    lags = [update_lags(lap, u, lay, sign) if u is not None else None
+            for lap, u in zip(g["laps"], g["upds"])]
+    if not any(d is not None for d in lags):
+        lay["timing"] = {"retimed": False}
+        return lay
+    cross = [crossing_lag(lap, lay, sign) for lap, u in zip(g["laps"], g["upds"]) if u is not None]
+    anchor = retime_anchor(lags, cross)
+    clipped, n_upd = [], 0
+    samples = []
+    for lap, u, d, old in zip(g["laps"], g["upds"], lags, g["samples"]):
+        if d is not None:
+            clipped.append(retime_lap(lap, u, d, anchor))
+            n_upd += len(d["k"])
+            sm = corridor_samples(lap, sign)
+            sm["file"] = old.get("file", "")
+            samples.append(sm)
+        else:
+            samples.append(old)
+    g["samples"] = samples
+    lay = build_layout_corridor(samples, g["qualifying"], g["survey"], g["length_m"], paint)
+    n_cross = sum(x is not None for x in cross)
+    lay["timing"] = {"retimed": True, "anchor_s": round(anchor, 4),
+                     "anchor_from": "crossings" if n_cross else "window_median",
+                     "crossings": int(n_cross), "updates": int(n_upd),
+                     "clipped_share": round(float(np.mean(clipped)) if clipped else 0.0, 4)}
+    return lay
+
+
+def retime_laps_to_corridor(path, laps: list, layout: dict) -> dict:
+    """Retime the scoring channels of already loaded laps of one recording
+    against a BUILT corridor layout (its timing is already aligned, so no
+    anchor): for the validation and any later user of Lap Dist / lat against
+    the corridor. Returns {lap number: clipped share}; laps that cannot be
+    retimed (no scoring rows, outside the windows) are left as loaded."""
+    try:
+        upd = scoring_updates(path)
+    except Exception:
+        upd = None
+    if upd is None:
+        return {}
+    sign = int(layout["lateral_sign"]["value"])
+    out = {}
+    for lap in laps:
+        d = update_lags(lap, upd, layout, sign)
+        if d is not None:
+            out[int(lap.lap_number)] = retime_lap(lap, upd, d, 0.0)
+    return out
 
 
 def build_corridor(files: list[Path], slug: str, display_name: str, survey: dict,
@@ -587,6 +878,7 @@ def build_corridor(files: list[Path], slug: str, display_name: str, survey: dict
         try:
             lay = build_layout_corridor(g["samples"], g["qualifying"], g["survey"],
                                         g["length_m"], paint)
+            lay = _retime_and_rebuild(g, lay, paint)
         except CorridorRefused as e:
             print(f"  layout {g['length_m']:.0f} m: refused ({e})")
             continue
