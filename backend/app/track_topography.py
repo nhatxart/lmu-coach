@@ -51,7 +51,11 @@ MIN_LAT_STD_M = 0.5              # below this the probes cannot see a slope acro
 MIN_DS_STD_M = 0.5               # ... nor a grade along it
 OUTLIER_M = 0.15                 # kerb strikes, airborne ticks
 SMOOTH_H_ROWS = 1.5
-SMOOTH_BANK_ROWS = 3.0
+SMOOTH_BANK_ROWS = 3.0           # also smooths camber2
+# camber2 gate (spec 2026-12-04-optimal-line §3.6)
+CAMBER_MIN_SPAN_M = 6.0          # probes must span this much lat
+CAMBER_THIRD_MIN_SHARE = 0.10    # ... with this share of the weight in each outer third
+CAMBER_MIN_GAIN = 0.20           # ... and the quadratic must cut the weighted RMS residual this much
 CENTRE_PROBE_WEIGHT = 0.5
 OTHER_CAR_WEIGHT = 0.3
 OTHER_CAR_REF_HEIGHT_M = 0.30    # cg allowance + a typical ride height
@@ -267,12 +271,36 @@ def other_car_probes(rows: np.ndarray, length_m: float, lateral_sign: int = 1) -
 
 # ── Fit ──────────────────────────────────────────────────────────────────────
 
-def _plane(lat, y, w, ds):
-    """Weighted y = h + bank*lat + grade*ds, ds = distance from the row centre.
+def _camber_gate(lat, w) -> bool:
+    """May this row's probes carry a lat^2 term? Span >= CAMBER_MIN_SPAN_M and
+    weight in both outer thirds of [min lat, max lat].
 
-    Returns (h, bank, m, residuals): h is the height at the row centre and
-    lat 0; bank NaN (and h the height at the probes' mean lat m instead)
-    when the probes span too little lateral range. None: too little weight.
+    WHY a weight share, not "a probe": the extreme probes always sit in their
+    own outer third, so "probes in both outer thirds" read literally is always
+    true. A curvature that rests on a handful of stray probes at one edge (a
+    kerb strike, one survey sample) is a bank error, not camber; each outer
+    third must hold CAMBER_THIRD_MIN_SHARE of the row's weight."""
+    lo, hi = float(lat.min()), float(lat.max())
+    span = hi - lo
+    if span < CAMBER_MIN_SPAN_M:
+        return False
+    W = float(w.sum())
+    low = float(w[lat <= lo + span / 3.0].sum())
+    high = float(w[lat >= hi - span / 3.0].sum())
+    return min(low, high) >= CAMBER_THIRD_MIN_SHARE * W
+
+
+def _plane(lat, y, w, ds):
+    """Weighted y = h + bank*lat (+ camber2*lat^2) + grade*ds, ds = distance
+    from the row centre.
+
+    Returns (h, bank, m, residuals, camber2): h is the height at the row
+    centre and lat 0, bank the slope dh/dlat at lat 0; bank NaN (and h the
+    height at the probes' mean lat m instead) when the probes span too little
+    lateral range. camber2 is 0 unless the row passes _camber_gate and the
+    lat^2 term lowers the weighted RMS residual by >= CAMBER_MIN_GAIN (spec
+    2026-12-04-optimal-line §3.6); residuals are those of the model kept.
+    None: too little weight.
 
     The grade term is not in the plan's "y = h + bank*lat": without it the
     five-row (10 m) window sees the hill as scatter - on the synthetic ring's
@@ -285,22 +313,35 @@ def _plane(lat, y, w, ds):
     if W < MIN_FIT_WEIGHT:
         return None
     m = float((w * lat).sum() / W)
+    x = lat - m
     cols = [np.ones_like(lat)]
-    has_bank = math.sqrt(float((w * (lat - m) ** 2).sum() / W)) >= MIN_LAT_STD_M
+    has_bank = math.sqrt(float((w * x ** 2).sum() / W)) >= MIN_LAT_STD_M
     if has_bank:
-        cols.append(lat - m)
+        cols.append(x)
     dm = float((w * ds).sum() / W)
     if math.sqrt(float((w * (ds - dm) ** 2).sum() / W)) >= MIN_DS_STD_M:
         cols.append(ds)
-    A = np.stack(cols, axis=1)
     sw = np.sqrt(w)
-    coef = np.linalg.lstsq(A * sw[:, None], y * sw, rcond=None)[0]
-    res = y - A @ coef
-    if has_bank:
-        b = float(coef[1])
-        return float(coef[0]) - b * m, b, m, res
-    return float(coef[0]), math.nan, m, res
 
+    def solve(cs):
+        A = np.stack(cs, axis=1)
+        coef = np.linalg.lstsq(A * sw[:, None], y * sw, rcond=None)[0]
+        res = y - A @ coef
+        return coef, res, math.sqrt(float((w * res ** 2).sum() / W))
+
+    coef, res, rms = solve(cols)
+    if not has_bank:
+        return float(coef[0]), math.nan, m, res, 0.0
+    c0, b1, c2 = float(coef[0]), float(coef[1]), 0.0
+    # WHY the 1e-6 floor: on noise-free planar probes both residuals are ~0
+    # and any "gain" is round-off.
+    if rms > 1e-6 and _camber_gate(lat, w):
+        q_coef, q_res, q_rms = solve(cols + [x ** 2])
+        if q_rms <= (1.0 - CAMBER_MIN_GAIN) * rms:
+            c0, b1, c2 = float(q_coef[0]), float(q_coef[1]), float(q_coef[-1])
+            res = q_res
+    # c0 + b1*x + c2*x^2 with x = lat - m, moved to lat 0
+    return c0 - b1 * m + c2 * m * m, b1 - 2.0 * c2 * m, m, res, c2
 
 def _row_centres(length_m: float, rows: int, step: float) -> np.ndarray:
     c = (np.arange(rows) + 0.5) * step
@@ -344,6 +385,11 @@ def build_layout_topography(probes: list[ProbeSet], length_m: float) -> dict | N
     h_raw = np.full(N, np.nan)
     b_raw = np.full(N, np.nan)
     m_raw = np.zeros(N)
+    # WHY 0 and not NaN + _periodic_fill: camber2 is fitted only where the
+    # probes are wide enough, which on racing laps is nowhere; filling a gap
+    # from the nearest cambered row would invent curvature across the width
+    # where nobody measured it. Rows without their own camber2 are flat (0).
+    c_raw = np.zeros(N)
     for r in range(N):
         qs = sorted({(r + k) % N for k in range(-FIT_WINDOW_ROWS, FIT_WINDOW_ROWS + 1)})
         idx = np.concatenate([order[starts[q]:starts[q + 1]] for q in qs])
@@ -358,14 +404,18 @@ def build_layout_topography(probes: list[ProbeSet], length_m: float) -> dict | N
         if not good.all():
             refit = _plane(lat[idx][good], y[idx][good], w[idx][good], ds[good])
             fit = refit if refit is not None else fit
-        h_raw[r], b_raw[r], m_raw[r] = fit[0], fit[1], fit[2]
+        h_raw[r], b_raw[r], m_raw[r], c_raw[r] = fit[0], fit[1], fit[2], fit[4]
 
     has_heights = bool(np.isfinite(h_raw).any())
     bank = _periodic_fill(b_raw, N)
+    camber2 = (gaussian_filter1d(c_raw, SMOOTH_BANK_ROWS, mode="wrap")
+               if has_heights else np.zeros(N))
     # rows fitted without a bank of their own: h was their mean at lat m;
-    # move it to lat 0 with the neighbouring bank
+    # move it to lat 0 with the neighbouring bank (and the smoothed camber2
+    # that lookup_height will add there, 0 unless a cambered row is near)
     flat_rows = np.isfinite(h_raw) & ~np.isfinite(b_raw)
-    h_raw[flat_rows] -= bank[flat_rows] * m_raw[flat_rows]
+    h_raw[flat_rows] -= (bank[flat_rows] * m_raw[flat_rows]
+                         + camber2[flat_rows] * m_raw[flat_rows] ** 2)
     h = _periodic_fill(h_raw, N)
     if has_heights:
         h = gaussian_filter1d(h, SMOOTH_H_ROWS, mode="wrap")
@@ -399,6 +449,9 @@ def build_layout_topography(probes: list[ProbeSet], length_m: float) -> dict | N
         "rows": N,
         "h": rnd(h),
         "bank": rnd(bank),
+        # optional (schema 1; files without it read as 0). 5 decimals: a
+        # useful camber2 is ~0.001-0.01 /m, 3 would keep one digit of it.
+        "camber2": [round(float(v), 5) for v in camber2],
         "n": [int(v) for v in count],
         "lat_min": rnd(lat_min),
         "lat_max": rnd(lat_max),
@@ -412,6 +465,10 @@ def build_layout_topography(probes: list[ProbeSet], length_m: float) -> dict | N
 # ── Lookups ──────────────────────────────────────────────────────────────────
 
 def _interp_rows(layout: dict, key: str, s: np.ndarray) -> np.ndarray:
+    """Row value `key` at s, periodic. A missing optional key (camber2 in
+    files built before it existed) reads 0."""
+    if key not in layout:
+        return np.zeros(np.shape(np.asarray(s, dtype=float)))
     L = float(layout["length_m"])
     c = _row_centres(L, int(layout["rows"]), float(layout["row_step_m"]))
     return np.interp(np.mod(np.asarray(s, dtype=float), L), c,
@@ -419,13 +476,23 @@ def _interp_rows(layout: dict, key: str, s: np.ndarray) -> np.ndarray:
 
 
 def lookup_height(layout: dict, s: np.ndarray, lat: np.ndarray) -> np.ndarray:
-    """Ground height h(s) + bank(s)*lat, periodic in s."""
-    return _interp_rows(layout, "h", s) + _interp_rows(layout, "bank", s) * np.asarray(lat, float)
+    """Ground height h(s) + bank(s)*lat + camber2(s)*lat^2, periodic in s."""
+    lat = np.asarray(lat, float)
+    return (_interp_rows(layout, "h", s) + _interp_rows(layout, "bank", s) * lat
+            + _interp_rows(layout, "camber2", s) * lat * lat)
+
+
+def cross_slope(layout: dict, s: np.ndarray, lat: np.ndarray) -> np.ndarray:
+    """Local bank dh/dlat at (s, lat): bank(s) + 2*camber2(s)*lat (spec §3.6).
+    Equals grade_bank's bank wherever camber2 is 0 or lat is 0."""
+    return (_interp_rows(layout, "bank", s)
+            + 2.0 * _interp_rows(layout, "camber2", s) * np.asarray(lat, float))
 
 
 def grade_bank(layout: dict, s: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """(dh/ds, bank) at s. The grade is a central difference over one row
-    each side of s on the interpolated height."""
+    """(dh/ds, bank) at s, both at lat 0 (the centre path). The grade is a
+    central difference over one row each side of s on the interpolated
+    height. Off the centre path use cross_slope for the local bank."""
     s = np.asarray(s, dtype=float)
     d = float(layout["row_step_m"])
     grade = (_interp_rows(layout, "h", s + d) - _interp_rows(layout, "h", s - d)) / (2 * d)
