@@ -59,6 +59,7 @@ from scipy.optimize import lsq_linear, minimize
 from scipy.sparse.linalg import spsolve
 
 from . import ideal_solver as SV
+from .ideal_car import FRONT, LAM_FLOOR, REAR
 from .ideal_state import G
 from .line_geometry import _menger, line_from_offsets
 from .track_corridor import world_at
@@ -113,11 +114,12 @@ SMOOTH_MAX_S = 0.05              # the penalty on the RESULT must stay below thi
 TRIAGE_ITERS = 25
 ITERS_FINE = 3000                # safety cap; COTA converges in ~1700 (fix round 1)
 ROUNDS_MAX = 8                   # re-knotting rounds per stage
-# CONVERGED = a re-knotting round gains less than this share of the lap
-# (COTA 0.061 s, the test rectangle 0.019 s). WHY relative and this size:
-# measured on COTA (fix round 1) the rounds gained 2.72, 0.065, 0.036 s, each
-# ~100-400 s; a 2 ms rule never stops inside the 15-min budget.
-ROUND_MIN_GAIN_REL = 5e-4
+# CONVERGED = a re-knotting round gains less than this (s).
+# PREVIOUSLY (fix round 1) 0.05 % of the lap (COTA 0.061 s), chosen so the run
+# ended inside the budget: a limit fitted to a budget (review fix round 2).
+# Fix: the 2 ms rule, made affordable by _FastCar and the overshoot penalty:
+# COTA converges in 521 s (rounds 2.497, 0.134, 0.0025, -0.0011 s).
+ROUND_MIN_GAIN_S = 2e-3
 
 MINCURV_REG = 1e-4               # pull towards the previous iterate (straights are flat in kappa), 1/m^2
 MINCURV_FD = 1e-3                # m, the Jacobian's central difference
@@ -570,6 +572,51 @@ def _ctrl_bounds(cor: dict, B: sparse.csr_matrix) -> tuple[np.ndarray, np.ndarra
     return lo, hi
 
 
+# ── A faster view of the car (same numbers) ──────────────────────────────────
+
+class _FastCar:
+    """The fitted CarModel with a faster `axles`: the load terms that do not
+    depend on the longitudinal demand (1 + a v^2 + c gy + d gz + e |gy| per
+    wheel, and the speed term of mu) are kept for the last (v, gy, gz) arrays
+    seen, so ideal_solver.demand_tables' ~36 feasibility calls on the same
+    (n x 32) state only add b gx each time. Everything else is the car's own.
+    WHY: demand_tables was 0.16 of COTA's 0.26 s solve (12/6/2026, fix round
+    2). Measured: solve 0.265 -> 0.150 s, the lap time bit-identical
+    (125.74651671030423 both) and the speed profile equal (max |dv| 0.0).
+    Used only inside the descent; lap_time() keeps the CarModel itself."""
+
+    def __init__(self, car):
+        self._car = car
+        self._coef = np.asarray(car.load.coef, float)
+        self._memo = None
+
+    def __getattr__(self, k):
+        return getattr(self._car, k)
+
+    def _base(self, v, gy, gz):
+        m = self._memo
+        if m is not None and m[0] is v and m[1] is gy and m[2] is gz:
+            return m[3]
+        v2, agy, C = v * v, np.abs(gy), self._coef
+        out = ([1.0 + C[i, 0] * v2 + C[i, 2] * gy + C[i, 3] * gz + C[i, 4] * agy for i in range(4)],
+               (v - 40) / 40)
+        self._memo = (v, gy, gz, out)                    # holds the arrays: `is` stays valid
+        return out
+
+    def axles(self, v, gx, gy, gz):
+        v, gy, gz = (a if isinstance(a, np.ndarray) else np.asarray(a, float) for a in (v, gy, gz))
+        base, vt = self._base(v, gy, gz)
+        mu1, k, c = self._car.mu1, self._car.k, self._car.c
+        out = []
+        for j, idx in enumerate((FRONT, REAR)):
+            a = 0.0
+            for i in idx:
+                lam = np.maximum(base[i] + self._coef[i, 1] * gx, LAM_FLOOR)
+                a = a + 0.5 * mu1[j] * np.maximum(1 - k[j] * (lam - 1) - c[j] * vt, 0.3) * lam
+            out.append(a)
+        return out[0], out[1]
+
+
 # ── The objective with its gradient ──────────────────────────────────────────
 
 def _arrays(layout: dict | None) -> dict | None:
@@ -613,6 +660,8 @@ class _Objective:
 
     def __init__(self, car, cor, topo, B, M, lam, log):
         self.car, self.cor, self.topo, self.B, self.M, self.lam = car, cor, topo, B, M, lam
+        if not isinstance(car, _FastCar) and hasattr(car, "load"):
+            self.car = _FastCar(car)
         self.c = _rows_s(cor)
         self.Bc = B.tocsc()
         self.lo_r, self.hi_r = _row_bounds(cor)
@@ -791,7 +840,7 @@ def _descend(obj: _Objective, p0, lo, hi, deadline: float, name: str, hist: list
 def _stage(car, cor, topo, M, lam, n_start, corner_m, max_iter, deadline, name, hist, t0, log,
            stats, it0=0, min_gain_s=None, skipped=None):
     """One stage: re-knotting rounds (knots ~corner_m in corners) from n_start
-    until a round gains < ROUND_MIN_GAIN_REL of the lap (converged), its
+    until a round gains < ROUND_MIN_GAIN_S (converged), its
     iteration cap or the deadline.
     Returns (n, T, iterations, why, solves, controls, adjoint loose share).
     WHY rounds with new control points: the knots follow the curvature of
@@ -801,7 +850,7 @@ def _stage(car, cor, topo, M, lam, n_start, corner_m, max_iter, deadline, name, 
     descent (12/6/2026)."""
     n_cur, T_cur = n_start, lap_time(car, cor, topo, n_start)
     used, nfev, why, K, loose = 0, 0, "converged", 0, 0.0
-    tol = min_gain_s if min_gain_s is not None else ROUND_MIN_GAIN_REL * T_cur
+    tol = min_gain_s if min_gain_s is not None else ROUND_MIN_GAIN_S
     stats["criterion_s"] = tol
     for rnd in range(ROUNDS_MAX):
         knots = _knots(cor, n_cur, corner_m)
@@ -869,7 +918,7 @@ def optimise(car, cor: dict, topo: dict | None, starts: dict, budget_s: float = 
      failures, round gains, rows past a bound, per start and stage),
      adjoint_loose_share, skipped {name: reason}, convergence_criterion_s (the
      round gain that counts as converged: round_min_gain_s when given, else
-     ROUND_MIN_GAIN_REL of the lap), converged_round_gain_s (the last round's
+     ROUND_MIN_GAIN_S), converged_round_gain_s (the last round's
      gain of the final stage), elapsed_s}."""
     t0 = _time.perf_counter()
     deadline = t0 + budget_s
