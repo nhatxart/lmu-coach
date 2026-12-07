@@ -416,7 +416,7 @@ def _lookup(tab: dict, key: str, i: int, v: float):
 
 
 def solve(car, ln: dict, mode: str = "balanced", refine: bool = True, clamp: bool = True,
-          fast: bool = True, tables=None) -> dict:
+          fast: bool = True, tables=None, ends: tuple[float, float] | None = None) -> dict:
     """Quasi-steady lap on the fixed line (design §5.2 / §5.3).
     mode 'balanced': each axle carries its share (|gy| <= Af and <= Ar).
     mode 'ceiling': |gy| <= s_f Af + s_r Ar (both axles at the limit at once).
@@ -432,7 +432,12 @@ def solve(car, ln: dict, mode: str = "balanced", refine: bool = True, clamp: boo
     search (the reference of test_ideal_solver_fast; refine=False implies it).
     `tables`: optional callable (car, ln, mode, vc) -> the demand_tables dict,
     computed the same way (the optimal line splits it over threads; optimal
-    line design §5.4, fix round 3). None: demand_tables itself."""
+    line design §5.4, fix round 3). None: demand_tables itself.
+    `ends`: optional (v_in, v_out): the line is an OPEN piece of a lap, not a
+    closed one: its first point starts at v_in (at most), its last point is
+    capped at v_out, and nothing wraps from the last point to the first (the
+    optimal line's sector windows, optimal line fix round 4). `time` is then
+    the piece's sum of ds / v. None (default): the closed lap, unchanged."""
     ks, kv, gr, ds = ln["ks"], ln["kv"], ln["grade"], ln["ds"]
     gy0, gz0 = _offsets(ln)
     n = len(ks)
@@ -455,6 +460,9 @@ def solve(car, ln: dict, mode: str = "balanced", refine: bool = True, clamp: boo
         vc = np.where(m, ln["v_clamp"], vc)
         code = np.where(m, 5, code)
     vs = vc.copy()
+    if ends is not None:
+        vs[0] = min(vs[0], float(ends[0]))
+        vs[-1] = min(vs[-1], float(ends[1]))
     scs = _cap_scale(ln)
     # measured power (A1): part of the line, at every level and in every mode
     poff = np.asarray(ln["p_off"], float) if ln.get("p_off") is not None else np.zeros(n)
@@ -512,14 +520,16 @@ def solve(car, ln: dict, mode: str = "balanced", refine: bool = True, clamp: boo
 
     # Values only ever decrease, so the last bound that lowered a point is the
     # one that binds there (the code follows it).
+    fwd = list(range(n)) + [0] if ends is None else list(range(n - 1))
+    bwd = list(range(n - 1, -1, -1)) + [n - 1] if ends is None else list(range(n - 1, 0, -1))
     for _ in range(2):
-        for i in list(range(n)) + [0]:
+        for i in fwd:
             j = (i + 1) % n
             a, why = accel(i, vs[i])
             vn = np.sqrt(max(vs[i] ** 2 + 2 * G * a * ds, 4.0))
             if vn < vs[j]:
                 vs[j], code[j] = vn, why
-        for i in list(range(n - 1, -1, -1)) + [n - 1]:
+        for i in bwd:
             j = (i - 1) % n
             a = brake(i, vs[i])                    # decel available at i, applied over the step before it
             vn = np.sqrt(max(vs[i] ** 2 - 2 * G * a * ds, 4.0))

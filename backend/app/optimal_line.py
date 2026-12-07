@@ -61,9 +61,9 @@ from scipy.sparse.linalg import spsolve
 from . import ideal_solver as SV
 from .ideal_car import FRONT, LAM_FLOOR, REAR
 from .ideal_state import G
-from .line_geometry import _menger, line_from_offsets
-from .track_corridor import world_at
-from .track_topography import _row_centres
+from .line_geometry import GY_SIGN, KAPPA_H_SIGMA_M, VERT_SMOOTH_M, _menger, line_from_offsets
+from .track_corridor import centre_at, world_at
+from .track_topography import _row_centres, cross_slope, lookup_height
 
 OPTIMAL_LINE_VERSION = 1
 MODE = "balanced"
@@ -88,8 +88,8 @@ BOUND_MARGIN_M = 0.005
 FIT_LOSS_S = 2e-3
 FIT_RES_M = 0.01                 # rows missing the line by more than this mark their interval
 FIT_REFINE_MAX = 4
-TABLE_THREADS = 4                # threads for the solver's demand tables in the descent
-TABLE_CHUNK_MIN = 400            # grid points per thread at least
+TABLE_CHUNK = 512                # grid points per demand-table chunk (_ChunkedTables)
+GRAD_THREADS = 1                 # threads for the gradient's geometry groups (1 = serial)
 # apex probes (fix round 3, apex investigation proposal 2)
 PROBE_KAPPA = 1.0 / 250.0       # a corner: the line's |curvature| peaks above this
 PROBE_SEP_M = 60.0               # corners at least this far apart
@@ -269,7 +269,9 @@ def lap_time(car, cor: dict, topo: dict | None, n) -> float:
     default 2 m grid, ideal_solver.solve(car, ln, "balanced", clamp=False);
     no p_off, no v_clamp (§5)."""
     ln = line_from_offsets(_arrays(cor), _arrays(topo), np.asarray(n, float))
-    return float(SV.solve(car, ln, MODE, clamp=False)["time"])
+    # (the demand tables in cache-sized chunks: the same arrays, ~6x faster on
+    # Le Mans; the car itself, not _FastCar)
+    return float(SV.solve(car, ln, MODE, clamp=False, tables=_ChunkedTables(car, fast=False))["time"])
 
 
 def _path_length(cor: dict, c: np.ndarray, n: np.ndarray) -> float:
@@ -356,10 +358,11 @@ def _accel_brake(car, v, gy, gz, gr):
     return np.where(p <= g, p, g), p <= g, dn - car.drag(v) - gr
 
 
-def _adjoint(car, ln: dict, sol: dict, debug: bool = False, ab=None) -> dict:
+def _adjoint(car, ln: dict, sol: dict, debug: bool = False, ab=None, open_ends: bool = False) -> dict:
     """dT/d(ks, kv, gy0, gz0, grade) per grid point and dT/d(ds) of the solved
     lap T = sum ds / v (module docstring). Also the share of points whose
-    parent was found only loosely (> 1e-3 m/s), a check of the chain."""
+    parent was found only loosely (> 1e-3 m/s), a check of the chain.
+    `open_ends`: ln is an open window solved with solve(ends=...)."""
     ks, kv, gr, gy0, gz0 = (np.asarray(ln[k], float) for k in ("ks", "kv", "grade", "gy0", "gz0"))
     ds = float(ln["ds"])
     v, vc = np.asarray(sol["v"], float), np.asarray(sol["vc"], float)
@@ -471,6 +474,14 @@ def _adjoint(car, ln: dict, sol: dict, debug: bool = False, ab=None) -> dict:
     w[1] = np.where(qf < 4.0, 0.0, w[1])
     w[2] = np.where(qb < 4.0, 0.0, w[2])
     w[0] = np.where(vc >= SV.VG[-1] - 1e-9, 0.0, w[0])
+    if open_ends:
+        # an open window (sector, fix round 4): the first and last points'
+        # speeds are held by the rest of the lap (solve(ends=...)); they are
+        # roots without a sensitivity of their own, and nothing wraps
+        w[:, 0] = w[:, n - 1] = 0.0
+        w[0, 0] = w[0, n - 1] = 1.0
+        dvc_gy[[0, n - 1]] = 0.0
+        dvc_gz[[0, n - 1]] = 0.0
 
     # local derivatives of point j's forward / backward candidate
     vfs, vbs = np.maximum(vf, 1e-6), np.maximum(vb, 1e-6)
@@ -640,35 +651,39 @@ def _thread_pool():
     global _TPOOL
     if _TPOOL is None:
         from concurrent.futures import ThreadPoolExecutor
-        _TPOOL = ThreadPoolExecutor(max_workers=TABLE_THREADS)
+        _TPOOL = ThreadPoolExecutor(max_workers=GRAD_THREADS)
     return _TPOOL
 
 
-class _ThreadedTables:
-    """ideal_solver.demand_tables split over TABLE_THREADS threads by grid
-    point (each point's table depends only on that point, so the result is
-    the same array), one _FastCar per chunk (its memo is per object).
-    WHY: demand_tables was 0.67 of Le Mans' 0.79 s solve (6770 points x 32
-    nodes, fix round 3); numpy releases the GIL on these array operations."""
+class _ChunkedTables:
+    """ideal_solver.demand_tables in cache-sized chunks of TABLE_CHUNK grid
+    points, one after the other (each point's table depends only on that
+    point, so the result is the same array; checked bit-identical on Le Mans).
+    WHY: demand_tables works on (n x 32) arrays with ~36 feasibility calls
+    and their temporaries; at 6770 points they are 1.7 MB each and fall out
+    of the core's cache. Le Mans, one core: 0.852 s whole, 0.146 s in chunks
+    of 512 (fix round 4, scratch/r4_chunks.py).
+    PREVIOUSLY (fix round 3) _ThreadedTables: 4 threads of ~1700 points each,
+    0.21-0.24 s; threads over the cache-sized chunks gain nothing more (512:
+    0.103 s with 2 threads, 0.186 s with 4, GIL contention), so the
+    parallelism now comes from worker processes (sectors, starts).
+    A car without `.load` (not a fitted CarModel) is used as it is."""
 
-    def __init__(self, car):
+    def __init__(self, car, fast: bool = True):
         base = car._car if isinstance(car, _FastCar) else car
-        self.cars = [_FastCar(base) for _ in range(TABLE_THREADS)]
+        # PREVIOUSLY _FastCar(base) unconditionally: an AttributeError for a
+        # car without `.load` (review round 4 item 5). Fix: as _Objective does.
+        self.car = _FastCar(base) if (fast and hasattr(base, "load")) else base
 
     def __call__(self, car, ln, mode, vc):
         n = len(ln["ks"])
-        if n < 2 * TABLE_CHUNK_MIN:
-            return SV.demand_tables(self.cars[0], ln, mode, vc)
-        k = min(TABLE_THREADS, n // TABLE_CHUNK_MIN)
-        cuts = np.linspace(0, n, k + 1).astype(int)
+        if n <= TABLE_CHUNK:
+            return SV.demand_tables(self.car, ln, mode, vc)
         keys = [x for x in ("ks", "kv", "gy0", "gz0", "cap_scale") if ln.get(x) is not None]
-
-        def part(i):
-            a, b = cuts[i], cuts[i + 1]
-            sub = {x: np.asarray(ln[x])[a:b] for x in keys}
-            return SV.demand_tables(self.cars[i], sub, mode, vc[a:b])
-
-        outs = list(_thread_pool().map(part, range(k)))
+        outs = []
+        for a in range(0, n, TABLE_CHUNK):
+            b = min(a + TABLE_CHUNK, n)
+            outs.append(SV.demand_tables(self.car, {x: np.asarray(ln[x])[a:b] for x in keys}, mode, vc[a:b]))
         return {x: np.concatenate([o[x] for o in outs]) for x in ("V", "up", "dn", "ok")}
 
 
@@ -717,7 +732,7 @@ class _Objective:
         self.car, self.cor, self.topo, self.B, self.M, self.lam = car, cor, topo, B, M, lam
         if not isinstance(car, _FastCar) and hasattr(car, "load"):
             self.car = _FastCar(car)
-        self.solve_kw = {"tables": _ThreadedTables(self.car)} if TABLE_THREADS > 1 else {}
+        self.solve_kw = {"tables": _ChunkedTables(self.car)}
         # (the adjoint is NOT threaded: its arrays are small and its many short
         # operations contend for the GIL: Le Mans 0.227 s threaded vs 0.112 serial)
         self.ab = None
@@ -731,11 +746,13 @@ class _Objective:
         self.loose = 0.0
         self._groups()
 
-    def _groups(self):
+    def _groups(self, ctrl=None):
+        """Geometry FD groups over the controls `ctrl` (default all)."""
         N, K = int(self.cor["rows"]), self.B.shape[1]
         pad = int(math.ceil(GEOM_REACH_M / float(self.cor["row_step_m"])))
-        self.window = []                                    # padded row mask per control
-        for j in range(K):
+        ctrl = range(K) if ctrl is None else [int(j) for j in ctrl]
+        self.window = {}                                    # padded row mask per control
+        for j in ctrl:
             r = self.Bc.indices[self.Bc.indptr[j]:self.Bc.indptr[j + 1]]
             m = np.zeros(N, bool)
             m[r] = True
@@ -744,9 +761,9 @@ class _Objective:
             ext = (idx[:, None] + np.arange(-pad, pad + 1)[None, :]) % N
             mm = np.zeros(N, bool)
             mm[ext.ravel()] = True
-            self.window.append(mm)
+            self.window[j] = mm
         groups, used = [], []
-        for j in range(K):                                  # greedy, in control order: deterministic
+        for j in ctrl:                                      # greedy, in control order: deterministic
             for g, u in zip(groups, used):
                 if not (u & self.window[j]).any():
                     g.append(j)
@@ -861,7 +878,7 @@ class _Objective:
 
         # groups in threads (fix round 3); summed in group order: deterministic
         gs = range(len(self.groups))
-        parts = list(_thread_pool().map(group, gs)) if TABLE_THREADS > 1 else [group(i) for i in gs]
+        parts = list(_thread_pool().map(group, gs)) if GRAD_THREADS > 1 else [group(i) for i in gs]
         for part_ in parts:
             grad += part_
         grad /= 2 * FD_N_M
@@ -970,7 +987,7 @@ def _fit(car, cor, topo, n, T_n, knots):
 
 
 def _stage(car, cor, topo, M, lam, n_start, corner_m, max_iter, deadline, name, hist, t0, log,
-           stats, it0=0, min_gain_s=None, skipped=None):
+           stats, it0=0, min_gain_s=None, skipped=None, rounds_max=ROUNDS_MAX, param=None, T_start=None):
     """One stage: re-knotting rounds (knots ~corner_m in corners) from n_start
     until a round gains < ROUND_MIN_GAIN_S (converged), its
     iteration cap or the deadline.
@@ -979,13 +996,21 @@ def _stage(car, cor, topo, M, lam, n_start, corner_m, max_iter, deadline, name, 
     the line they are laid on; once the descent has moved the line, the
     corners it now drives have the wrong spacing. Re-knotting on the current
     best gained 0.18 s on the test rectangle after a first "converged"
-    descent (12/6/2026)."""
-    n_cur, T_cur = n_start, lap_time(car, cor, topo, n_start)
+    descent (12/6/2026).
+    `param` (fix round 4): (B, lo, hi, p) with n_start = clip(B p): the first
+    round starts from it when the re-fit would lose more than FIT_LOSS_S.
+    stats["param"] = the parameterisation of the returned line (when one of
+    the rounds produced it)."""
+    n_cur = n_start
+    T_cur = lap_time(car, cor, topo, n_start) if T_start is None else T_start
     used, nfev, why, K, loose = 0, 0, "converged", 0, 0.0
     tol = min_gain_s if min_gain_s is not None else ROUND_MIN_GAIN_S
     stats["criterion_s"] = tol
-    for rnd in range(ROUNDS_MAX):
+    for rnd in range(rounds_max):
         B, lo, hi, p0, fit = _fit(car, cor, topo, n_cur, T_cur, _knots(cor, n_cur, corner_m))
+        if rnd == 0 and param is not None and fit["loss_s"] > FIT_LOSS_S:
+            B, lo, hi, p0 = param                     # (see _prepare_job)
+            fit = dict(fit, kept_previous=True)
         stats.setdefault("fit", []).append(fit)
         K = B.shape[1]
         obj = _Objective(car, cor, topo, B, M, lam, log)
@@ -1009,49 +1034,653 @@ def _stage(car, cor, topo, M, lam, n_start, corner_m, max_iter, deadline, name, 
         stats.setdefault("round_gains_s", []).append(round(gain, 6))
         if T_opt < T_cur:
             n_cur, T_cur = n_opt, T_opt
+            stats["param"] = (B, lo, hi, p_best)
         if why != "converged" or gain < tol:
             break
     return n_cur, T_cur, used, why, nfev, K, loose
 
 
+# ── Sectors: windowed descents between long straights (fix round 4) ─────────
+#
+# WHY (review round 4, D2): one Le Mans evaluation is a full 13.6 km solve
+# (~0.5 s on one core) and L-BFGS-B over ~1000 controls needed > 1500
+# iterations per round and still gained 0.1 s per 300 (fix round 3: 2 x 2400
+# solves, budget-stopped). The lap time is close to additive over pieces
+# separated by long straights: at a straight's top-speed point the speed is
+# the meeting of the acceleration out of the corner before and the braking
+# into the corner after. A sector = the controls between two such points; it
+# is solved on an OPEN window (solve(ends=...)) from a point in the previous
+# straight's acceleration part (speed held: it is set by the lap before) to
+# a point in the next straight's braking part (speed held as a cap: set by
+# the lap after), and the rest of the lap is held (its time scales with the
+# grid step only). Sectors run in parallel worker processes; their new
+# controls are combined and the combined line is CHECKED with lap_time (each
+# sector alone if the combination is not faster). A full-lap round (the
+# fix-round-3 descent) then confirms convergence: a start is converged when a
+# FULL-LAP re-knotting round gains < 2 ms (the same rule as before).
+SECTOR_STRAIGHT_M = 250.0        # a boundary: a stretch below the corner limit at least this long
+SECTOR_SLACK_V = 0.5             # m/s below vc: not corner-limited
+SECTOR_ACCEL_M = 100.0           # the boundary straight's acceleration part at least this long
+SECTOR_BRAKE_M = 60.0            # ... and its braking part
+SECTOR_EDGE_FRAC = 0.6           # window ends this far back into the acceleration / on into the braking part
+SECTOR_ITERS = 250               # L-BFGS-B iteration cap per sector job and round
+SECTOR_ROUNDS_MAX = 24           # rounds per start (sector + full-lap), a deterministic cap
+SPLICE_BLEND_M = 40.0            # the sector splice blends lines over +- this at a boundary
+
+
+def _cyc(a, a0, L):
+    """Distance from a0 forward to a on a lap of length L, in [0, L)."""
+    return np.mod(np.asarray(a, float) - a0, L)
+
+
+def _boundaries(ln: dict, sol: dict) -> list[dict]:
+    """Sector boundaries of a solved closed line: per long straight (a run of
+    points SECTOR_SLACK_V below their corner limit, >= SECTOR_STRAIGHT_M, with
+    an acceleration part >= SECTOR_ACCEL_M and a braking part >= SECTOR_BRAKE_M
+    around its top-speed point P): P, the grid point `a` SECTOR_EDGE_FRAC back
+    into the acceleration part (the entry of the window that starts here) and
+    `b` that far on into the braking part (the exit of the window that ends
+    here), as grid indices and lap_dist. Sorted by lap_dist of P."""
+    v, vc = np.asarray(sol["v"], float), np.asarray(sol["vc"], float)
+    M, ds = len(v), float(ln["ds"])
+    free = v < vc - SECTOR_SLACK_V
+    if free.all() or not free.any():
+        return []
+    start = int(np.argmin(free))                        # a corner-limited point
+    order = (np.arange(M) + start) % M
+    f2 = free[order]
+    out, k = [], 0
+    while k < M:
+        if not f2[k]:
+            k += 1
+            continue
+        j = k
+        while j < M and f2[j]:
+            j += 1
+        pts = order[k:j]
+        k = j
+        cnt = len(pts)
+        top = int(np.argmax(v[pts]))
+        if cnt * ds < SECTOR_STRAIGHT_M or top * ds < SECTOR_ACCEL_M or (cnt - 1 - top) * ds < SECTOR_BRAKE_M:
+            continue
+        a = int(pts[int(round((1.0 - SECTOR_EDGE_FRAC) * top))])
+        b = int(pts[top + int(round(SECTOR_EDGE_FRAC * (cnt - 1 - top)))])
+        P = int(pts[top])
+        out.append(dict(P=P, a=a, b=b, s=float(ln["lap_dist"][P]), s_a=float(ln["lap_dist"][a]),
+                        s_b=float(ln["lap_dist"][b])))
+    return sorted(out, key=lambda d: d["s"])
+
+
+def _sectors(cor: dict, B, ln: dict, sol: dict, bd: list | None = None) -> list[dict]:
+    """The sector jobs' geometry on the line (ln, sol): per pair of
+    consecutive boundaries k, k+1: the grid window idx (a_k .. b_k+1,
+    cyclic), the held speeds v_in = v[a_k], v_out = v[b_k+1], S_out (sum of
+    1 / v over the grid points outside the window), Sm_out (the smoothness
+    sum of squared kappa_h steps outside it), and the free controls: those
+    whose peak lies in [P_k, P_k+1) and whose rows padded by GEOM_REACH_M lie
+    inside the window's rows (2 m spare). [] with fewer than two boundaries
+    (a short lap: the full-lap descent does it)."""
+    bd = _boundaries(ln, sol) if bd is None else bd
+    if len(bd) < 2:
+        return []
+    L, c = float(cor["length_m"]), _rows_s(cor)
+    v = np.asarray(sol["v"], float)
+    M = len(v)
+    Bc = B.tocsc()
+    K = B.shape[1]
+    peak = np.empty(K)
+    lo_s, hi_s = np.empty(K), np.empty(K)                # support relative to its peak (m)
+    for j in range(K):
+        r = Bc.indices[Bc.indptr[j]:Bc.indptr[j + 1]]
+        d = Bc.data[Bc.indptr[j]:Bc.indptr[j + 1]]
+        peak[j] = c[r[int(np.argmax(d))]]
+        rel = (c[r] - peak[j] + L / 2) % L - L / 2
+        lo_s[j], hi_s[j] = rel.min(), rel.max()
+    inv = 1.0 / v
+    kh = np.asarray(ln["kappa_h"], float)
+    d2 = (np.roll(kh, -1) - kh) ** 2                    # step i -> i + 1, held by i
+    out = []
+    for k in range(len(bd)):
+        b0, b1 = bd[k], bd[(k + 1) % len(bd)]
+        n_w = (b1["b"] - b0["a"]) % M + 1
+        idx = (b0["a"] + np.arange(n_w)) % M
+        span = _cyc(b1["s"], b0["s"], L) or L
+        W = _cyc(b1["s_b"], b0["s_a"], L)
+        own = _cyc(peak, b0["s"], L) < span
+        pos = _cyc(peak, b0["s_a"], L)
+        inside = (pos + lo_s - GEOM_REACH_M - 2.0 > 0.0) & (pos + hi_s + GEOM_REACH_M + 2.0 < W)
+        free = np.flatnonzero(own & inside)
+        if not len(free):
+            continue
+        mask = np.ones(M, bool)
+        mask[idx] = False
+        out.append(dict(k=k, idx=idx, free=free, v_in=float(v[b0["a"]]), v_out=float(v[b1["b"]]),
+                        S_out=float(inv[mask].sum()), Sm_out=float(d2.sum() - d2[idx[:-1]].sum()),
+                        s_from=b0["s"], s_to=b1["s"]))
+    return out
+
+
+GRID_PAD = 40                    # grid points each side of a window (the 25 m moving averages twice + slack)
+
+
+def _line_window(cor: dict, topo: dict | None, n: np.ndarray, M: int, g0: int, cnt: int,
+                 rows: tuple) -> dict:
+    """The solver keys of line_from_offsets(cor, topo, n, ds = path / M) at the
+    grid points g0 .. g0 + cnt - 1 (cyclic) only: the row-level steps (path,
+    arc length, curvature with its Gaussian) on the whole lap (cheap: O(rows)),
+    the grid-level steps (interpolation, topography lookups, the two moving
+    averages) on the window padded by GRID_PAD points, which the moving
+    averages and differences do not cross. `rows` = (cx, cz, rx, rz): the
+    corridor centre and right vector per row (world_at is x + n * r).
+    Agrees with line_from_offsets to rounding (test_line_window_matches).
+    WHY: a sector's evaluation called line_from_offsets on the whole 13.6 km
+    lap ~40 times per gradient (2 per geometry group), ~45 % of its time
+    (fix round 4, scratch/r4_win.py)."""
+    L, N = float(cor["length_m"]), int(cor["rows"])
+    c = _rows_s(cor)
+    cx, cz, rx, rz = rows
+    px, pz = cx + n * rx, cz + n * rz
+    seg = np.hypot(np.roll(px, -1) - px, np.roll(pz, -1) - pz)
+    LP = float(seg.sum())
+    sig = np.concatenate([[0.0], np.cumsum(seg[:-1])])
+    frac = (L - c[-1]) / (c[0] + L - c[-1])
+    sor = sig - (sig[-1] + frac * seg[-1] - LP)
+    kap = int(cor["normal_sign"]["value"]) * _menger(px, pz)
+    kap = gaussian_filter1d(kap, KAPPA_H_SIGMA_M / (LP / N), mode="wrap")
+    dse = LP / M
+    pad = GRID_PAD
+    sg = (g0 - pad + np.arange(cnt + 2 * pad)) * dse        # unwrapped arc length
+    xs = np.concatenate([sor - LP, sor, sor + LP])
+    lap = np.mod(np.interp(sg, xs, np.concatenate([c - L, c, c + L])), L)
+    lap = np.minimum(lap, np.nextafter(L, 0.0))
+    ng = np.interp(sg, xs, np.tile(n, 3))
+    kh = np.interp(sg, xs, np.tile(kap, 3))
+    if topo is None:
+        grade = kvert = phi = np.zeros(len(sg))
+    else:
+        w = max(1, int(round(VERT_SMOOTH_M / dse)) | 1)
+        y = lookup_height(topo, lap, ng)
+
+        def dc(a):                                          # central difference, ends copied
+            d = np.empty_like(a)
+            d[1:-1] = (a[2:] - a[:-2]) / (2.0 * dse)
+            d[0], d[-1] = d[1], d[-2]
+            return d
+
+        ma = lambda a: np.convolve(a, np.ones(w) / w, mode="same")      # noqa: E731
+        grade = ma(dc(y))
+        kvert = ma(dc(grade))
+        phi = -np.arctan(cross_slope(topo, lap, ng))
+    s = slice(pad, pad + cnt)
+    kh, kvert, phi, grade = kh[s], kvert[s], phi[s], grade[s]
+    cphi, sphi = np.cos(phi), np.sin(phi)
+    return dict(ks=GY_SIGN * (kh * cphi + kvert * sphi), kv=-kh * sphi + kvert * cphi, grade=grade,
+                gy0=GY_SIGN * sphi, gz0=cphi - 1.0, ds=dse, kappa_h=kh, lap_dist=lap[s])
+
+
+class _WindowObjective(_Objective):
+    """f(x) = the lap time with only the sector's controls x free: the window
+    solved open (ends held), the rest of the lap's time held (sum of ds / v
+    outside it, times the grid step), plus the smoothness and bound penalties
+    of the whole line (only the sector moves them)."""
+
+    KEYS = ("ks", "kv", "gy0", "gz0", "grade")
+
+    def __init__(self, car, cor, topo, B, M, lam, log, p_full, sector):
+        self.p_full = np.asarray(p_full, float).copy()
+        self.free = np.asarray(sector["free"], int)
+        self.idx = np.asarray(sector["idx"], int)
+        self.g0, self.cnt = int(self.idx[0]), len(self.idx)
+        self.ends = (sector["v_in"], sector["v_out"])
+        self.S_out = float(sector["S_out"])
+        self.Sm_out = float(sector["Sm_out"])
+        self._ctrl = self.free
+        super().__init__(car, cor, topo, B, M, lam, log)
+        x, z, hx, hz = centre_at(self.cor, self.c)
+        sg = int(self.cor["normal_sign"]["value"])
+        self.rows = (x, z, sg * hz, -sg * hx)
+
+    def _groups(self, ctrl=None):
+        super()._groups(self._ctrl)
+
+    def full(self, x):
+        p = self.p_full.copy()
+        p[self.free] = x
+        return p
+
+    def geometry(self, n):
+        return _line_window(self.cor, self.topo, n, self.M, self.g0, self.cnt, self.rows)
+
+    def smooth(self, ln) -> float:
+        """The whole line's smoothness term: the window's own kappa_h steps plus
+        the outside ones of the round's line (held), over ds."""
+        k = ln["kappa_h"]
+        return float((np.sum((k[1:] - k[:-1]) ** 2) + self.Sm_out) / ln["ds"])
+
+    def value(self, x):
+        p = self.full(x)
+        ln = self.geometry(self.n_eval(p))
+        try:
+            sol = SV.solve(self.car, ln, MODE, clamp=False, ends=self.ends, **self.solve_kw)
+        except ValueError:
+            return None
+        T = float(sol["time"]) + ln["ds"] * self.S_out
+        return T + self.lam * self.smooth(ln) + self.overshoot(p)[0], T, ln, sol
+
+    def __call__(self, x):
+        x = np.asarray(x, float)
+        out = self.value(x)
+        if out is None:
+            return 1e6, np.zeros_like(x)
+        f, T, ln, sol = out
+        self.nfev += 1
+        if f < self.best[0]:
+            self.best = (f, x.copy(), T)
+        adj = _adjoint(self.car, ln, sol, open_ends=True)
+        self.loose = max(self.loose, adj["loose_share"])
+        p = self.full(x)
+        return f, self.window_gradient(p, ln, adj) + self.overshoot(p)[1][self.free]
+
+    def window_gradient(self, p, ln, adj):
+        """As _Objective.gradient, on the window's grid points only."""
+        raw = self.B @ p
+        n = self.n_eval(p)
+        free_r = (raw >= self.lo_r - CTRL_SLACK_M) & (raw <= self.hi_r + CTRL_SLACK_M)
+        N, K = len(n), len(p)
+        step = float(self.cor["row_step_m"])
+        grow = np.clip((np.asarray(ln["lap_dist"]) / step).astype(int), 0, N - 1)
+        ds = ln["ds"]
+        grad = np.zeros(K)
+        for g, own in zip(self.groups, self.owner):
+            dn = np.zeros(N)
+            for j in g:
+                col = self.Bc.indices[self.Bc.indptr[j]:self.Bc.indptr[j + 1]]
+                dn[col] += self.Bc.data[self.Bc.indptr[j]:self.Bc.indptr[j + 1]]
+            dn *= free_r
+            lp = self.geometry(n + FD_N_M * dn)
+            lm = self.geometry(n - FD_N_M * dn)
+            per = np.zeros(self.cnt)
+            for k in self.KEYS:
+                per += adj[k] * (lp[k] - lm[k])
+            if self.lam:
+                kp, km = lp["kappa_h"], lm["kappa_h"]
+                per[:-1] += self.lam * ((kp[1:] - kp[:-1]) ** 2 - (km[1:] - km[:-1]) ** 2) / ds
+            o = own[grow]
+            m = o >= 0
+            grad += np.bincount(o[m], weights=per[m], minlength=K)
+        grad /= 2 * FD_N_M
+        dL = _dlength_dn(self.cor, self.c, n, self.rx, self.rz)
+        d_ds = adj["ds"] + self.S_out - (self.lam * self.smooth(ln) / ds if self.lam else 0.0)
+        grad += d_ds * (self.Bc.T @ (dL * free_r)) / self.M
+        return grad[self.free]
+
+
+def _sector_job(job: dict) -> dict:
+    """One sector descent (picklable): L-BFGS-B on the window objective from
+    the round's fitted controls; returns the sector's new controls and the
+    window objective before / after (lap-time units)."""
+    logs: list = []
+    car, cor, topo = job["car"], job["cor"], job["topo"]
+    sec = job["sector"]
+    obj = _WindowObjective(car, job.get("cor_probe") or cor, topo, job["B"], job["M"], job["lam"],
+                           logs.append, job["p"], sec)
+    x0 = np.asarray(job["p"], float)[sec["free"]]
+    out = obj.value(x0)
+    f0 = math.inf if out is None else out[0]
+    st: dict = {}
+    (f, x, _T), its, why = _descend(obj, x0, job["lo"][sec["free"]], job["hi"][sec["free"]],
+                                    job["deadline"], job["name"], [], job["t0"], job["cap"], 0, st)
+    res = dict(name=job["name"], k=sec["k"], f0=f0, f=f, x=x0 if x is None else x, its=its, why=why,
+               nfev=obj.nfev, loose=obj.loose, log=logs, stats=st)
+    if job.get("relax"):                                # a probe: then relax on the real corridor
+        obj2 = _WindowObjective(car, cor, topo, job["B"], job["M"], job["lam"], logs.append,
+                                obj.full(res["x"]), sec)
+        (f2, x2, _), its2, why2 = _descend(obj2, res["x"], job["lo"][sec["free"]], job["hi"][sec["free"]],
+                                           job["deadline"], job["name"], [], job["t0"], job["cap"], 0, st)
+        res.update(forced_x=res["x"], x=res["x"] if x2 is None else x2, f=f2, its=its + its2, why=why2,
+                   nfev=obj.nfev + obj2.nfev)
+    return res
+
+
+def _prepare_job(job: dict) -> dict:
+    """A round's set-up for one line (picklable): the B-spline fit on knots
+    laid on the line, the full solve of the fitted line on the descent's grid,
+    and its sectors."""
+    car, cor, topo, M = job["car"], job["cor"], job["topo"], job["M"]
+    n, T = job["n"], job["T"]
+    B, lo, hi, p0, fit = _fit(car, cor, topo, n, T, _knots(cor, n, CTRL_CORNER_M))
+    prev = job.get("param")
+    if prev is not None and fit["loss_s"] > FIT_LOSS_S:
+        # WHY keep the last round's controls when the re-fit loses: n IS
+        # clip(B p) of that parameterisation (no loss), and a lossy re-fit
+        # cost up to 1.6 s per round on Le Mans (fix round 4, run 1), time the
+        # next descent first had to win back
+        B, lo, hi, p0 = prev
+        fit = dict(fit, kept_previous=True)
+    obj = _Objective(car, cor, topo, B, M, job["lam"], lambda *a: None)
+    ln = obj.geometry(obj.n_eval(p0))
+    sol = SV.solve(obj.car, ln, MODE, clamp=False, **obj.solve_kw)
+    bd = _boundaries(ln, sol)
+    secs = _sectors(cor, B, ln, sol, bd) if job.get("sectors", True) else []
+    T_fit = T if fit.get("kept_previous") else lap_time(car, cor, topo, obj.n_of(p0))
+    return dict(name=job["name"], B=B, lo=lo, hi=hi, p0=p0, fit=fit, sectors=secs, T_fit=T_fit,
+                bounds=[d["s"] for d in bd])
+
+
+def _full_round_job(job: dict) -> dict:
+    """One full-lap re-knotting round (fix round 3's descent; picklable)."""
+    logs: list = []
+    stats, skipped, hist = {}, {}, []
+    n, T, its, why, nf, K, loose = _stage(job["car"], job["cor"], job["topo"], job["M"], job["lam"], job["n"],
+                                          CTRL_CORNER_M, job["cap"], job["deadline"], job["name"], hist,
+                                          job["t0"], logs.append, stats, 0, job["min_gain"], skipped,
+                                          rounds_max=1, param=job.get("param"), T_start=job.get("T"))
+    return dict(name=job["name"], n=n, T=T, its=its, why=why, nfev=nf, K=K, loose=loose, log=logs,
+                param=stats.pop("param", None), stats=stats, skipped=skipped)
+
+
+def _default_workers() -> int:
+    """Worker processes when the caller passes none: all cores but two (the
+    app and the OS keep some room), at most 14 (two starts' sectors on Le
+    Mans), at least 1."""
+    import os
+    return max(1, min(14, (os.cpu_count() or 2) - 2))
+
+
+class _Pool:
+    """fn over jobs in worker processes (spawn), results in job order (the
+    outcome does not depend on scheduling or on the number of processes).
+    One pool per optimise call. If processes cannot be created or a worker
+    dies (BrokenProcessPool: no /dev/shm in a container, a sandbox, out of
+    memory), the jobs run serially in this process from then on, with a log
+    line; the results are the same."""
+
+    def __init__(self, workers: int, log):
+        self.workers, self.log, self.ex = max(1, int(workers)), log, None
+
+    def map(self, fn, jobs: list, label: str = "", cost: list | None = None) -> list:
+        """`cost`: optional estimate per job; jobs are handed out longest
+        first (the round waits for the last one), results in job order."""
+        t = _time.time()
+        if self.workers > 1 and len(jobs) > 1:
+            if cost is not None:
+                order = sorted(range(len(jobs)), key=lambda i: (-cost[i], i))
+                res = self.map(fn, [jobs[i] for i in order], label)
+                out = [None] * len(jobs)
+                for i, r in zip(order, res):
+                    out[i] = r
+                return out
+            try:
+                if self.ex is None:
+                    import multiprocessing as mp
+                    from concurrent.futures import ProcessPoolExecutor
+                    self.ex = ProcessPoolExecutor(max_workers=self.workers, mp_context=mp.get_context("spawn"))
+                out = list(self.ex.map(fn, jobs))
+                if label:
+                    self.log(f"[optimal-line] {label}: {len(jobs)} jobs in {_time.time() - t:.1f} s "
+                             f"({min(self.workers, len(jobs))} processes)")
+                return out
+            except Exception as e:                      # BrokenProcessPool, OSError, PermissionError ...
+                from concurrent.futures.process import BrokenProcessPool
+                if not isinstance(e, (BrokenProcessPool, OSError, PermissionError, ImportError, EOFError)):
+                    raise
+                self.log(f"[optimal-line] worker processes unavailable ({type(e).__name__}: {e}); "
+                         "running serially")
+                self.close()
+                self.workers = 1
+        out = [fn(j) for j in jobs]
+        if label:
+            self.log(f"[optimal-line] {label}: {len(jobs)} jobs in {_time.time() - t:.1f} s (serial)")
+        return out
+
+    def close(self):
+        if self.ex is not None:
+            try:
+                self.ex.shutdown(wait=True, cancel_futures=True)
+            except Exception:                           # a broken pool may refuse; nothing to keep
+                pass
+            self.ex = None
+
+
 # ── Whole-start convergence and apex probes (picklable jobs) ─────────────────
 
-def _converge(job: dict) -> dict:
-    """One start to convergence (8 m stage, re-knotting rounds, 2 ms rule),
-    then lambda scaled down and the stage re-run while the smoothness penalty
-    on the line is >= SMOOTH_MAX_S. A module-level function of plain data, so
-    it runs the same in this process or in a worker (deterministic)."""
-    logs: list = []
-    log = logs.append
-    car, cor, topo, M, lam = job["car"], job["cor"], job["topo"], job["M"], job["lam"]
-    name, hist, stats, skipped = job["name"], [], {}, {}
+def _job(item):
+    """Pool dispatcher: (kind, job) -> the job function's result."""
+    kind, job = item
+    return {"sector": _sector_job, "full": _full_round_job, "prepare": _prepare_job,
+            "probe_full": _probe, "probe": _probe_window_job}[kind](job)
+
+
+def _converge_many(ctx: dict, lines: dict, pool: "_Pool", log) -> dict:
+    """Every line of `lines` {name: (n, lambda)} to convergence, together
+    (their jobs share the pool; results do not depend on that).
+
+    Per line, rounds of two kinds (fix round 4):
+    - sector round: knots laid on the line, the fit, its sectors (_sectors),
+      every sector's window descended in parallel, the sectors' controls
+      combined and checked with lap_time (each sector alone, best first, if
+      the combination is not faster). A line without two long straights
+      (a short lap) has no sectors: its rounds are full-lap rounds.
+    - full-lap round: fix round 3's descent over all controls (one
+      re-knotting round), run when a sector round gained < the criterion.
+    CONVERGED = a FULL-LAP round gains < the criterion (2 ms, ROUND_MIN_GAIN_S;
+    `min_gain` overrides): the same rule as before, on the same descent; the
+    sector rounds only bring the line there faster. Then the smoothness
+    penalty check (lambda scaled down and the rounds go on while the penalty
+    on the line is >= SMOOTH_MAX_S, at most 3 times).
+    Stops otherwise at SECTOR_ROUNDS_MAX rounds, an iteration cap of a job
+    (`cap` given) or the deadline (`budget`, not deterministic).
+    Returns {name: {n, T, lam, penalty, lines [(T, n, lam)], converged, why,
+    iterations, solves, controls, loose, round_gains_s, criterion_s,
+    last_gain_s, hist, skipped, log}}."""
+    car, cor, topo, M = ctx["car"], ctx["cor"], ctx["topo"], ctx["M"]
     c = _rows_s(cor)
-    n, T, its, why, nf, K, loose = _stage(car, cor, topo, M, lam, job["n"], CTRL_CORNER_M, job["cap"],
-                                          job["deadline"], name, hist, job["t0"], log, stats, 0,
-                                          job["min_gain"], skipped)
-    st_all, whys, lines = {"fine": stats}, {"fine": why}, [(T, n)]
-    last = "fine"
-    pen = lam * _smooth_term(_line_fixed(cor, topo, c, n, M))
-    for k_re in range(3):
-        if pen < SMOOTH_MAX_S or lam == 0:
+    tol = ctx["min_gain"] if ctx["min_gain"] is not None else ROUND_MIN_GAIN_S
+    st = {}
+    for k, (n, lam) in lines.items():
+        T = lap_time(car, cor, topo, n)
+        st[k] = dict(name=k, n=n, T=T, lam=lam, phase="sector", rounds=0, its=0, nfev=0, loose=0.0,
+                     why=None, done=False, lines=[(T, n, lam)], round_gains=[], hist=[], skipped={},
+                     K=0, k_re=0, last_gain=None, no_sectors=False, sector_rounds=0, full_rounds=0,
+                     param=None)
+
+    def finish(s, why):
+        s["done"], s["why"] = True, why
+
+    while True:
+        act = [s for s in st.values() if not s["done"]]
+        for s in act:
+            if _time.time() > ctx["deadline"]:
+                finish(s, "budget")
+            elif s["rounds"] >= SECTOR_ROUNDS_MAX:
+                finish(s, "max_rounds")
+        act = [s for s in act if not s["done"]]
+        if not act:
             break
-        lam *= SMOOTH_TARGET_S / pen
-        log(f"[optimal-line] {name}: penalty {pen:.3f} s on the line: lambda -> {lam:.4g}")
-        last = f"fine{k_re + 2}"
-        st = {}
-        n, T, its2, why, nf2, K, lo2 = _stage(car, cor, topo, M, lam, n, CTRL_CORNER_M, job["cap"],
-                                              job["deadline"], name, hist, job["t0"], log, st, its,
-                                              job["min_gain"], skipped)
-        its, nf, loose = its + its2, nf + nf2, max(loose, lo2)
-        st_all[last], whys[last] = st, why
-        lines.append((T, n))
-        pen = lam * _smooth_term(_line_fixed(cor, topo, c, n, M))
-    T, n = min(lines, key=lambda x: x[0])
-    gains = st_all[last].get("round_gains_s") or [None]
-    return dict(name=name, n=n, T=T, lines=lines, stats=st_all, stopped=whys, hist=hist,
-                iterations=its, solves=nf, controls=K, loose=loose, skipped=skipped, lam=lam,
-                penalty=pen, log=logs, converged=all(w == "converged" for w in whys.values()),
-                criterion_s=st_all[last].get("criterion_s"), last_gain_s=gains[-1])
+        sec_act = [s for s in act if s["phase"] == "sector"]
+        full_act = [s for s in act if s["phase"] == "full"]
+        preps = pool.map(_job, [("prepare", dict(ctx, n=s["n"], T=s["T"], lam=s["lam"], name=s["name"],
+                                                     param=s["param"]))
+                                for s in sec_act]) if sec_act else []
+        items, owners = [], []
+        for s, pr in zip(sec_act, preps):
+            s["prep"] = pr
+            s["K"] = pr["B"].shape[1]
+            if not pr["sectors"]:
+                s["phase"], s["no_sectors"] = "full", True
+                full_act.append(s)
+                continue
+            for sec in pr["sectors"]:
+                items.append(("sector", dict(ctx, B=pr["B"], p=pr["p0"], lo=pr["lo"], hi=pr["hi"], lam=s["lam"],
+                                             sector=sec, name=f"{s['name']}:sector{sec['k']}")))
+                owners.append(s["name"])
+        for s in full_act:
+            items.append(("full", dict(ctx, n=s["n"], T=s["T"], lam=s["lam"], name=s["name"], cap=ctx["cap_full"],
+                                     param=s["param"])))
+            owners.append(s["name"])
+        labels = sorted({o for o in owners})
+        cost = [len(j["sector"]["free"]) * len(j["sector"]["idx"]) if kind == "sector" else 1e18
+                for kind, j in items]
+        res = pool.map(_job, items, "round " + ", ".join(
+            f"{k} {'sectors' if st[k]['phase'] == 'sector' else 'full lap'}" for k in labels), cost)
+        by = {}
+        for o, (kind, _), r in zip(owners, items, res):
+            by.setdefault(o, []).append((kind, r))
+        for name, rs in by.items():
+            s = st[name]
+            for _, r in rs:
+                for ln_ in r["log"]:
+                    log(ln_)
+                s["its"] += r["its"]
+                s["nfev"] += r["nfev"]
+                s["loose"] = max(s["loose"], r["loose"])
+                s["skipped"].update(r.get("skipped", {}))
+            T_old = s["T"]
+            s["rounds"] += 1
+            if s["phase"] == "sector":
+                n_new, T_new, info, p_new = _combine(ctx, s["prep"], [r for _, r in rs])
+                s["sector_rounds"] += 1
+                capped = any(r["why"] == "max_iter" for _, r in rs) and ctx.get("cap_given")
+                budget = any(r["why"] == "budget" for _, r in rs)
+                gain = T_old - T_new
+                if T_new < T_old:
+                    s["n"], s["T"] = n_new, T_new
+                    pr_ = s["prep"]
+                    s["param"] = (pr_["B"], pr_["lo"], pr_["hi"], p_new)
+                    s["lines"].append((T_new, n_new, s["lam"]))
+                log(f"[optimal-line] {name}: sector round {s['sector_rounds']}, {len(rs)} sectors, "
+                    f"{s['K']} controls: {T_old:.4f} -> {s['T']:.4f} s ({info}; {_time.time() - ctx['t0']:.0f} s)")
+                s["round_gains"].append(round(gain, 6))
+                if budget:
+                    finish(s, "budget")
+                elif capped:
+                    finish(s, "max_iter")
+                elif gain < tol:
+                    s["phase"] = "full"
+            else:
+                (_, r), = rs
+                s["full_rounds"] += 1
+                s["K"] = r["K"]
+                if r["T"] < T_old:
+                    s["n"], s["T"] = r["n"], r["T"]
+                    s["param"] = r["param"]
+                    s["lines"].append((r["T"], r["n"], s["lam"]))
+                gain = T_old - s["T"]
+                s["round_gains"].append(round(gain, 6))
+                s["last_gain"] = gain
+                log(f"[optimal-line] {name}: full-lap round {s['full_rounds']}: {T_old:.4f} -> {s['T']:.4f} s "
+                    f"({r['why']}, {r['nfev']} solves; {_time.time() - ctx['t0']:.0f} s)")
+                if r["why"] == "budget":
+                    finish(s, "budget")
+                elif r["why"] == "max_iter":
+                    finish(s, "max_iter")
+                elif gain < tol:
+                    pen = s["lam"] * _smooth_term(_line_fixed(cor, topo, c, s["n"], M))
+                    if pen >= SMOOTH_MAX_S and s["lam"] > 0 and s["k_re"] < 3:
+                        s["lam"] *= SMOOTH_TARGET_S / pen
+                        s["k_re"] += 1
+                        log(f"[optimal-line] {name}: penalty {pen:.3f} s on the line: lambda -> {s['lam']:.4g}")
+                        s["phase"] = "full" if s["no_sectors"] else "sector"
+                    else:
+                        finish(s, "converged")
+                else:
+                    s["phase"] = "full" if s["no_sectors"] else "sector"
+            s["hist"].append({"start": name, "iter": s["its"], "round": s["rounds"], "time_s": round(s["T"], 5),
+                              "elapsed_s": round(_time.time() - ctx["t0"], 2)})
+    out = {}
+    for k, s in st.items():
+        T, n, lam = min(s["lines"], key=lambda x: x[0])
+        out[k] = dict(name=k, n=n, T=T, lam=lam, penalty=lam * _smooth_term(_line_fixed(cor, topo, c, n, M)),
+                      lines=s["lines"], converged=s["why"] == "converged", why=s["why"], iterations=s["its"],
+                      solves=s["nfev"], controls=s["K"], loose=s["loose"], round_gains_s=s["round_gains"],
+                      criterion_s=tol, last_gain_s=s["last_gain"], hist=s["hist"], skipped=s["skipped"],
+                      sector_rounds=s["sector_rounds"], full_rounds=s["full_rounds"])
+    return out
+
+
+def _combine(ctx: dict, prep: dict, results: list) -> tuple[np.ndarray, float, str, np.ndarray]:
+    """The round's line from its sectors' results: all improved sectors at
+    once, checked with lap_time; if that is not faster than the fitted line,
+    sector by sector (largest predicted gain first), each kept only when the
+    lap time improves. Returns (n, T, a note, the controls p of n)."""
+    car, cor, topo = ctx["car"], ctx["cor"], ctx["topo"]
+    lo_r, hi_r = _row_bounds(cor)
+    B, p0 = prep["B"], prep["p0"]
+    n_of = lambda p: np.minimum(np.maximum(B @ p, lo_r), hi_r)      # noqa: E731
+    secs = {s["k"]: s for s in prep["sectors"]}
+    better = [r for r in results if r["f"] < r["f0"] - 1e-9]
+    pred = sum(r["f0"] - r["f"] for r in better)
+    T_fit = prep["T_fit"]
+    if not better:
+        return n_of(p0), T_fit, "no sector improved", p0
+    p = p0.copy()
+    for r in better:
+        p[secs[r["k"]]["free"]] = r["x"]
+    n_all = n_of(p)
+    try:
+        T_all = lap_time(car, cor, topo, n_all)
+    except ValueError:
+        T_all = math.inf
+    if T_all < T_fit:
+        return n_all, T_all, f"predicted {pred:.4f} s, combined {T_fit - T_all:.4f} s", p
+    p, T_cur, kept = p0.copy(), T_fit, 0
+    for r in sorted(better, key=lambda r: (-(r["f0"] - r["f"]), r["k"])):
+        q = p.copy()
+        q[secs[r["k"]]["free"]] = r["x"]
+        try:
+            Tq = lap_time(car, cor, topo, n_of(q))
+        except ValueError:
+            continue
+        if Tq < T_cur:
+            p, T_cur, kept = q, Tq, kept + 1
+    return n_of(p), T_cur, f"predicted {pred:.4f} s, combined slower ({T_all - T_fit:+.4f} s): {kept} kept one by one", p
+
+
+def _sector_splice(ctx: dict, lines: dict, bnd_s: list, log) -> dict | None:
+    """R8 D3 / review round 4 item 2: lap time is close to additive over the
+    sectors (boundaries at long straights' top-speed points, `bnd_s`), so per
+    sector the faster of the converged lines is taken and the pieces are
+    blended over +-SPLICE_BLEND_M on the straights. Returns {n, T, predicted,
+    choice {sector: name}, sector_times} or None (one line, or every sector
+    from the same line)."""
+    car, cor, topo = ctx["car"], ctx["cor"], ctx["topo"]
+    names = sorted(lines)
+    if len(names) < 2 or len(bnd_s) < 2:
+        return None
+    bnd = np.sort(np.asarray(bnd_s, float))
+    Kb = len(bnd)
+    times = {}
+    for k in names:
+        ln = line_from_offsets(cor, topo, lines[k])
+        sol = SV.solve(car, ln, MODE, clamp=False, tables=_ChunkedTables(car, fast=False))
+        sec = (np.searchsorted(bnd, np.asarray(ln["lap_dist"]), side="right") - 1) % Kb
+        times[k] = np.bincount(sec, weights=ln["ds"] / np.asarray(sol["v"]), minlength=Kb)
+    choice = [min(names, key=lambda k: (times[k][j], names.index(k))) for j in range(Kb)]
+    if len(set(choice)) < 2:
+        return None
+    L, c = float(cor["length_m"]), _rows_s(cor)
+    stacked = np.stack([np.asarray(lines[k], float) for k in names])
+    ci = np.asarray([names.index(k) for k in choice])
+    sec_r = (np.searchsorted(bnd, c, side="right") - 1) % Kb
+    n = stacked[ci[sec_r], np.arange(len(c))]
+    for j in range(Kb):                                 # boundary j: sector j-1 -> sector j
+        a, b = ci[(j - 1) % Kb], ci[j]
+        if a == b:
+            continue
+        d = (c - bnd[j] + L / 2) % L - L / 2
+        m = np.abs(d) < SPLICE_BLEND_M
+        w = 0.5 - 0.5 * np.cos(np.pi * (d[m] + SPLICE_BLEND_M) / (2 * SPLICE_BLEND_M))
+        n[m] = stacked[a][m] + w * (stacked[b][m] - stacked[a][m])
+    n = clip_to_bounds(cor, n)[0]
+    try:
+        T = lap_time(car, cor, topo, n)
+    except ValueError:
+        return None
+    pred = float(sum(times[k][j] for j, k in enumerate(choice)))
+    log(f"[optimal-line] sector splice: {Kb} sectors from {dict(zip(range(Kb), choice))}: "
+        f"predicted {pred:.4f} s, lap {T:.4f} s")
+    return dict(n=n, T=T, predicted=pred, choice=dict(enumerate(choice)),
+                sector_times={k: [round(float(x), 4) for x in times[k]] for k in names})
 
 
 def _corners(cor: dict, n: np.ndarray) -> list[dict]:
@@ -1136,15 +1765,41 @@ def _probe(job: dict) -> dict:
                 stopped=w2, converged=(w2 == "converged"), log=logs, skipped=sk)
 
 
-def _map(fn, jobs: list, workers: int) -> list:
-    """fn over jobs, in worker processes when workers > 1 (spawn; results in
-    job order, so the outcome does not depend on scheduling)."""
-    if workers <= 1 or len(jobs) <= 1:
-        return [fn(j) for j in jobs]
-    import multiprocessing as mp
-    from concurrent.futures import ProcessPoolExecutor
-    with ProcessPoolExecutor(max_workers=min(workers, len(jobs)), mp_context=mp.get_context("spawn")) as ex:
-        return list(ex.map(fn, jobs))
+def _probe_window_job(job: dict) -> dict:
+    """One apex probe on its sector's window (fix round 4): the line shifted
+    smoothly by d at the corner (as _probe), descended on the probe corridor,
+    relaxed on the real one, then scored with lap_time on the whole lap."""
+    car, cor, topo = job["car"], job["cor"], job["topo"]
+    B, p0, sec, cn, d = job["B"], job["p"], job["sector"], job["corner"], job["d"]
+    lo_r, hi_r = _row_bounds(cor)
+    n_fit = np.minimum(np.maximum(B @ p0, lo_r), hi_r)
+    pc, kind = _probe_corridor(cor, n_fit, cn, d)
+    c, L = _rows_s(cor), float(cor["length_m"])
+    dist = np.abs((c - cn["s"] + L / 2) % L - L / 2)
+    bump = 0.5 - 0.5 * np.cos(np.pi * np.clip((PROBE_HALF_M + 40.0 - dist) / 40.0, 0.0, 1.0))
+    sgn = -cn["side"] if kind == "wider" else cn["side"]
+    delta = clip_to_bounds(pc, n_fit + sgn * d * bump)[0] - n_fit
+    free = sec["free"]
+    Bf = B.tocsc()[:, free]
+    x0 = np.clip(p0[free] + lsq_linear(Bf, delta, method="trf", lsq_solver="lsmr", tol=1e-10).x,
+                 job["lo"][free], job["hi"][free])
+    p = p0.copy()
+    p[free] = x0
+    name = f"probe{job['k']}:{kind}"
+    r = _sector_job(dict(job, p=p, cor_probe=pc, relax=True, name=name))
+    out = dict(k=job["k"], kind=kind, ok=True, solves=r["nfev"], log=r["log"], stopped=r["why"],
+               converged=r["why"] == "converged", its=r["its"])
+    try:
+        pf = p.copy()
+        pf[free] = r["forced_x"]
+        out["forced_T"] = lap_time(car, cor, topo, clip_to_bounds(pc, B @ pf)[0])
+        pr = p.copy()
+        pr[free] = r["x"]
+        out["n"] = np.minimum(np.maximum(B @ pr, lo_r), hi_r)
+        out["T"] = lap_time(car, cor, topo, out["n"])
+    except ValueError as e:
+        return dict(k=job["k"], kind=kind, ok=False, note=str(e), solves=r["nfev"], log=r["log"])
+    return out
 
 
 def _splice(base: np.ndarray, other: np.ndarray, c: np.ndarray, L: float, s0: float) -> np.ndarray:
@@ -1157,50 +1812,53 @@ def _splice(base: np.ndarray, other: np.ndarray, c: np.ndarray, L: float, s0: fl
 
 def optimise(car, cor: dict, topo: dict | None, starts: dict, budget_s: float = 900.0,
              log=print, max_iter: int | None = None, round_min_gain_s: float | None = None,
-             workers: int = 1, apex_probes: bool = True) -> dict:
+             workers: int | None = None, apex_probes: bool = True) -> dict:
     """Minimum lap time from the starts (§5.3, R4, R8 D3). `starts`: {name: n
     per corridor row} (A = min_curvature, B = the driven line, extra starts
     from laps that beat the line; each clipped to the bounds first).
 
-    Schedule (fix round 3):
-    1. EVERY start to convergence (8 m knots in corners, 30 m on straights,
-       re-knotted per round until a round gains < 2 ms; lambda scaled down
-       and re-run while the smoothness penalty on the line is >= 0.05 s). In
-       `workers` processes when > 1 (same results as serial).
-       PREVIOUSLY (fix rounds 1-2) a 25-iteration triage chose ONE start to
-       converge; D3 (spec R8) needs the spread of converged starts.
-    2. Apex probes on the best converged line (`apex_probes`): per corner the
-       apex forced PROBE_D_M wider (apex on the inside edge) or tighter, the
-       descent on that corridor, then relaxed on the real one (apex
-       investigation proposal 2). Improving probes are spliced into the best
-       line one by one (kept only when lap_time improves), then one more
-       stage to convergence from the merged line.
-       WHY: the descent converges into one of many near-equal local optima
-       and does not cross to an apex on the other side of a ridge (24 deg
-       outside bank: inside edge 36.49 s vs a >= 1 m wider apex <= 36.31 s).
-    Every raw start, every converged line and every probe line is a
-    candidate; the result is the best by lap_time(), so time_s <= every
-    start's own time (V-T1).
+    Schedule (fix round 4):
+    1. EVERY start to convergence (_converge_many: sector rounds in parallel
+       worker processes, then full-lap re-knotting rounds; converged = a
+       full-lap round gains < 2 ms; lambda scaled down while the smoothness
+       penalty on the line is >= 0.05 s).
+    2. Sector splice (review round 4 item 2): the converged lines differ by
+       local optima (COTA, fix round 3: A 122.757 vs B 121.451 s); per
+       sector the faster line's piece is taken (_sector_splice) and the
+       spliced line converged again ("splice").
+    3. Apex probes on the best line (`apex_probes`): per corner whose apex is
+       ON the inside edge, the apex forced PROBE_D_M wider on the corner's
+       sector window, then relaxed on the real corridor; improving probes are
+       spliced in one by one (kept when lap_time improves) and the merged line
+       converged again ("probes"). WHY only corners at the edge and one
+       depth (review round 4, D2): the probes exist to cross the ridge to a
+       wider apex where a bank pays (apex investigation Q4); "tighter"
+       probes of off-edge apexes never won in the fix-round-3 runs.
+    Every raw start and every line of every round is a candidate; the result
+    is the best by lap_time(), so time_s <= every start's own time (V-T1).
 
-    D3: `time_range_s` = [best, worst] over the CONVERGED results (each start's
-    converged line and each converged probe variant); `converged_lines`
-    {name: n} keeps them for per-corner spreads; `converged_times_s` their
-    lap times.
+    D3: `time_range_s` = [best, worst] over the CONVERGED runs: each start,
+    the splice and the probes re-convergence (`converged_times_s`,
+    `converged_lines`). The forced probe variants are NOT in it; they are in
+    `probes` (one entry per probe with its time and whether it converged).
 
-    Stopping: convergence (2 ms rule, `round_min_gain_s` overrides) or the
-    iteration caps (ITERS_FINE / PROBE_ITERS, `max_iter` per stage when given);
-    deterministic. The wall clock (budget_s) is a safety net; a stage it stops
-    marks `deterministic: False`.
+    `workers`: processes (None: _default_workers(), all cores but two, <= 14);
+    1 = serial in this process. Results do not depend on it.
+    Stopping: convergence (2 ms rule, `round_min_gain_s` overrides), the caps
+    (SECTOR_ROUNDS_MAX rounds; `max_iter` per descent job when given, else
+    SECTOR_ITERS per sector job and ITERS_FINE per full-lap round); the wall
+    clock (budget_s) is a safety net: a run it stops is `deterministic: False`.
 
     lambda (§5.3): calibrated so the penalty is SMOOTH_TARGET_S on the DRIVEN
     line (B); without B on the first start that is not A, else on the
-    centre line; `smooth_penalty_s` = the penalty on the RESULT (< 0.05 s).
+    centre line. `lambda` and `smooth_penalty_s` are those of the run that
+    produced the result (review round 4 item 6).
 
-    Returns {n, time_s, start, history, starts {name: best time from it},
+    Returns {n, time_s, start, via, history, starts {name: best time from it},
      start_raw, time_range_s, converged_times_s, converged_lines, probes,
-     lambda, lambda_line, smooth_penalty_s, controls, solves, iterations,
-     stopped, deterministic, descent, adjoint_loose_share, skipped,
-     convergence_criterion_s, converged_round_gain_s, elapsed_s}."""
+     splice, lambda, lambda_line, smooth_penalty_s, controls, solves,
+     iterations, stopped, deterministic, adjoint_loose_share, skipped,
+     convergence_criterion_s, converged_round_gain_s, workers, elapsed_s}."""
     t0 = _time.time()
     deadline = t0 + budget_s
     if not starts:
@@ -1227,113 +1885,139 @@ def optimise(car, cor: dict, topo: dict | None, starts: dict, budget_s: float = 
     M = max(int(round(_path_length(cor, c, n_cal) / SV.DS)), 8)
     S_cal = _smooth_term(_line_fixed(cor, topo, c, n_cal, M))
     lam0 = SMOOTH_TARGET_S / S_cal if S_cal > 0 else 0.0
+    workers = _default_workers() if workers is None else max(1, int(workers))
     log(f"[optimal-line] {len(names)} start(s), {cor['rows']} rows, grid {M}, "
         f"lambda {lam0:.4g} ({SMOOTH_TARGET_S} s on the {cal} line), workers {workers}")
-    cap = ITERS_FINE if max_iter is None else max_iter
     order = {nm: i for i, nm in enumerate(names)}
-    cands = [(raw_times[k], order[k], k, raw[k], "start") for k in names]
-    hist = [{"start": k, "iter": 0, "time_s": round(raw_times[k], 5), "f": None, "elapsed_s": 0.0}
-            for k in names]
+    # candidates: (T, start order, start name, n, via, lambda)
+    cands = [(raw_times[k], order[k], k, raw[k], "start", lam0) for k in names]
+    hist = [{"start": k, "iter": 0, "time_s": round(raw_times[k], 5), "elapsed_s": 0.0} for k in names]
     out_starts = dict(raw_times)
-    base = dict(car=car, cor=cor, topo=topo, M=M, cap=cap, deadline=deadline, t0=t0,
-                min_gain=round_min_gain_s)
+    cap_given = max_iter is not None
+    ctx = dict(car=car, cor=cor, topo=topo, M=M, deadline=deadline, t0=t0, min_gain=round_min_gain_s,
+               cap=(max_iter if cap_given else SECTOR_ITERS), cap_given=cap_given)
+    ctx_full_cap = max_iter if cap_given else ITERS_FINE
+    pool = _Pool(workers, log)
+    solves, iters, ctrls, loose, stopped = 0, {}, {}, 0.0, {}
+    conv_lines, conv_times, crit, last_gain = {}, {}, None, None
 
-    # 1. every start to convergence
-    res = _map(_converge, [dict(base, lam=lam0, n=raw[k], name=k) for k in names], workers)
-    solves, iters, ctrls, loose, stopped, stats = 0, {}, {}, 0.0, {}, {}
-    conv_lines, conv_times = {}, {}
-    lam_of = {}
-    for r in res:
-        k = r["name"]
-        for ln_ in r["log"]:
-            log(ln_)
-        hist += r["hist"]
-        solves += r["solves"]
-        iters[k] = r["iterations"]
-        ctrls[k] = r["controls"]
-        loose = max(loose, r["loose"])
-        stats[k] = r["stats"]
-        skipped.update(r["skipped"])
-        lam_of[k] = r["lam"]
-        for lab, w in r["stopped"].items():
-            stopped[f"{k}:{lab}"] = w
-        for T_, n_ in r["lines"]:
-            cands.append((T_, order[k], k, n_, "converge"))
-        out_starts[k] = min(out_starts[k], r["T"])
-        if r["converged"]:
-            conv_lines[k], conv_times[k] = r["n"], r["T"]
-        log(f"[optimal-line] start {k}: {raw_times[k]:.4f} -> {r['T']:.4f} s "
-            f"({'converged' if r['converged'] else r['stopped']}, {r['solves']} solves)")
-    best_r = min(res, key=lambda r: (r["T"], order[r["name"]]))
-    crit, last_gain = best_r["criterion_s"], best_r["last_gain_s"]
-
-    # 2. apex probes on the best converged line
-    probes = []
-    if apex_probes:
-        nb, Tb, kb = best_r["n"], best_r["T"], best_r["name"]
-        lam_b = lam_of[kb]
-        corners = _corners(cor, nb)
-        pairs = [(cn, d) for cn in corners for d in PROBE_D_M]
-        jobs = [dict(base, lam=lam_b, n=nb, corner=cn, d=d, k=i) for i, (cn, d) in enumerate(pairs)]
-        pres = _map(_probe, jobs, workers)
-        merged, Tm = nb, Tb
-        for pr, (cn, d_) in sorted(zip(pres, pairs), key=lambda x: (x[0].get("T", math.inf), x[0]["k"])):
-            for ln_ in pr["log"]:
-                log(ln_)
-            solves += pr["solves"]
-            info = {"corner_s": round(cn["s"], 1), "kind": pr["kind"], "d_m": d_, "at_edge": cn["at_edge"],
-                    "ok": pr["ok"]}
-            if pr["ok"]:
-                skipped.update(pr.get("skipped", {}))
-                info.update(time_s=pr["T"], forced_time_s=pr["forced_T"], gain_s=Tb - pr["T"],
-                            converged=pr["converged"])
-                stopped[f"probe{pr['k']}"] = pr["stopped"]
-                cands.append((pr["T"], order[kb], kb, pr["n"], f"probe{pr['k']}"))
-                if pr["converged"]:
-                    conv_lines[f"probe{pr['k']}"], conv_times[f"probe{pr['k']}"] = pr["n"], pr["T"]
-                if Tb - pr["T"] > ROUND_MIN_GAIN_S:
-                    trial = clip_to_bounds(cor, _splice(merged, pr["n"], c, L, cn["s"]))[0]
-                    try:
-                        Tt = lap_time(car, cor, topo, trial)
-                    except ValueError:
-                        Tt = math.inf
-                    info["spliced"] = bool(Tt < Tm - ROUND_MIN_GAIN_S)
-                    if info["spliced"]:
-                        merged, Tm = trial, Tt
-            else:
-                info["note"] = pr.get("note")
-            probes.append(info)
-        if Tm < Tb - ROUND_MIN_GAIN_S:
-            cands.append((Tm, order[kb], kb, merged, "probes-merged"))
-            r = _converge(dict(base, lam=lam_b, n=merged, name="probes"))
-            for ln_ in r["log"]:
-                log(ln_)
+    def absorb(res: dict, owner_of=None):
+        nonlocal solves, loose, crit, last_gain
+        for k, r in res.items():
+            owner = owner_of or k
+            hist.extend(r["hist"])
             solves += r["solves"]
-            for lab, w in r["stopped"].items():
-                stopped[f"probes:{lab}"] = w
-            for T_, n_ in r["lines"]:
-                cands.append((T_, order[kb], kb, n_, "probes"))
+            iters[k] = iters.get(k, 0) + r["iterations"]
+            ctrls[k] = r["controls"]
+            loose = max(loose, r["loose"])
+            skipped.update(r["skipped"])
+            stopped[k] = r["why"]
+            for T_, n_, lam_ in r["lines"]:
+                cands.append((T_, order[owner], owner, n_, k if owner_of else "converge", lam_))
             if r["converged"]:
-                conv_lines["probes"], conv_times["probes"] = r["n"], r["T"]
-                crit, last_gain = r["criterion_s"], r["last_gain_s"]
-        log(f"[optimal-line] apex probes: {len(corners)} corners, "
-            f"{sum(1 for p in probes if p.get('spliced'))} spliced, {Tb:.4f} -> {Tm:.4f} s")
+                conv_lines[k], conv_times[k] = r["n"], r["T"]
+            log(f"[optimal-line] {k}: -> {r['T']:.4f} s ({r['why']}, {r['solves']} solves, "
+                f"{r['sector_rounds']} sector + {r['full_rounds']} full-lap rounds)")
 
-    T_best, _, name_best, n_best, via = min(cands, key=lambda x: (x[0], x[1]))
+    try:
+        # 1. every start to convergence
+        # (a full-lap round's iteration cap is ITERS_FINE unless max_iter is given)
+        ctx["cap_full"] = ctx_full_cap
+        res = _converge_many(ctx, {k: (raw[k], lam0) for k in names}, pool, log)
+        absorb(res)
+        for k in names:
+            out_starts[k] = min(out_starts[k], res[k]["T"])
+        best_k = min(names, key=lambda k: (res[k]["T"], order[k]))
+        nb, Tb, lam_b = res[best_k]["n"], res[best_k]["T"], res[best_k]["lam"]
+        crit, last_gain = res[best_k]["criterion_s"], res[best_k]["last_gain_s"]
+
+        # 2. sector splice of the converged lines
+        splice = None
+        if len(names) > 1 and _time.time() < deadline:
+            prep = _prepare_job(dict(ctx, n=nb, T=Tb, lam=lam_b, name=best_k))
+            sp = _sector_splice(ctx, {k: res[k]["n"] for k in names}, prep["bounds"], log)
+            if sp is not None:
+                splice = dict(time_s=sp["T"], predicted_s=sp["predicted"], choice=sp["choice"],
+                              sector_times=sp["sector_times"], before_s=Tb)
+                cands.append((sp["T"], order[best_k], best_k, sp["n"], "splice-raw", lam_b))
+                tol = round_min_gain_s if round_min_gain_s is not None else ROUND_MIN_GAIN_S
+                if sp["predicted"] < Tb - tol:
+                    r2 = _converge_many(ctx, {"splice": (sp["n"], lam_b)}, pool, log)
+                    absorb(r2, owner_of=best_k)
+                    splice.update(converged_time_s=r2["splice"]["T"], converged=r2["splice"]["converged"])
+                    if r2["splice"]["T"] < Tb:
+                        nb, Tb, lam_b = r2["splice"]["n"], r2["splice"]["T"], r2["splice"]["lam"]
+                        crit, last_gain = r2["splice"]["criterion_s"], r2["splice"]["last_gain_s"]
+
+        # 3. apex probes on the best line
+        probes = []
+        if apex_probes and _time.time() < deadline:
+            prep = _prepare_job(dict(ctx, n=nb, T=Tb, lam=lam_b, name="probes"))
+            corners = [cn for cn in _corners(cor, nb) if cn["at_edge"]]
+            items, pairs = [], []
+            for i, cn in enumerate(corners):
+                for d in PROBE_D_M:
+                    sec = next((s for s in prep["sectors"]
+                                if _cyc(cn["s"], s["s_from"], L) < (_cyc(s["s_to"], s["s_from"], L) or L)), None)
+                    if sec is not None:
+                        items.append(("probe", dict(ctx, B=prep["B"], p=prep["p0"], lo=prep["lo"], hi=prep["hi"],
+                                                    lam=lam_b, sector=sec, corner=cn, d=d, k=len(pairs))))
+                    else:                                # no sectors: the full-lap probe
+                        items.append(("probe_full", dict(ctx, cap=min(PROBE_ITERS, ctx["cap"] if cap_given
+                                                                      else PROBE_ITERS),
+                                                         lam=lam_b, n=nb, corner=cn, d=d, k=len(pairs))))
+                    pairs.append((cn, d))
+            pres = pool.map(_job, items, f"apex probes ({len(corners)} corners at the edge)") if items else []
+            merged, Tm = nb, Tb
+            for pr, (cn, d_) in sorted(zip(pres, pairs), key=lambda x: (x[0].get("T", math.inf), x[0]["k"])):
+                for ln_ in pr["log"]:
+                    log(ln_)
+                solves += pr["solves"]
+                info = {"corner_s": round(cn["s"], 1), "kind": pr["kind"], "d_m": d_, "at_edge": cn["at_edge"],
+                        "ok": pr["ok"]}
+                if pr["ok"]:
+                    skipped.update(pr.get("skipped", {}))
+                    info.update(time_s=pr["T"], forced_time_s=pr["forced_T"], gain_s=Tb - pr["T"],
+                                converged=pr["converged"], stopped=pr["stopped"])
+                    stopped[f"probe{pr['k']}"] = pr["stopped"]
+                    cands.append((pr["T"], order[best_k], best_k, pr["n"], f"probe{pr['k']}", lam_b))
+                    if Tb - pr["T"] > ROUND_MIN_GAIN_S:
+                        trial = clip_to_bounds(cor, _splice(merged, pr["n"], c, L, cn["s"]))[0]
+                        try:
+                            Tt = lap_time(car, cor, topo, trial)
+                        except ValueError:
+                            Tt = math.inf
+                        info["spliced"] = bool(Tt < Tm - ROUND_MIN_GAIN_S)
+                        if info["spliced"]:
+                            merged, Tm = trial, Tt
+                else:
+                    info["note"] = pr.get("note")
+                probes.append(info)
+            if Tm < Tb - ROUND_MIN_GAIN_S:
+                cands.append((Tm, order[best_k], best_k, merged, "probes-merged", lam_b))
+                r3 = _converge_many(ctx, {"probes": (merged, lam_b)}, pool, log)
+                absorb(r3, owner_of=best_k)
+                if r3["probes"]["converged"] and r3["probes"]["T"] < Tb:
+                    crit, last_gain = r3["probes"]["criterion_s"], r3["probes"]["last_gain_s"]
+            log(f"[optimal-line] apex probes: {len(corners)} corners at the edge, "
+                f"{sum(1 for p in probes if p.get('spliced'))} spliced, {Tb:.4f} -> {Tm:.4f} s")
+    finally:
+        pool.close()
+
+    T_best, _, name_best, n_best, via, lam_res = min(cands, key=lambda x: (x[0], x[1]))
     n_best, _ = clip_to_bounds(cor, n_best)
-    lam_res = lam_of.get(name_best, lam_of[best_r["name"]])
     pen_best = lam_res * _smooth_term(_line_fixed(cor, topo, c, n_best, M))
     rng = [float(min(conv_times.values())), float(max(conv_times.values()))] if conv_times else None
-    log(f"[optimal-line] result {T_best:.4f} s from {name_best} ({solves} solves, "
+    log(f"[optimal-line] result {T_best:.4f} s from {name_best} via {via} ({solves} solves, "
         f"{_time.time() - t0:.0f} s); converged range {rng}")
     for k in names:
-        out_starts[k] = min(out_starts[k], *(T_ for T_, _, nm, _, _ in cands if nm == k))
+        out_starts[k] = min(out_starts[k], *(T_ for T_, _, nm, _, _, _ in cands if nm == k))
     return dict(n=n_best, time_s=float(T_best), start=name_best, via=via, history=hist,
                 starts=out_starts, start_raw=raw_times, time_range_s=rng, converged_times_s=conv_times,
-                converged_lines=conv_lines, probes=probes,
+                converged_lines=conv_lines, probes=probes, splice=splice,
                 **{"lambda": lam_res}, lambda_line=cal, smooth_penalty_s=pen_best,
                 controls=ctrls, solves=solves, iterations=iters, stopped=stopped,
                 deterministic=all(v != "budget" for v in stopped.values()),
-                descent=stats, adjoint_loose_share=loose, skipped=skipped,
-                convergence_criterion_s=crit, converged_round_gain_s=last_gain,
+                adjoint_loose_share=loose, skipped=skipped,
+                convergence_criterion_s=crit, converged_round_gain_s=last_gain, workers=workers,
                 elapsed_s=round(_time.time() - t0, 2))
