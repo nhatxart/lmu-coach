@@ -124,6 +124,10 @@ def flat_rect():
 # the best two-arc line by 0.08 s on the same lap. Derivative-free search
 # (Powell over the corner's 37 controls) found no later apex either. Strict:
 # if the method ever gets there, the marker must go.
+# Fix round 1 (review I-2): not the smoothness penalty: lambda 0 -> apex
+# +0.75 m (37.2827 s); lambda calibrated on the centre line (52.5, was 717) ->
+# +0.75 m (37.2341 s). Probe: 180 deg R15 hairpins before 600 m straights ->
+# apex +3.4 / +4.3 m (task-6 report).
 @pytest.mark.xfail(strict=True, reason="model limit: optimum apex +0.8 m after the midpoint (see report)")
 def test_late_apex_before_long_straight(flat_rect):
     cor, corners, car, res = flat_rect
