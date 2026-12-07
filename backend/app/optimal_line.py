@@ -103,6 +103,8 @@ NEAR_V = 0.03
 LBFGS_MAXITER = 400
 LBFGS_RESTARTS = 4               # a restart after an early stop (line-search failure on a kink)
 MIN_GAIN_S = 1e-4                # a restart that gains less ends the descent
+ROUNDS_MAX = 8                   # re-knotting rounds per start
+ROUND_MIN_GAIN_S = 2e-3          # a round that gains less ends the start
 
 MINCURV_REG = 1e-4               # pull towards the previous iterate (straights are flat in kappa), 1/m^2
 MINCURV_FD = 1e-3                # m, the Jacobian's central difference
@@ -701,18 +703,20 @@ class _Objective:
 
 
 def _descend(obj: _Objective, p0, lo, hi, deadline: float, name: str, hist: list, t0: float,
-             max_iter: int | None = None, stopped: dict | None = None):
+             max_iter: int | None = None, stopped: dict | None = None, it0: int = 0):
     """L-BFGS-B from p0, restarted after an early stop while it still gains.
-    Stops at the deadline (wall clock) or after max_iter iterations in all."""
+    Stops at the deadline (wall clock) or after max_iter iterations in all.
+    Returns (obj.best, iterations used)."""
     bounds = list(zip(lo, hi))
     p = np.clip(p0, lo, hi)
     last = math.inf
     it_total = [0]
+    it_base = it0
     stop = {"why": None}
 
     def cb(xk):
         it_total[0] += 1
-        hist.append({"start": name, "iter": it_total[0], "time_s": round(obj.best[2], 5),
+        hist.append({"start": name, "iter": it_base + it_total[0], "time_s": round(obj.best[2], 5),
                      "f": round(obj.best[0], 6), "elapsed_s": round(_time.perf_counter() - t0, 2)})
         if it_total[0] % 10 == 0:
             obj.log(f"[optimal-line] {name}: iter {it_total[0]}  T {obj.best[2]:.4f} s  "
@@ -740,7 +744,7 @@ def _descend(obj: _Objective, p0, lo, hi, deadline: float, name: str, hist: list
             break
         last = f_best
         p = p_best.copy()
-    return obj.best
+    return obj.best, it_total[0]
 
 
 def optimise(car, cor: dict, topo: dict | None, starts: dict, budget_s: float = 900.0,
@@ -782,29 +786,51 @@ def optimise(car, cor: dict, topo: dict | None, starts: dict, budget_s: float = 
         T_raw = lap_time(car, cor, topo, n0)
         raw_times[name] = T_raw
         cands.append((T_raw, name, n0))
-        knots = _knots(cor, n0)
-        B = _basis(cor, knots)
-        lo, hi = _ctrl_bounds(cor, B)
-        p0 = lsq_linear(B, n0, bounds=(lo, hi + 1e-12), method="trf", lsq_solver="lsmr",
-                        tol=1e-10).x
-        p0 = np.clip(p0, lo, hi)
-        ctrls[name] = len(knots)
-        obj = _Objective(car, cor, topo, B, M, lam, log)
         left = budget_s - (_time.perf_counter() - t0)
         deadline = _time.perf_counter() + max(left, 0.0) / (len(names) - k)
         hist.append({"start": name, "iter": 0, "time_s": round(T_raw, 5), "f": None,
                      "elapsed_s": round(_time.perf_counter() - t0, 2)})
-        log(f"[optimal-line] start {name}: T {T_raw:.4f} s, {len(knots)} control points")
-        _f, p_best, _T = _descend(obj, p0, lo, hi, deadline, name, hist, t0, max_iter, stopped)
-        loose = max(loose, obj.loose)
+        log(f"[optimal-line] start {name}: T {T_raw:.4f} s")
         out_starts[name] = T_raw
-        if p_best is not None:
+        # WHY rounds with new control points: the knots follow the curvature
+        # of the line they are laid on; once the descent has moved the line,
+        # the corners it now drives have the wrong spacing (and the fit's
+        # memory is stale). Re-knotting on the current best and descending
+        # again gained 0.18 s on the test rectangle after the first descent
+        # had "converged" (12/6/2026).
+        n_cur, T_cur, used, nfev = n0, T_raw, 0, 0
+        for rnd in range(ROUNDS_MAX):
+            knots = _knots(cor, n_cur)
+            B = _basis(cor, knots)
+            lo, hi = _ctrl_bounds(cor, B)
+            p0 = lsq_linear(B, n_cur, bounds=(lo, hi + 1e-12), method="trf", lsq_solver="lsmr",
+                            tol=1e-10).x
+            p0 = np.clip(p0, lo, hi)
+            ctrls[name] = len(knots)
+            obj = _Objective(car, cor, topo, B, M, lam, log)
+            rem = None if max_iter is None else max_iter - used
+            if rem is not None and rem <= 0:
+                break
+            (_f, p_best, _T), its = _descend(obj, p0, lo, hi, deadline, name, hist, t0, rem, stopped,
+                                             it0=used)
+            used += its
+            nfev += obj.nfev
+            loose = max(loose, obj.loose)
+            if p_best is None:
+                break
             n_opt = obj.n_of(p_best)
             T_opt = lap_time(car, cor, topo, n_opt)
             cands.append((T_opt, name, n_opt))
-            out_starts[name] = min(T_raw, T_opt)
+            log(f"[optimal-line] start {name}: round {rnd + 1}, {len(knots)} control points: "
+                f"{T_cur:.4f} -> {T_opt:.4f} s")
+            gain = T_cur - T_opt
+            if T_opt < T_cur:
+                n_cur, T_cur = n_opt, T_opt
+            if gain < ROUND_MIN_GAIN_S or stopped.get(name) in ("budget", "max_iter"):
+                break
+        out_starts[name] = min(T_raw, T_cur)
         log(f"[optimal-line] start {name}: {T_raw:.4f} -> {out_starts[name]:.4f} s "
-            f"({obj.nfev} solves, {_time.perf_counter() - t0:.0f} s)")
+            f"({nfev} solves, {_time.perf_counter() - t0:.0f} s)")
     # deterministic choice: lowest time, then the start order
     order = {nm: i for i, nm in enumerate(names)}
     T_best, name_best, n_best = min(cands, key=lambda x: (x[0], order[x[1]]))
