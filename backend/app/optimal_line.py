@@ -79,9 +79,15 @@ KAPPA_STRAIGHT = 1.0 / 1500.0    # ... at or below which it is 30 m (log-blend b
 CTRL_REACH_M = 60.0
 KAPPA_LAYOUT_SIGMA_M = 5.0
 CTRL_SLACK_M = 1.0               # control box beyond the loosest row bound of its support
-# overshoot penalty (s per m^2 per row past its bound): 1 cm over on 10 rows
-# costs 1e-5 s, the pull back at 1 m over is 2 s/m per row
-OVERSHOOT_S_PER_M2 = 1.0
+# the row bounds as a smooth exterior penalty (s per m^2 per row past the
+# bound pulled in by BOUND_MARGIN_M); stiff enough that the overshoot
+# (~gradient / 2k) stays inside the margin. PREVIOUSLY 1.0 with clipped rows.
+OVERSHOOT_S_PER_M2 = 1000.0
+BOUND_MARGIN_M = 0.005
+# start fit (fix round 3): refine knots while the fit is slower than its line by more than
+FIT_LOSS_S = 2e-3
+FIT_RES_M = 0.01                 # rows missing the line by more than this mark their interval
+FIT_REFINE_MAX = 4
 
 # smoothness penalty (§5.3): lambda so that it adds this to the objective on
 # the calibration start (B, the driven line, when given); design limit < 0.05 s
@@ -662,6 +668,7 @@ class _Objective:
         self.car, self.cor, self.topo, self.B, self.M, self.lam = car, cor, topo, B, M, lam
         if not isinstance(car, _FastCar) and hasattr(car, "load"):
             self.car = _FastCar(car)
+        self.solve_kw = {}
         self.c = _rows_s(cor)
         self.Bc = B.tocsc()
         self.lo_r, self.hi_r = _row_bounds(cor)
@@ -705,35 +712,53 @@ class _Objective:
                 o[self.window[j]] = j
             self.owner.append(o)
 
+    def n_eval(self, p):
+        """The line the descent evaluates: B p itself (NOT clipped at the row
+        bounds; only a far guard at bound +- CTRL_SLACK_M for wild trial
+        steps). The bounds act through the smooth penalty `overshoot`.
+        PREVIOUSLY (fix rounds 1-2) n = clip(B p) per row: moving the line
+        towards an edge clipped the apex rows while their neighbours kept
+        moving, a curvature spike with a sharp kink in T (backward slope +3.7
+        vs forward -0.2 s per unit on the 24 deg bank probe), and L-BFGS-B
+        stopped "converged" on the inside edge although a 4 m wider apex was
+        0.22 s faster (apex investigation Q4, 12/6/2026)."""
+        raw = self.B @ np.asarray(p, float)
+        return np.minimum(np.maximum(raw, self.lo_r - CTRL_SLACK_M), self.hi_r + CTRL_SLACK_M)
+
     def n_of(self, p):
+        """The candidate line: B p inside the row bounds (the penalty keeps B p
+        within BOUND_MARGIN_M of the inner limits, so this clip is ~never
+        active; the candidate is rescored by lap_time anyway)."""
         return np.minimum(np.maximum(self.B @ p, self.lo_r), self.hi_r)
 
     def geometry(self, n):
         return _line_fixed(self.cor, self.topo, self.c, n, self.M)
 
     def value(self, p) -> tuple[float, float, dict, dict] | None:
-        n = self.n_of(np.asarray(p, float))
+        n = self.n_eval(p)
         ln = self.geometry(n)
         try:
-            sol = SV.solve(self.car, ln, MODE, clamp=False)
+            sol = SV.solve(self.car, ln, MODE, clamp=False, **self.solve_kw)
         except ValueError:                                  # §11 R5 on a wild trial line
             return None
         T = float(sol["time"])
         return T + self.lam * _smooth_term(ln) + self.overshoot(p)[0], T, ln, sol
 
     def overshoot(self, p):
-        """(penalty s, its gradient): OVERSHOOT_S_PER_M2 * sum over rows of
-        the squared distance by which B p passes the row's bound.
-        WHY (review fix round 2): rows are clipped, and a clipped row has no
-        gradient, so a control could push its rows past the bound into a dead
-        zone with nothing pulling it back. The penalty is 0 inside the
-        corridor and does not change any line that stays inside."""
+        """(penalty s, its gradient): the row bounds as a smooth exterior
+        penalty, OVERSHOOT_S_PER_M2 * sum over rows of the squared distance by
+        which B p passes the bound pulled in by BOUND_MARGIN_M. C1 everywhere,
+        so there is no kink at the edge; with the stiffness the overshoot
+        stays ~g / (2 OVERSHOOT_S_PER_M2) (< 5 mm for g < 2 s/m per row),
+        inside the margin, so the candidate line needs no clipping."""
         raw = self.B @ np.asarray(p, float)
-        ex = np.maximum(raw - self.hi_r, 0.0) - np.maximum(self.lo_r - raw, 0.0)
+        ex = (np.maximum(raw - (self.hi_r - BOUND_MARGIN_M), 0.0)
+              - np.maximum((self.lo_r + BOUND_MARGIN_M) - raw, 0.0))
         return OVERSHOOT_S_PER_M2 * float(ex @ ex), 2.0 * OVERSHOOT_S_PER_M2 * (self.Bc.T @ ex)
 
-    def glued(self, p, tol=0.01) -> int:
-        """Rows whose B p lies past the bound by more than tol (held by the clip)."""
+    def glued(self, p, tol=0.005) -> int:
+        """Rows whose B p lies past the TRUE bound by more than tol (the
+        candidate's clip would move them)."""
         raw = self.B @ np.asarray(p, float)
         return int(np.sum((raw > self.hi_r + tol) | (raw < self.lo_r - tol)))
 
@@ -752,10 +777,9 @@ class _Objective:
 
     def gradient(self, p, ln, adj):
         raw = self.B @ p
-        n = np.minimum(np.maximum(raw, self.lo_r), self.hi_r)
-        # rows held at their bound do not move with p (one-sided: a row exactly
-        # at the bound counts as free, so a control can pull it back inside)
-        free = (raw >= self.lo_r) & (raw <= self.hi_r)
+        n = self.n_eval(p)
+        # rows only at the far guard do not move with p
+        free = (raw >= self.lo_r - CTRL_SLACK_M) & (raw <= self.hi_r + CTRL_SLACK_M)
         N, K, M = len(n), len(p), len(ln["ks"])
         step = float(self.cor["row_step_m"])
         grow = np.clip((np.asarray(ln["lap_dist"]) / step).astype(int), 0, N - 1)   # grid point -> row
@@ -837,6 +861,54 @@ def _descend(obj: _Objective, p0, lo, hi, deadline: float, name: str, hist: list
     return obj.best, it_total[0], stop["why"] or "converged"
 
 
+def _fit(car, cor, topo, n, T_n, knots):
+    """The B-spline fit of the line n (least squares, controls boxed), with
+    knots inserted at the midpoints of the knot intervals whose rows miss n by
+    more than FIT_RES_M, while the fitted line (clipped) is more than
+    FIT_LOSS_S slower than n itself (up to FIT_REFINE_MAX times).
+    WHY (apex investigation Q2): with kt 0.5 the 8 m fit of start A was
+    0.31 s slower than A, the descent recovered only to 38.626 > 38.533 s,
+    and the raw start won unchanged; the quasi-steady speed follows curvature
+    instantly, so centimetre wiggles of a fit cost tenths of a second.
+    Returns (B, control lo, hi, p0, {knots, loss_s, refinements})."""
+    L = float(cor["length_m"])
+    c = _rows_s(cor)
+    t = np.sort(np.mod(np.asarray(knots, float), L))
+    # WHY the target pulled inside the penalty's margin: a start that rides
+    # an edge (A does on long stretches) would begin with BOUND_MARGIN_M of
+    # overshoot on hundreds of rows, a penalty of seconds that the descent
+    # first pays off by moving the whole line inwards (kt 0.5: 38.53 -> 39.10 s
+    # in the first 25 iterations, fix round 3)
+    # (an affine squeeze of each row's width, not a clip: clipping a line that
+    # joins an edge creases its curvature there; that cost the fit 0.16 s)
+    lo_r, hi_r = _row_bounds(cor)
+    w = np.maximum(hi_r - lo_r, 1e-9)
+    sq = np.maximum(w - 2 * BOUND_MARGIN_M, 0.0) / w
+    n = (lo_r + BOUND_MARGIN_M) + (np.minimum(np.maximum(n, lo_r), hi_r) - lo_r) * sq
+    loss, k_ref = math.inf, 0
+    for k_ref in range(FIT_REFINE_MAX + 1):
+        B = _basis(cor, t)
+        lo, hi = _ctrl_bounds(cor, B)
+        p0 = np.clip(lsq_linear(B, n, method="trf", lsq_solver="lsmr", tol=1e-10).x, lo, hi)
+        nf = B @ p0
+        try:
+            loss = lap_time(car, cor, topo, clip_to_bounds(cor, nf)[0]) - T_n
+        except ValueError:
+            loss = math.inf
+        if loss <= FIT_LOSS_S or k_ref == FIT_REFINE_MAX:
+            break
+        res = np.abs(nf - n)
+        bad = c[res > FIT_RES_M]
+        if not len(bad):
+            break
+        # the knot interval of each bad row (periodic), refined once each
+        idx = np.unique(np.searchsorted(t, bad, side="right") - 1) % len(t)
+        nxt = np.append(t[1:], t[0] + L)
+        new = np.mod(0.5 * (t[idx] + nxt[idx]), L)
+        t = np.sort(np.concatenate([t, new]))
+    return B, lo, hi, p0, {"knots": int(len(t)), "loss_s": round(float(loss), 6), "refinements": k_ref}
+
+
 def _stage(car, cor, topo, M, lam, n_start, corner_m, max_iter, deadline, name, hist, t0, log,
            stats, it0=0, min_gain_s=None, skipped=None):
     """One stage: re-knotting rounds (knots ~corner_m in corners) from n_start
@@ -853,11 +925,9 @@ def _stage(car, cor, topo, M, lam, n_start, corner_m, max_iter, deadline, name, 
     tol = min_gain_s if min_gain_s is not None else ROUND_MIN_GAIN_S
     stats["criterion_s"] = tol
     for rnd in range(ROUNDS_MAX):
-        knots = _knots(cor, n_cur, corner_m)
-        B = _basis(cor, knots)
-        lo, hi = _ctrl_bounds(cor, B)
-        p0 = np.clip(lsq_linear(B, n_cur, method="trf", lsq_solver="lsmr", tol=1e-10).x, lo, hi)
-        K = len(knots)
+        B, lo, hi, p0, fit = _fit(car, cor, topo, n_cur, T_cur, _knots(cor, n_cur, corner_m))
+        stats.setdefault("fit", []).append(fit)
+        K = B.shape[1]
         obj = _Objective(car, cor, topo, B, M, lam, log)
         (_f, p_best, _T), its, why = _descend(obj, p0, lo, hi, deadline, name, hist, t0,
                                               max_iter - used, it0 + used, stats)
