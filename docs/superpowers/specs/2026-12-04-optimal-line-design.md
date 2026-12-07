@@ -293,6 +293,28 @@ test the centre's smoothness by itself (2-3 rows more centre smoothing changed t
 form by at most 3 %). Limits unchanged. Slides (mean |rear slip| > 10 deg, +-0.5 s) and files on
 the first v4 recorder's 5 Hz clock are not scored and are counted.
 
+R7 Grounding in the public lap times (user, 12/6/2026: "ground solves with Ohne's lap-time table
+to not produce unrealistic results"). Uses the existing `public_laptimes.match(slug,
+layout_len_m, car_model, car_class, game_version)` (Ohne Speed's sheet, imported offline by
+`backend/tools/IMPORT_PUBLIC_LAPTIMES.ps1` into `data/track_reference/public_laptimes.json`; never
+fetched at run time). Reference = the car's best for that patch (`car_best_s`), else the class
+reference (`class_ref_s`).
+- Absolute estimates: `T_est = lap_time_s - line_gain_s` (your lap on the optimal line) and, when
+  the ideal lap is available for the same lap, `T_est_ideal = ideal.time_s - line_gain_s`
+  (labelled an estimate: the two gains come from different settings of the same model).
+- Check: an estimate below `reference x PUBLIC_MARGIN` (0.995, the ideal lap's value) ->
+  `public_check = "faster_than_public_best"`, confidence `low`, and the note "the optimal line
+  beats the public best for this car: almost surely a model error". Nothing is clamped or scaled
+  silently; the numbers stay visible with the flag.
+- The real-data report (`OPTIMAL_LINE.ps1 --report`) prints per file: lap time, line gain,
+  T_est, the reference, % of it and the sheet's band. Gate V-T5: no file's T_est below the
+  reference x 0.995. A violation is a method failure to investigate (user rule: improve the
+  method, never widen the limit), not a tolerance.
+- No sheet or no match: `public = null`, note "no public reference for this car and layout: the
+  result is not grounded", confidence at most `medium`.
+- The endpoint returns `public {reference_s, kind: car | class, patch, patch_match, band_driven,
+  band_estimate, pct_estimate}` and `public_check`; the UI shows it on the card (§9).
+
 ## 12. Left to the builder
 Exact smoothing constants within the stated intents, the control-point layout, the gradient
 method, data structures, test fixtures. Any change to a limit in §4 / §10 goes back to the user.

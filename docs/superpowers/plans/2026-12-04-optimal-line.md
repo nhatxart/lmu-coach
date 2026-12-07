@@ -166,6 +166,7 @@
   - `load_cached(path: Path, store) -> dict | None` (None when missing or stale: file mtime/size, fingerprint, version)
   - `compare(car, cor, topo, cached: dict, lap_lat: np.ndarray, corners: list) -> dict` (spec §6 + R3: `driven {time_model_s}, optimal {time_model_s, line_gain_s}, corners[...], clipped_share, confidence, notes`)
   - Tool: `--file <rec>`, `--all`, `--report`.
+- [ ] **Step 0 (spec R7, public grounding):** `compare` also returns `t_est_s = lap_time_s - line_gain_s`, `public` and `public_check` from `public_laptimes.match` (reference = car best, else class reference; `PUBLIC_MARGIN` 0.995; flag + confidence low, never clamp; no match -> `public = null`, note, confidence <= medium). `--report` prints lap time, line gain, T_est, reference, % and band per file and the gate V-T5 (no T_est below reference x 0.995). Tests: a fake sheet (tmp JSON passed to `public_laptimes.load`/`match`) where T_est beats the reference -> flag + low; no sheet -> null + note.
 - [ ] **Step 1: Failing tests:** on a synthetic recording + `synthetic_ideal` store fake (as `tests/ui/test_ideal_lap.py` uses `UI_IDEAL_FAKE`): cache written, reloaded, stale after touching the file; V-T1 for every lap; per-corner rows have turn_in/apex/exit for both lines; an out-lap with lat beyond the bounds gives `clipped_share > 0.02` and confidence `low`.
 - [ ] **Step 2: FAIL.** - [ ] **Step 3: Implement.** - [ ] **Step 4: PASS.**
 - [ ] **Step 5:** Run `OPTIMAL_LINE.ps1 --all --report` on the real recordings; log T_d, T_opt, gain, run time, edge-limited share per file in DevNotes; any V-T1 failure is investigated, not tolerated.
@@ -190,7 +191,7 @@
 - Test: `backend/tests/test_optimal_line_api.py`
 
 **Interfaces:**
-- Produces: `GET /sessions/{source}/{file}/optimal-line?lap_number=` with the spec §8 payload; `status: not_computed` carries `command` (`backend\tools\OPTIMAL_LINE.ps1 --file "<name>"`). Frame: `optimal_line.frame_fit(world_xz, trackmap_xz) -> (A, b, rms)` 2D affine with reflection; refuse > 0.5 m RMS. Corridor-only payload (edges + coverage) even without a cache or car fit.
+- Produces: `GET /sessions/{source}/{file}/optimal-line?lap_number=` with the spec §8 payload; `status: not_computed` carries `command` (`backend\tools\OPTIMAL_LINE.ps1 --file "<name>"`). Frame: `optimal_line.frame_fit(world_xz, trackmap_xz) -> (A, b, rms)` 2D affine with reflection; refuse > 0.5 m RMS. Corridor-only payload (edges + coverage) even without a cache or car fit. Payload carries `public` and `public_check` (spec R7) and `t_est_s` / `t_est_ideal_s`.
 - [ ] **Step 1: Failing tests:** synthetic file: corridor edges returned and align with `/trackmap`'s edges within 0.5 m; `not_computed` before the tool ran; `ok` after `run_file`; native-like file without Pos X -> `insufficient_data` with a reason; `frame_fit` recovers a known reflection+rotation.
 - [ ] **Step 2: FAIL.** - [ ] **Step 3: Implement.** - [ ] **Step 4: PASS.**
 - [ ] **Step 5: Commit** `feat(api): /optimal-line endpoint`.
@@ -201,7 +202,7 @@
 - Modify: `backend/app/static/index.html`, `DESIGN.md` (token `--ghost-optimal`)
 - Test: `backend/tests/ui/test_optimal_line_ui.py`
 
-- [ ] **Step 1: Failing Playwright tests** (fake server pattern of `tests/ui/test_ideal_lap.py`): "Optimal line" button; corridor edges drawn (solid where known, dashed where not: assert via a test hook `CMP._optimal()`); optimal line + ghost; speed trace overlay; card with headline and per-corner table; `not_computed` shows the command text; map "Track edges" toggle works without a fit.
+- [ ] **Step 1: Failing Playwright tests** (fake server pattern of `tests/ui/test_ideal_lap.py`): "Optimal line" button; corridor edges drawn (solid where known, dashed where not: assert via a test hook `CMP._optimal()`); optimal line + ghost; speed trace overlay; card with headline and per-corner table; `not_computed` shows the command text; the card shows the public reference, % and band, and a visible warning when `public_check` is `faster_than_public_best` or the result is not grounded; map "Track edges" toggle works without a fit.
 - [ ] **Step 2: FAIL.** - [ ] **Step 3: Implement** (spec §9; canvas colours in sync with the CSS token). - [ ] **Step 4: PASS + all UI tests.**
 - [ ] **Step 5: Commit** `feat(ui): optimal line in the Compare tab`.
 
