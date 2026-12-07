@@ -12,6 +12,7 @@ from synthetic_ideal import true_car
 
 R_CORNER = 40.0
 HALF_W = 6.0                     # width 12 m
+WORKERS = 8                      # processes for the probe-heavy runs (results do not depend on it)
 
 
 def _circle(r=100.0, wobble=0.0, k=8, n_pts=4000):
@@ -111,7 +112,7 @@ def test_clip_to_bounds_share():
 def flat_rect():
     cor, corners = _rect()
     car = true_car()
-    res = OL.optimise(car, cor, None, {"A": OL.min_curvature(cor)}, log=lambda *a: None)
+    res = OL.optimise(car, cor, None, {"A": OL.min_curvature(cor)}, log=lambda *a: None, workers=WORKERS)
     return cor, corners, car, res
 
 
@@ -152,10 +153,42 @@ def test_banked_outside_goes_wider(flat_rect):
     cor, corners, car, res = flat_rect
     topo = _bank_topo(cor, corners[1])
     # from the flat optimum: the descent goes wherever the bank pays
-    banked = OL.optimise(car, cor, topo, {"flat": res["n"]}, log=lambda *a: None, max_iter=120)
+    banked = OL.optimise(car, cor, topo, {"flat": res["n"]}, log=lambda *a: None, max_iter=120,
+                         apex_probes=False)
     _, n_flat = _apex(cor, res["n"], corners[1])
     _, n_bank = _apex(cor, banked["n"], corners[1])
     assert n_bank >= n_flat + 1.0, (n_flat, n_bank)
+
+
+def test_steep_bank_goes_wider(flat_rect):
+    """Fix round 3 (apex investigation Q4): cross slope 0 at the inside edge
+    rising to 24 deg at the outside (2 deg/m) on corner 1. There a line with
+    the apex >= 4 m wider is 0.22 s faster than the inside one (the
+    investigation's forced-bound runs: 36.31 vs 36.53 s); the clipped-row
+    optimiser stayed on the inside edge. Acceptance (investigation proposal
+    1): from the flat optimum, apex >= 1 m wider and T <= 36.31 s."""
+    cor, corners, car, res = flat_rect
+    topo = _bank_topo(cor, corners[1], deg=24.0)
+    banked = OL.optimise(car, cor, topo, {"flat": res["n"]}, log=lambda *a: None, workers=WORKERS)
+    _, n_flat = _apex(cor, res["n"], corners[1])
+    _, n_bank = _apex(cor, banked["n"], corners[1])
+    assert n_bank >= n_flat + 1.0, (n_flat, n_bank, banked["time_s"])
+    assert banked["time_s"] <= 36.31, (banked["time_s"], n_bank)
+
+
+def test_weak_traction_improves_on_start():
+    """Fix round 3 (apex investigation Q2): with kt 0.5 the optimiser returned
+    start A unchanged (the 8 m fit of A was 0.31 s slower and the descent
+    never recovered); the collocation cross-check gains 0.027 s on corner 1
+    alone. The result must be strictly faster than raw A."""
+    import dataclasses
+    cor, _ = _rect()
+    car = dataclasses.replace(true_car(), kt=0.5)
+    n_a = OL.min_curvature(cor)
+    t_a = OL.lap_time(car, cor, None, n_a)
+    res = OL.optimise(car, cor, None, {"A": n_a}, log=lambda *a: None, workers=WORKERS)
+    assert res["time_s"] < t_a - 1e-3, (t_a, res["time_s"])
+    assert res["start"] == "A" and not np.array_equal(res["n"], OL.clip_to_bounds(cor, n_a)[0])
 
 
 def _driven_like(cor, seed=3):
@@ -178,7 +211,7 @@ def narrow_run():
     cor["b_right"] = list(5.0 + 1.5 * np.cos(2 * np.pi * 5 * c / L))
     car = true_car()
     n_d = _driven_like(cor)
-    res = OL.optimise(car, cor, None, {"B": n_d}, log=lambda *a: None, max_iter=80)
+    res = OL.optimise(car, cor, None, {"B": n_d}, log=lambda *a: None, max_iter=80, apex_probes=False)
     return cor, car, n_d, res
 
 
@@ -200,8 +233,9 @@ def test_deterministic():
     cor, _ = _rect(long=250.0, short=100.0)
     car = true_car()
     starts = {"A": OL.min_curvature(cor), "B": _driven_like(cor)}
-    r1 = OL.optimise(car, cor, None, starts, max_iter=30, log=lambda *a: None)
-    r2 = OL.optimise(car, cor, None, starts, max_iter=30, log=lambda *a: None)
+    r1 = OL.optimise(car, cor, None, starts, max_iter=30, log=lambda *a: None, apex_probes=False)
+    r2 = OL.optimise(car, cor, None, starts, max_iter=30, log=lambda *a: None, apex_probes=False,
+                     workers=2)                      # processes give the same result
     assert np.array_equal(r1["n"], r2["n"])
     assert r1["time_s"] == r2["time_s"] and r1["starts"] == r2["starts"]
 
@@ -230,10 +264,26 @@ def test_unsolvable_start_is_skipped(monkeypatch):
 
     monkeypatch.setattr(OL, "lap_time", lap_time)
     res = OL.optimise(car, cor, None, {"W": wild, "A": OL.min_curvature(cor)}, max_iter=5,
-                      log=lambda *a: None)
+                      log=lambda *a: None, apex_probes=False)
     assert "W" in res["skipped"] and res["start"] == "A"
     with pytest.raises(ValueError):
         OL.optimise(car, cor, None, {"W": wild}, max_iter=5, log=lambda *a: None)
+
+
+def test_range_of_converged_starts():
+    """R8 D3: every start runs to convergence; time_range_s spans their
+    converged times and the lines are kept; V-T1 still holds."""
+    cor, _ = _rect(long=250.0, short=100.0)
+    car = true_car()
+    starts = {"A": OL.min_curvature(cor), "B": _driven_like(cor)}
+    res = OL.optimise(car, cor, None, starts, log=lambda *a: None, apex_probes=False, workers=2)
+    assert set(res["converged_lines"]) == {"A", "B"}
+    lo, hi = res["time_range_s"]
+    assert lo == min(res["converged_times_s"].values()) and hi == max(res["converged_times_s"].values())
+    assert res["time_s"] <= lo + 1e-9
+    for k, n in starts.items():
+        assert res["time_s"] <= OL.lap_time(car, cor, None, OL.clip_to_bounds(cor, n)[0]) + 1e-6
+        assert len(res["converged_lines"][k]) == cor["rows"]
 
 
 def test_result_shape(narrow_run):

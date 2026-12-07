@@ -88,6 +88,14 @@ BOUND_MARGIN_M = 0.005
 FIT_LOSS_S = 2e-3
 FIT_RES_M = 0.01                 # rows missing the line by more than this mark their interval
 FIT_REFINE_MAX = 4
+# apex probes (fix round 3, apex investigation proposal 2)
+PROBE_KAPPA = 1.0 / 250.0       # a corner: the line's |curvature| peaks above this
+PROBE_SEP_M = 60.0               # corners at least this far apart
+PROBE_FIND_M = 60.0              # the apex is searched +- this around the peak
+PROBE_HALF_M = 30.0              # the bound is moved over +- this around the apex
+PROBE_D_M = (2.0, 4.0)           # wider / tighter by (each a probe)
+PROBE_ITERS = 400                # cap per probe stage (forced, then relaxed; 2 ms rule)
+PROBE_SPLICE_M = 150.0           # a probe's line replaces the best line over +- this
 
 # smoothness penalty (§5.3): lambda so that it adds this to the objective on
 # the calibration start (B, the driven line, when given); design limit < 0.05 s
@@ -826,14 +834,14 @@ def _descend(obj: _Objective, p0, lo, hi, deadline: float, name: str, hist: list
     def cb(xk):
         it_total[0] += 1
         hist.append({"start": name, "iter": it0 + it_total[0], "time_s": round(obj.best[2], 5),
-                     "f": round(obj.best[0], 6), "elapsed_s": round(_time.perf_counter() - t0, 2)})
+                     "f": round(obj.best[0], 6), "elapsed_s": round(_time.time() - t0, 2)})
         if (it0 + it_total[0]) % 25 == 0:
             obj.log(f"[optimal-line] {name}: iter {it0 + it_total[0]}  T {obj.best[2]:.4f} s  "
-                    f"({_time.perf_counter() - t0:.0f} s, {obj.nfev} solves)")
+                    f"({_time.time() - t0:.0f} s, {obj.nfev} solves)")
         if it_total[0] >= max_iter:
             stop["why"] = "max_iter"
             raise StopIteration
-        if _time.perf_counter() > deadline:
+        if _time.time() > deadline:
             stop["why"] = "budget"
             raise StopIteration
 
@@ -954,48 +962,200 @@ def _stage(car, cor, topo, M, lam, n_start, corner_m, max_iter, deadline, name, 
     return n_cur, T_cur, used, why, nfev, K, loose
 
 
+# ── Whole-start convergence and apex probes (picklable jobs) ─────────────────
+
+def _converge(job: dict) -> dict:
+    """One start to convergence (8 m stage, re-knotting rounds, 2 ms rule),
+    then lambda scaled down and the stage re-run while the smoothness penalty
+    on the line is >= SMOOTH_MAX_S. A module-level function of plain data, so
+    it runs the same in this process or in a worker (deterministic)."""
+    logs: list = []
+    log = logs.append
+    car, cor, topo, M, lam = job["car"], job["cor"], job["topo"], job["M"], job["lam"]
+    name, hist, stats, skipped = job["name"], [], {}, {}
+    c = _rows_s(cor)
+    n, T, its, why, nf, K, loose = _stage(car, cor, topo, M, lam, job["n"], CTRL_CORNER_M, job["cap"],
+                                          job["deadline"], name, hist, job["t0"], log, stats, 0,
+                                          job["min_gain"], skipped)
+    st_all, whys, lines = {"fine": stats}, {"fine": why}, [(T, n)]
+    last = "fine"
+    pen = lam * _smooth_term(_line_fixed(cor, topo, c, n, M))
+    for k_re in range(3):
+        if pen < SMOOTH_MAX_S or lam == 0:
+            break
+        lam *= SMOOTH_TARGET_S / pen
+        log(f"[optimal-line] {name}: penalty {pen:.3f} s on the line: lambda -> {lam:.4g}")
+        last = f"fine{k_re + 2}"
+        st = {}
+        n, T, its2, why, nf2, K, lo2 = _stage(car, cor, topo, M, lam, n, CTRL_CORNER_M, job["cap"],
+                                              job["deadline"], name, hist, job["t0"], log, st, its,
+                                              job["min_gain"], skipped)
+        its, nf, loose = its + its2, nf + nf2, max(loose, lo2)
+        st_all[last], whys[last] = st, why
+        lines.append((T, n))
+        pen = lam * _smooth_term(_line_fixed(cor, topo, c, n, M))
+    T, n = min(lines, key=lambda x: x[0])
+    gains = st_all[last].get("round_gains_s") or [None]
+    return dict(name=name, n=n, T=T, lines=lines, stats=st_all, stopped=whys, hist=hist,
+                iterations=its, solves=nf, controls=K, loose=loose, skipped=skipped, lam=lam,
+                penalty=pen, log=logs, converged=all(w == "converged" for w in whys.values()),
+                criterion_s=st_all[last].get("criterion_s"), last_gain_s=gains[-1])
+
+
+def _corners(cor: dict, n: np.ndarray) -> list[dict]:
+    """Corners of the line n for the apex probes: rows where the line's own
+    |curvature| (5 m Gaussian) peaks above PROBE_KAPPA, at least PROBE_SEP_M
+    apart. Per corner: the apex row (the line's furthest point to the inside
+    within +-PROBE_FIND_M of the peak), the inside side (-1 left / +1 right),
+    and whether that apex is on the inside edge (within 5 cm)."""
+    N, step = int(cor["rows"]), float(cor["row_step_m"])
+    c = _rows_s(cor)
+    lo_r, hi_r = _row_bounds(cor)
+    px, pz = world_at(cor, c, n)
+    kap = int(cor["normal_sign"]["value"]) * gaussian_filter1d(_menger(px, pz), 5.0 / step, mode="wrap")
+    a = np.abs(kap)
+    sep = int(round(PROBE_SEP_M / step))
+    peak = (a >= PROBE_KAPPA) & (a >= maximum_filter1d(a, size=2 * sep + 1, mode="wrap"))
+    out = []
+    for r in np.flatnonzero(peak):
+        side = -1 if kap[r] > 0 else 1                      # left turn: inside is left (n < 0)
+        w = (np.arange(r - int(PROBE_FIND_M / step), r + int(PROBE_FIND_M / step) + 1)) % N
+        ap = int(w[np.argmin(n[w] * -side)]) if side > 0 else int(w[np.argmin(n[w])])
+        edge = (n[ap] - lo_r[ap] < 0.05) if side < 0 else (hi_r[ap] - n[ap] < 0.05)
+        out.append({"row": int(r), "apex_row": ap, "s": float(c[ap]), "side": side,
+                    "at_edge": bool(edge), "n_apex": float(n[ap])})
+    return out
+
+
+def _probe_corridor(cor: dict, n: np.ndarray, cn: dict, d: float) -> tuple[dict, str]:
+    """The corridor with one corner's apex forced `d` m wider (apex on the
+    inside edge: the inside bound moved in) or tighter (apex off the edge:
+    the outside bound moved to d past the apex towards the inside), over
+    +-PROBE_HALF_M around the apex row."""
+    N, step = int(cor["rows"]), float(cor["row_step_m"])
+    lo_r, hi_r = _row_bounds(cor)
+    lo2, hi2 = lo_r.copy(), hi_r.copy()
+    rows = (np.arange(-int(PROBE_HALF_M / step), int(PROBE_HALF_M / step) + 1) + cn["apex_row"]) % N
+    side, na = cn["side"], cn["n_apex"]
+    if cn["at_edge"]:
+        kind = "wider"
+        if side < 0:
+            lo2[rows] = np.minimum(lo_r[rows] + d, hi_r[rows] - 0.2)
+        else:
+            hi2[rows] = np.maximum(hi_r[rows] - d, lo_r[rows] + 0.2)
+    else:
+        kind = "tighter"
+        if side < 0:
+            hi2[rows] = np.maximum(np.minimum(hi_r[rows], na - d), lo_r[rows] + 0.05)
+        else:
+            lo2[rows] = np.minimum(np.maximum(lo_r[rows], na + d), hi_r[rows] - 0.05)
+    out = dict(cor)
+    out["b_left"], out["b_right"] = -lo2, hi2
+    return out, kind
+
+
+def _probe(job: dict) -> dict:
+    """One apex probe: descend on the probe corridor from the base line (put
+    inside it), then relax on the real corridor (both capped at PROBE_ITERS)."""
+    logs: list = []
+    car, cor, topo, M, lam = job["car"], job["cor"], job["topo"], job["M"], job["lam"]
+    pc, kind = _probe_corridor(cor, job["n"], job["corner"], job["d"])
+    # WHY a smooth shift, not just a clip into the probe corridor: a clip
+    # creases the line where it meets the moved bound (24 deg bank probe:
+    # 36.47 -> 37.71 s at the start, and 80 iterations did not recover)
+    cn, c, L = job["corner"], _rows_s(cor), float(cor["length_m"])
+    dist = np.abs((c - cn["s"] + L / 2) % L - L / 2)
+    bump = 0.5 - 0.5 * np.cos(np.pi * np.clip((PROBE_HALF_M + 40.0 - dist) / 40.0, 0.0, 1.0))
+    sgn = -cn["side"] if kind == "wider" else cn["side"]
+    n0 = clip_to_bounds(pc, job["n"] + sgn * job["d"] * bump)[0]
+    name = f"probe{job['k']}:{kind}"
+    st1, st2, sk = {}, {}, {}
+    try:
+        cap = min(PROBE_ITERS, job["cap"])
+        n1, T1, i1, w1, f1, _, _ = _stage(car, pc, topo, M, lam, n0, CTRL_CORNER_M, cap,
+                                          job["deadline"], name, [], job["t0"], logs.append, st1, 0,
+                                          job["min_gain"], sk)
+        n2, T2, i2, w2, f2, _, _ = _stage(car, cor, topo, M, lam, n1, CTRL_CORNER_M, cap,
+                                          job["deadline"], name, [], job["t0"], logs.append, st2, i1,
+                                          job["min_gain"], sk)
+    except ValueError as e:
+        return dict(k=job["k"], kind=kind, ok=False, note=str(e), solves=0, log=logs)
+    return dict(k=job["k"], kind=kind, ok=True, n=n2, T=T2, forced_T=T1, solves=f1 + f2,
+                stopped=w2, converged=(w2 == "converged"), log=logs, skipped=sk)
+
+
+def _map(fn, jobs: list, workers: int) -> list:
+    """fn over jobs, in worker processes when workers > 1 (spawn; results in
+    job order, so the outcome does not depend on scheduling)."""
+    if workers <= 1 or len(jobs) <= 1:
+        return [fn(j) for j in jobs]
+    import multiprocessing as mp
+    from concurrent.futures import ProcessPoolExecutor
+    with ProcessPoolExecutor(max_workers=min(workers, len(jobs)), mp_context=mp.get_context("spawn")) as ex:
+        return list(ex.map(fn, jobs))
+
+
+def _splice(base: np.ndarray, other: np.ndarray, c: np.ndarray, L: float, s0: float) -> np.ndarray:
+    """base with `other` around s0 (+-PROBE_SPLICE_M, cosine blends of 20 m)."""
+    d = np.abs((c - s0 + L / 2) % L - L / 2)
+    w = np.clip((PROBE_SPLICE_M + 20.0 - d) / 20.0, 0.0, 1.0)
+    w = 0.5 - 0.5 * np.cos(np.pi * w)
+    return base + w * (other - base)
+
+
 def optimise(car, cor: dict, topo: dict | None, starts: dict, budget_s: float = 900.0,
-             log=print, max_iter: int | None = None, round_min_gain_s: float | None = None) -> dict:
-    """Minimum lap time from the starts (§5.3, R4). `starts`: {name: n per
-    corridor row} (A = min_curvature, B = the driven line, extra starts from
-    laps that beat the line; each clipped to the bounds first).
+             log=print, max_iter: int | None = None, round_min_gain_s: float | None = None,
+             workers: int = 1, apex_probes: bool = True) -> dict:
+    """Minimum lap time from the starts (§5.3, R4, R8 D3). `starts`: {name: n
+    per corridor row} (A = min_curvature, B = the driven line, extra starts
+    from laps that beat the line; each clipped to the bounds first).
 
-    Schedule (fix round 1, I-1):
-    1. triage: each start a short descent (TRIAGE_ITERS);
-    2. the best of them goes on to convergence (8 m knots in corners, 30 m
-       on straights, re-knotted per round), warm-started from its triage line;
-    3. if the smoothness penalty on the result is >= SMOOTH_MAX_S, lambda is
-       scaled down and the fine stage runs again.
-    Every raw start and every stage's line is a candidate; the result is the
-    best by lap_time(), so time_s <= every start's own time (V-T1).
+    Schedule (fix round 3):
+    1. EVERY start to convergence (8 m knots in corners, 30 m on straights,
+       re-knotted per round until a round gains < 2 ms; lambda scaled down
+       and re-run while the smoothness penalty on the line is >= 0.05 s). In
+       `workers` processes when > 1 (same results as serial).
+       PREVIOUSLY (fix rounds 1-2) a 25-iteration triage chose ONE start to
+       converge; D3 (spec R8) needs the spread of converged starts.
+    2. Apex probes on the best converged line (`apex_probes`): per corner the
+       apex forced PROBE_D_M wider (apex on the inside edge) or tighter, the
+       descent on that corridor, then relaxed on the real one (apex
+       investigation proposal 2). Improving probes are spliced into the best
+       line one by one (kept only when lap_time improves), then one more
+       stage to convergence from the merged line.
+       WHY: the descent converges into one of many near-equal local optima
+       and does not cross to an apex on the other side of a ridge (24 deg
+       outside bank: inside edge 36.49 s vs a >= 1 m wider apex <= 36.31 s).
+    Every raw start, every converged line and every probe line is a
+    candidate; the result is the best by lap_time(), so time_s <= every
+    start's own time (V-T1).
 
-    Stopping is by convergence or iteration count (ITERS_FINE, TRIAGE_ITERS,
-    or `max_iter` per stage when given): deterministic. The wall clock
-    (budget_s) is only a safety net; a stage it stops marks the result
-    `deterministic: False` (`stopped` per stage says why).
+    D3: `time_range_s` = [best, worst] over the CONVERGED results (each start's
+    converged line and each converged probe variant); `converged_lines`
+    {name: n} keeps them for per-corner spreads; `converged_times_s` their
+    lap times.
+
+    Stopping: convergence (2 ms rule, `round_min_gain_s` overrides) or the
+    iteration caps (ITERS_FINE / PROBE_ITERS, `max_iter` per stage when given);
+    deterministic. The wall clock (budget_s) is a safety net; a stage it stops
+    marks `deterministic: False`.
 
     lambda (§5.3): calibrated so the penalty is SMOOTH_TARGET_S on the DRIVEN
-    line (start B); without B on the first start that is not A, else on the
-    corridor's centre line (never the minimum-curvature line: the smoothest
-    line gives the largest lambda). Reported: `smooth_penalty_s` = lambda *
-    the term on the RESULT (< SMOOTH_MAX_S).
-    PREVIOUSLY lambda was calibrated on the first start, A on the test
-    rectangle: lambda 717, the penalty of the centre line 0.275 s (review I-2).
+    line (B); without B on the first start that is not A, else on the
+    centre line; `smooth_penalty_s` = the penalty on the RESULT (< 0.05 s).
 
     Returns {n, time_s, start, history, starts {name: best time from it},
-     start_raw, lambda, lambda_line, smooth_penalty_s, controls, solves,
-     iterations, stopped, deterministic, descent (restarts, line-search
-     failures, round gains, rows past a bound, per start and stage),
-     adjoint_loose_share, skipped {name: reason}, convergence_criterion_s (the
-     round gain that counts as converged: round_min_gain_s when given, else
-     ROUND_MIN_GAIN_S), converged_round_gain_s (the last round's
-     gain of the final stage), elapsed_s}."""
-    t0 = _time.perf_counter()
+     start_raw, time_range_s, converged_times_s, converged_lines, probes,
+     lambda, lambda_line, smooth_penalty_s, controls, solves, iterations,
+     stopped, deterministic, descent, adjoint_loose_share, skipped,
+     convergence_criterion_s, converged_round_gain_s, elapsed_s}."""
+    t0 = _time.time()
     deadline = t0 + budget_s
     if not starts:
         raise ValueError("optimise needs at least one start")
     cor, topo = _arrays(cor), _arrays(topo)
     c = _rows_s(cor)
+    L = float(cor["length_m"])
     names, raw, raw_times, skipped = [], {}, {}, {}
     for k in starts:
         n0 = clip_to_bounds(cor, starts[k])[0]
@@ -1009,84 +1169,119 @@ def optimise(car, cor: dict, topo: dict | None, starts: dict, budget_s: float = 
         raw[k] = n0
     if not names:
         raise ValueError("optimise: no start can be solved (" + "; ".join(skipped.values()) + ")")
-    if "B" in raw:
-        cal = "B"
-    else:
-        cal = next((k for k in names if k != "A"), None)
+    cal = "B" if "B" in raw else next((k for k in names if k != "A"), None)
     n_cal = raw[cal] if cal else clip_to_bounds(cor, np.zeros(int(cor["rows"])))[0]
     cal = cal or "centre"
     M = max(int(round(_path_length(cor, c, n_cal) / SV.DS)), 8)
     S_cal = _smooth_term(_line_fixed(cor, topo, c, n_cal, M))
-    lam = SMOOTH_TARGET_S / S_cal if S_cal > 0 else 0.0
+    lam0 = SMOOTH_TARGET_S / S_cal if S_cal > 0 else 0.0
     log(f"[optimal-line] {len(names)} start(s), {cor['rows']} rows, grid {M}, "
-        f"lambda {lam:.4g} ({SMOOTH_TARGET_S} s on the {cal} line)")
-
-    it_f = ITERS_FINE if max_iter is None else max_iter
-    it_t = TRIAGE_ITERS if max_iter is None else min(TRIAGE_ITERS, max_iter)
-    cands = [(raw_times[k], k, raw[k]) for k in names]
-    hist: list = [{"start": k, "iter": 0, "time_s": round(raw_times[k], 5), "f": None,
-                   "elapsed_s": round(_time.perf_counter() - t0, 2)} for k in names]
-    stopped, stats, out_starts = {}, {k: {} for k in names}, dict(raw_times)
-    solves, iters, ctrls, loose = 0, {}, {}, 0.0
-
-    def run(name, n_in, corner_m, cap, label):
-        nonlocal solves, loose
-        st: dict = {}
-        n, T, its, why, nf, K, lo_ = _stage(car, cor, topo, M, lam, n_in, corner_m, cap, deadline,
-                                            name, hist, t0, log, st, iters.get(name, 0),
-                                            round_min_gain_s, skipped)
-        stats[name][label] = st
-        iters[name] = iters.get(name, 0) + its
-        solves += nf
-        loose = max(loose, lo_)
-        ctrls[f"{name}:{label}"] = K
-        stopped[f"{name}:{label}"] = why
-        cands.append((T, name, n))
-        out_starts[name] = min(out_starts[name], T)
-        return n, T
-
+        f"lambda {lam0:.4g} ({SMOOTH_TARGET_S} s on the {cal} line), workers {workers}")
+    cap = ITERS_FINE if max_iter is None else max_iter
     order = {nm: i for i, nm in enumerate(names)}
-    # 1. triage
-    cur = {k: raw[k] for k in names}
-    if len(names) > 1:
-        for k in names:
-            cur[k], _ = run(k, raw[k], CTRL_CORNER_M, it_t, "triage")
-        best = min(names, key=lambda k: (out_starts[k], order[k]))
-        log(f"[optimal-line] triage: " + ", ".join(f"{k} {out_starts[k]:.4f}" for k in names)
-            + f" -> {best}")
-    else:
-        best = names[0]
-    # 2. the best start to convergence (warm: from its triage line)
-    # PREVIOUSLY (fix round 1, first try) a coarse stage with 30 m knots
-    # everywhere came first: on 90 deg R40 corners 30 m knots cannot draw the
-    # corner, so the coarse optimum was SLOWER than its start (rectangle
-    # 37.35 -> 39.28 s; COTA 125.75 -> 127.93 s in 300 iterations), and the
-    # fine stage restarted from the raw start. Fix: one 8 m stage.
-    n_f, T_f = run(best, cur[best], CTRL_CORNER_M, it_f, "fine")
-    # 3. the penalty on the result
-    pen = lam * _smooth_term(_line_fixed(cor, topo, c, n_f, M))
-    last = "fine"
-    for k_re in range(3):
-        if pen < SMOOTH_MAX_S or lam == 0:
-            break
-        lam *= SMOOTH_TARGET_S / pen
-        log(f"[optimal-line] penalty {pen:.3f} s on the result: lambda -> {lam:.4g}")
-        last = f"fine{k_re + 2}"                      # each re-run keeps its own entries
-        n_f, T_f = run(best, n_f, CTRL_CORNER_M, it_f, last)
-        pen = lam * _smooth_term(_line_fixed(cor, topo, c, n_f, M))
-    st_last = stats[best][last]
-    gains = st_last.get("round_gains_s") or [None]
+    cands = [(raw_times[k], order[k], k, raw[k], "start") for k in names]
+    hist = [{"start": k, "iter": 0, "time_s": round(raw_times[k], 5), "f": None, "elapsed_s": 0.0}
+            for k in names]
+    out_starts = dict(raw_times)
+    base = dict(car=car, cor=cor, topo=topo, M=M, cap=cap, deadline=deadline, t0=t0,
+                min_gain=round_min_gain_s)
 
-    T_best, name_best, n_best = min(cands, key=lambda x: (x[0], order[x[1]]))
+    # 1. every start to convergence
+    res = _map(_converge, [dict(base, lam=lam0, n=raw[k], name=k) for k in names], workers)
+    solves, iters, ctrls, loose, stopped, stats = 0, {}, {}, 0.0, {}, {}
+    conv_lines, conv_times = {}, {}
+    lam_of = {}
+    for r in res:
+        k = r["name"]
+        for ln_ in r["log"]:
+            log(ln_)
+        hist += r["hist"]
+        solves += r["solves"]
+        iters[k] = r["iterations"]
+        ctrls[k] = r["controls"]
+        loose = max(loose, r["loose"])
+        stats[k] = r["stats"]
+        skipped.update(r["skipped"])
+        lam_of[k] = r["lam"]
+        for lab, w in r["stopped"].items():
+            stopped[f"{k}:{lab}"] = w
+        for T_, n_ in r["lines"]:
+            cands.append((T_, order[k], k, n_, "converge"))
+        out_starts[k] = min(out_starts[k], r["T"])
+        if r["converged"]:
+            conv_lines[k], conv_times[k] = r["n"], r["T"]
+        log(f"[optimal-line] start {k}: {raw_times[k]:.4f} -> {r['T']:.4f} s "
+            f"({'converged' if r['converged'] else r['stopped']}, {r['solves']} solves)")
+    best_r = min(res, key=lambda r: (r["T"], order[r["name"]]))
+    crit, last_gain = best_r["criterion_s"], best_r["last_gain_s"]
+
+    # 2. apex probes on the best converged line
+    probes = []
+    if apex_probes:
+        nb, Tb, kb = best_r["n"], best_r["T"], best_r["name"]
+        lam_b = lam_of[kb]
+        corners = _corners(cor, nb)
+        pairs = [(cn, d) for cn in corners for d in PROBE_D_M]
+        jobs = [dict(base, lam=lam_b, n=nb, corner=cn, d=d, k=i) for i, (cn, d) in enumerate(pairs)]
+        pres = _map(_probe, jobs, workers)
+        merged, Tm = nb, Tb
+        for pr, (cn, d_) in sorted(zip(pres, pairs), key=lambda x: (x[0].get("T", math.inf), x[0]["k"])):
+            for ln_ in pr["log"]:
+                log(ln_)
+            solves += pr["solves"]
+            info = {"corner_s": round(cn["s"], 1), "kind": pr["kind"], "d_m": d_, "at_edge": cn["at_edge"],
+                    "ok": pr["ok"]}
+            if pr["ok"]:
+                skipped.update(pr.get("skipped", {}))
+                info.update(time_s=pr["T"], forced_time_s=pr["forced_T"], gain_s=Tb - pr["T"],
+                            converged=pr["converged"])
+                stopped[f"probe{pr['k']}"] = pr["stopped"]
+                cands.append((pr["T"], order[kb], kb, pr["n"], f"probe{pr['k']}"))
+                if pr["converged"]:
+                    conv_lines[f"probe{pr['k']}"], conv_times[f"probe{pr['k']}"] = pr["n"], pr["T"]
+                if Tb - pr["T"] > ROUND_MIN_GAIN_S:
+                    trial = clip_to_bounds(cor, _splice(merged, pr["n"], c, L, cn["s"]))[0]
+                    try:
+                        Tt = lap_time(car, cor, topo, trial)
+                    except ValueError:
+                        Tt = math.inf
+                    info["spliced"] = bool(Tt < Tm - ROUND_MIN_GAIN_S)
+                    if info["spliced"]:
+                        merged, Tm = trial, Tt
+            else:
+                info["note"] = pr.get("note")
+            probes.append(info)
+        if Tm < Tb - ROUND_MIN_GAIN_S:
+            cands.append((Tm, order[kb], kb, merged, "probes-merged"))
+            r = _converge(dict(base, lam=lam_b, n=merged, name="probes"))
+            for ln_ in r["log"]:
+                log(ln_)
+            solves += r["solves"]
+            for lab, w in r["stopped"].items():
+                stopped[f"probes:{lab}"] = w
+            for T_, n_ in r["lines"]:
+                cands.append((T_, order[kb], kb, n_, "probes"))
+            if r["converged"]:
+                conv_lines["probes"], conv_times["probes"] = r["n"], r["T"]
+                crit, last_gain = r["criterion_s"], r["last_gain_s"]
+        log(f"[optimal-line] apex probes: {len(corners)} corners, "
+            f"{sum(1 for p in probes if p.get('spliced'))} spliced, {Tb:.4f} -> {Tm:.4f} s")
+
+    T_best, _, name_best, n_best, via = min(cands, key=lambda x: (x[0], x[1]))
     n_best, _ = clip_to_bounds(cor, n_best)
-    pen_best = lam * _smooth_term(_line_fixed(cor, topo, c, n_best, M))
+    lam_res = lam_of.get(name_best, lam_of[best_r["name"]])
+    pen_best = lam_res * _smooth_term(_line_fixed(cor, topo, c, n_best, M))
+    rng = [float(min(conv_times.values())), float(max(conv_times.values()))] if conv_times else None
     log(f"[optimal-line] result {T_best:.4f} s from {name_best} ({solves} solves, "
-        f"{_time.perf_counter() - t0:.0f} s)")
-    return dict(n=n_best, time_s=float(T_best), start=name_best, history=hist, starts=out_starts,
-                start_raw=raw_times, **{"lambda": lam}, lambda_line=cal, smooth_penalty_s=pen_best,
+        f"{_time.time() - t0:.0f} s); converged range {rng}")
+    for k in names:
+        out_starts[k] = min(out_starts[k], *(T_ for T_, _, nm, _, _ in cands if nm == k))
+    return dict(n=n_best, time_s=float(T_best), start=name_best, via=via, history=hist,
+                starts=out_starts, start_raw=raw_times, time_range_s=rng, converged_times_s=conv_times,
+                converged_lines=conv_lines, probes=probes,
+                **{"lambda": lam_res}, lambda_line=cal, smooth_penalty_s=pen_best,
                 controls=ctrls, solves=solves, iterations=iters, stopped=stopped,
                 deterministic=all(v != "budget" for v in stopped.values()),
                 descent=stats, adjoint_loose_share=loose, skipped=skipped,
-                convergence_criterion_s=st_last.get("criterion_s"),
-                converged_round_gain_s=gains[-1],
-                elapsed_s=round(_time.perf_counter() - t0, 2))
+                convergence_criterion_s=crit, converged_round_gain_s=last_gain,
+                elapsed_s=round(_time.time() - t0, 2))
