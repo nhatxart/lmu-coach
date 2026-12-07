@@ -17,6 +17,7 @@ VARIANTS = {
     "pow0.2": dataclasses.replace(base, power_g=[0.2] * 7),
     "kb2": dataclasses.replace(base, kb=2.0),
     "kb0.5": dataclasses.replace(base, kb=0.5),
+    "strong": dataclasses.replace(base, kt=3.0, kb=3.0, power_g=[3 * g for g in base.power_g]),
 }
 names = sys.argv[1:] or list(VARIANTS)
 for nm in names:

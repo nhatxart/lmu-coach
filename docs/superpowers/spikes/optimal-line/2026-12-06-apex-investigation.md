@@ -4,7 +4,7 @@ Branch `optimal-line`, from HEAD 1acb8d4. Read-only on backend/app and backend/t
 Scripts in this folder (`common.py` + `q*.py`), outputs in `out/`. Run from the repo root:
 `uv run --no-project --with numpy --with scipy --with duckdb --with fastapi --with pydantic python -u docs/superpowers/spikes/optimal-line/<script>`
 
-Status: IN PROGRESS (updated per question).
+Status: DONE (Q1-Q5), see Q5 for the verdicts and proposed changes.
 
 ## Q1 Metric: where is the apex of the current optimum?
 
@@ -21,7 +21,7 @@ Status: IN PROGRESS (updated per question).
 
 The reviewer's early-bias concern is real in principle (argmin = first row of the stretch) but
 here the stretch is only 4 m long: its midpoint is +0.75 m, the same as argmin. By the spec's own
-definition (§6: apex = row of MIN SPEED) the apex is at or BEFORE the midpoint (-9.6 .. +2.0 m).
+definition (Â§6: apex = row of MIN SPEED) the apex is at or BEFORE the midpoint (-9.6 .. +2.0 m).
 Peak curvature is before the midpoint on every corner. **The metric does not explain V-T3a.**
 
 Corner shape (`q1b_shape.py`, corner 1; two-arc lines spliced into the optimum; window time over
@@ -41,7 +41,7 @@ It turns 47 deg before the contact: symmetric in heading. It beats the best text
 (two-arc 55) by 0.157 s on this one corner, almost all on the entry (brake 7.7 m later).
 
 **Better apex metric:** the heading turned at the middle of the inside contact (45 deg =
-symmetric on a 90 deg corner), plus the min-speed row (spec §6). Metres after the midpoint
+symmetric on a 90 deg corner), plus the min-speed row (spec Â§6). Metres after the midpoint
 depend on radius and width, and argmin n is noisy (corner 0 / 3 never touch the edge exactly).
 
 ## Q2 Independent cross-check: direct collocation (IPOPT)
@@ -121,3 +121,109 @@ middle of the inside contact (45 = symmetric):
 - What the quasi-steady point mass leaves out and real late apexes come from (not modelled):
   yaw inertia and finite steering rate (the QSS line changes curvature instantly, which is what
   makes the long trail-braking spiral entry cheap), and per-axle traction transients.
+- Positive control (`q3_sweep.py strong`, `run_strong.ps1`, `out/q3_strong.txt`): true_car with
+  kt, kb and the power curve x3 (longitudinal capacity well above the lateral one).
+  `optimise()` from A: **apex contact +10.6 m after the midpoint, heading 61.4 deg**, min speed
+  78.9 km/h at -9.8 m, 30.9500 s (0.92 s better than A). The NLP: heading 53.8 deg, contact
+  +2.6..+8.6 m, but its line re-scores 0.76 s SLOWER on the real model (from the optimiser's
+  line as start IPOPT failed). Both say "late"; the optimiser's line is the better one. So the
+  model and the optimiser DO produce a >= 5 m late apex when the physics calls for it.
+
+## Q4 Banking across the width
+
+`q4_bank.py`, `q4b_bound.py`, `q4c_restart.py`, `q4d_local.py`, `q4e_grad.py` (outputs
+`out/q4*.txt`). Corner 1 of the R40 rectangle, cross slope linear across the width from 0 at the
+inside edge to X deg at the outside (the test's bank + camber2 form, 40 m ramps).
+
+Signs (gy0 / gz0 in line_geometry vs the solver): correct. Flat-optimum line: into-turn bank
+6 deg 37.2455 -> 37.0981 s (gy0 down to -0.057 g), off-camber 6 deg -> 37.4377 s (gy0 up to
++0.057); uniform 6 deg -> 36.7954. In the adjoint along "move the apex out", the bank terms are
+there with the helping sign (out24: gy0 -0.17, kv -0.41 s per unit).
+
+Exact marginal trade-off: `optimise()` with the INSIDE bound of corner 1 moved out by d (so the
+best line whose apex is at least d m wide), converged, T(d) - T(0):
+
+| outside bank | d 1 m | 2 m | 4 m | share of the flat cost the bank pays back at 1 m |
+|---|---|---|---|---|
+| flat | +107 ms | +182 | +390 | - |
+| 6 deg (0.5 deg/m) | +40 | +82 | +216 | 63 % |
+| 12 deg (1 deg/m) | +25 | +59 | +115 | 77 % |
+| 24 deg (2 deg/m) | **-81** | **-130** | **-224** | > 100 % |
+| 36 deg (3 deg/m) | **-107** | **-206** | **-541** | > 100 % |
+
+- 6 deg and 12 deg: the inside apex IS the model's optimum (the straight path from it to the
+  forced 4 m line rises monotonically: +4 ms at 2 % of the way). The reviewer's ~1/7 was too
+  low (measured: the bank returns ~0.6-0.8 of the cost), but the conclusion holds. Analytic
+  check: d(lateral capacity)/d(phi) ~ (1 + mu^2) ~ 3.5 g/rad on this car; moving the apex out
+  1 m shortens the line radius ~2.4 m (3.6 %), so the bank gradient must be ~1 deg/m before it
+  pays at the apex alone, more since only part of the arc moves: break-even between 12 and
+  24 deg across 12 m. Real banking (COTA p90 1.9 deg, max 4.5) is far below this.
+- **24 deg and 36 deg: OPTIMISER DEFECT.** The forced-wide lines are 0.22 / 0.54 s faster, yet
+  `optimise()` from the flat optimum keeps the apex on the inside edge (n -5.99 / -5.96).
+  Restarted with the full width from the d = 4 line it STAYS wide (36.3054 / 35.5375 s vs
+  36.5299 / 36.0781 from the edge). The edge result is not even a local minimum: along the
+  straight path to the wide line the time falls from the first step (-4 ms at 2 % (24 deg),
+  -11 ms (36 deg)).
+- Why the descent stops there (`q4e_grad.py`): the optimiser's gradient is RIGHT in that
+  direction (g . dp = -0.216 vs one-sided FD -0.205 s per unit; 36 deg: -0.483 vs -0.513), but
+  the objective has a sharp KINK at the edge: backward slope +3.7 vs forward -0.2 (central
+  differences -1.95 .. -9.1 depending on the step). Moving the line towards the inside clips
+  the apex rows at the bound while their neighbours keep moving, which makes a curvature spike
+  (and the quasi-steady solver follows curvature instantly, q2_kt: a 0.2 m, sigma 6 m bump costs
+  up to +0.46 s). L-BFGS-B's line search fails in such a V and the run reports "converged".
+- Sweeper scenario: not repeated; the R40 corner with a 2-3 deg/m bank gradient already shows
+  the line responding in the right direction once the optimiser gets there.
+
+## Q5 Conclusions
+
+| finding | cause | evidence |
+|---|---|---|
+| V-T3a: 90 deg R40, true_car, apex +0.75 m (gate >= 5 m) | **test scenario / expectation** (the quasi-steady point-mass answer IS near-symmetric here); metric minor | independent collocation optimum re-scores 37.2452 vs optimiser 37.2455 s, apex heading 48.8 vs 46.9 deg; textbook point mass 45.5-51 deg unless drive AND braking >> lateral (3 g / 5 g: 68 deg); strong true_car (x3): optimiser apex +10.6 m / 61 deg |
+| hairpin R15 +3.4 / +4.3 m | genuine model property (slow corner, still drive/lateral ~0.5) | R15 rectangle: optimiser 45-49 deg, NLP 44-45 deg, textbook 44-45 deg |
+| weak engine (power 0.35) still +0.75 m | physics: less drive -> MORE symmetric apex, not later | NLP power 0.2: 46.4 deg; textbook amax 0.2: 45.5 deg; kt 0.3: 45.2 deg |
+| kt 0.5 / 0.3: optimiser returns start A unchanged (new) | **optimiser** (B-spline fit loss + L-BFGS on a kinked objective) | fit of A +0.31 s, descent stalls at 38.626 > 38.533; NLP gains 0.027 / 0.127 s on one corner |
+| V-T3b: 6 deg outside bank, apex unchanged | **test scenario** (physics: stay inside at 0.5 deg/m) | forced 1 m wider costs +40 ms (flat +107); path to the wider line rises monotonically |
+| banks 24 / 36 deg: apex stays inside although >= 4 m wider is 0.22 / 0.54 s faster (new) | **optimiser** (kink at the clipped bound; L-BFGS-B stops) | wide restart stays wide; g . dp -0.216 = one-sided FD -0.205, backward slope +3.7 |
+
+Geometry (line_from_offsets) and solver signs: no defect found (banking signs, gy0/gz0/kv in the
+adjoint, the collocation agreeing within 0.2-1.3 % on window times).
+
+### Proposed changes (not made here)
+
+Optimiser (`optimal_line.py`):
+1. Row bounds as LINEAR constraints on the controls instead of clip + overshoot penalty:
+   n = B p is linear, so lo <= B p <= hi is a polytope in p. Use a method that keeps the
+   iterate feasible without clipping rows (e.g. an active-set / projected quasi-Newton on
+   these linear constraints, or SLSQP/trust-constr on the corner's controls only), so there is
+   no clip-made curvature spike and no V at the edge. Acceptance: from the flat optimum, the
+   24 deg case reaches T <= 36.31 s with the apex >= 1 m wider (q4b numbers).
+2. Escape step after "converged": probe a few structured directions per corner (apex wider /
+   tighter by 1-2 m via the shrunk-bound continuation of q4b, i.e. optimise with the inside
+   bound moved by d, then relax) and accept any that lowers T. These are natural R4 / D3 extra
+   starts and give the D3 spread a physical meaning.
+3. Fit loss: never descend from a start whose B-spline fit is > 2 ms slower than the raw start
+   without refining knots there (kt 0.5: +0.31 s fit loss). Acceptance: kt 0.5 / kt 0.3 gain
+   >= the NLP's 0.027 / 0.127 s on corner 1.
+
+Tests (`test_optimal_line.py`), argued from the physics above:
+4. Apex metric: the heading turned at the middle of the inside contact (45 deg = symmetric on a
+   90 deg corner) and the spec Â§6 min-speed row; not argmin n.
+5. V-T3a: replace "true_car apex >= 5 m" by (a) true_car R40: apex heading within 45-52 deg
+   (the cross-checked point-mass answer) and (b) the strong car (kt, kb, power x3): apex
+   >= 5 m after the midpoint / heading >= 55 deg (measured +10.6 m / 61.4 deg; passes today).
+   Optionally (c) monotone: true_car's heading >= the kt 0.3 car's (48.8 vs 45.2 in the NLP).
+6. V-T3b: bank 0 -> 24 deg across 12 m (2 deg/m): apex >= 1 m wider than flat (forced 4 m is
+   0.224 s faster) - fails today (optimiser), passes after 1 or 2; plus 0 -> 6 deg: apex stays
+   on the inside edge (+40 ms per metre wider) - passes today.
+7. An offline cross-check tool (not a runtime dependency): the CasADi/IPOPT single-corner
+   collocation of `q2_curvi.py`, for validating optimiser changes.
+
+Genuine properties of the quasi-steady point-mass model (document, do not "fix" in tests):
+- On a GT3/Hypercar-like car (drive at the exit ~0.4 of the lateral grip) the minimum-time apex
+  is near-symmetric (45-50 deg); late apexes need longitudinal capacity well above lateral.
+- Curvature can change instantly: long trail-braking spiral entries are cheap, and the time is
+  flat in the entry shape (two different lines within 0.3 ms). Coaching should present the
+  apex/turn-in of the optimal line with that uncertainty (D3).
+- Short curvature bumps are expensive (no yaw transient), which makes the objective kinked.
+
+Status: DONE (Q1-Q5). Commits: 3814765 (Q1-Q3), this one (Q4-Q5).
