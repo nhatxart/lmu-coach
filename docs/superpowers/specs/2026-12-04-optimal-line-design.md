@@ -315,6 +315,20 @@ reference (`class_ref_s`).
 - The endpoint returns `public {reference_s, kind: car | class, patch, patch_match, band_driven,
   band_estimate, pct_estimate}` and `public_check`; the UI shows it on the card (§9).
 
+R8 User decisions after Task 6 (12/6/2026):
+- D1 Late apex / banking (V-T3a/b fail: best apex +0.75 m on a 90 deg corner, +3.4-4.3 m on a
+  hairpin; banked outside leaves the apex unchanged): INVESTIGATE THE MODEL before going on. An
+  independent cross-check (brute force / dynamic programming over lateral position on one
+  corner with the same solver) decides whether it is the model, the optimiser, the geometry or
+  the test's apex metric; the expected behaviour must be argued from the point-mass physics,
+  not assumed.
+- D2 Budget: KEEP 15 MIN per file and speed up the method until long tracks (Le Mans 13.6 km)
+  converge in it; never loosen the 2 ms convergence rule.
+- D3 Uncertainty: REPORT THE LINE GAIN AS A RANGE. The range is the spread of the converged
+  results from the different starts (A, B, R4 extra starts; at least 2); per corner the same.
+  Flag "within the method's uncertainty" (shown, not headlined): a lap gain < 0.3 s, and a
+  corner gain smaller than that corner's own spread across the starts.
+
 ## 12. Left to the builder
 Exact smoothing constants within the stated intents, the control-point layout, the gradient
 method, data structures, test fixtures. Any change to a limit in §4 / §10 goes back to the user.
