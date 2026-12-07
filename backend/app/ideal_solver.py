@@ -416,7 +416,7 @@ def _lookup(tab: dict, key: str, i: int, v: float):
 
 
 def solve(car, ln: dict, mode: str = "balanced", refine: bool = True, clamp: bool = True,
-          fast: bool = True) -> dict:
+          fast: bool = True, tables=None) -> dict:
     """Quasi-steady lap on the fixed line (design §5.2 / §5.3).
     mode 'balanced': each axle carries its share (|gy| <= Af and <= Ar).
     mode 'ceiling': |gy| <= s_f Af + s_r Ar (both axles at the limit at once).
@@ -429,7 +429,10 @@ def solve(car, ln: dict, mode: str = "balanced", refine: bool = True, clamp: boo
     `refine`: TEST ONLY (False = the spike's 0.5 m/s corner limit and 0.025 g
     demand grid, for the parity check); the app always refines.
     `fast`: the demands from demand_tables (review I1); False = the per-step
-    search (the reference of test_ideal_solver_fast; refine=False implies it)."""
+    search (the reference of test_ideal_solver_fast; refine=False implies it).
+    `tables`: optional callable (car, ln, mode, vc) -> the demand_tables dict,
+    computed the same way (the optimal line splits it over threads; optimal
+    line design §5.4, fix round 3). None: demand_tables itself."""
     ks, kv, gr, ds = ln["ks"], ln["kv"], ln["grade"], ln["ds"]
     gy0, gz0 = _offsets(ln)
     n = len(ks)
@@ -443,7 +446,7 @@ def solve(car, ln: dict, mode: str = "balanced", refine: bool = True, clamp: boo
         vc = np.where(ok.all(1), VG[-1], VG[np.maximum(first_bad - 1, 0)])
         axle = np.where(ok.all(1), -1, 0)
     code = np.where(axle == 0, 0, np.where(axle == 1, 1, 4)).astype(int)
-    tab = demand_tables(car, ln, mode, vc) if fast else None      # on the MODEL's corner limit
+    tab = (tables or demand_tables)(car, ln, mode, vc) if fast else None   # on the MODEL's corner limit
     if clamp and mode == "balanced" and ln.get("v_clamp") is not None:
         # The measurement replaces the model where there is one: at a point the
         # lap's own tyres were saturated, v_M / v_ref = sqrt(A / |gy|) is the

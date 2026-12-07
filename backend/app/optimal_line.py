@@ -88,6 +88,8 @@ BOUND_MARGIN_M = 0.005
 FIT_LOSS_S = 2e-3
 FIT_RES_M = 0.01                 # rows missing the line by more than this mark their interval
 FIT_REFINE_MAX = 4
+TABLE_THREADS = 4                # threads for the solver's demand tables in the descent
+TABLE_CHUNK_MIN = 400            # grid points per thread at least
 # apex probes (fix round 3, apex investigation proposal 2)
 PROBE_KAPPA = 1.0 / 250.0       # a corner: the line's |curvature| peaks above this
 PROBE_SEP_M = 60.0               # corners at least this far apart
@@ -354,7 +356,7 @@ def _accel_brake(car, v, gy, gz, gr):
     return np.where(p <= g, p, g), p <= g, dn - car.drag(v) - gr
 
 
-def _adjoint(car, ln: dict, sol: dict, debug: bool = False) -> dict:
+def _adjoint(car, ln: dict, sol: dict, debug: bool = False, ab=None) -> dict:
     """dT/d(ks, kv, gy0, gz0, grade) per grid point and dT/d(ds) of the solved
     lap T = sum ds / v (module docstring). Also the share of points whose
     parent was found only loosely (> 1e-3 m/s), a check of the chain."""
@@ -373,7 +375,7 @@ def _adjoint(car, ln: dict, sol: dict, debug: bool = False) -> dict:
     GY = np.concatenate([gy, gy, gy, gy + FD_G, gy - FD_G, gy, gy])
     GZ = np.concatenate([gz, gz, gz, gz, gz, gz + FD_G, gz - FD_G])
     GR = np.tile(gr, 7)
-    A7, P7, B7 = _accel_brake(car, V, GY, GZ, GR)
+    A7, P7, B7 = (ab or _accel_brake)(car, V, GY, GZ, GR)
     A7, B7 = A7.reshape(7, n), B7.reshape(7, n)
     A, Bk = A7[0], B7[0]
     dA_v = (A7[1] - A7[2]) / (2 * FD_V)
@@ -631,6 +633,45 @@ class _FastCar:
         return out[0], out[1]
 
 
+_TPOOL = None
+
+
+def _thread_pool():
+    global _TPOOL
+    if _TPOOL is None:
+        from concurrent.futures import ThreadPoolExecutor
+        _TPOOL = ThreadPoolExecutor(max_workers=TABLE_THREADS)
+    return _TPOOL
+
+
+class _ThreadedTables:
+    """ideal_solver.demand_tables split over TABLE_THREADS threads by grid
+    point (each point's table depends only on that point, so the result is
+    the same array), one _FastCar per chunk (its memo is per object).
+    WHY: demand_tables was 0.67 of Le Mans' 0.79 s solve (6770 points x 32
+    nodes, fix round 3); numpy releases the GIL on these array operations."""
+
+    def __init__(self, car):
+        base = car._car if isinstance(car, _FastCar) else car
+        self.cars = [_FastCar(base) for _ in range(TABLE_THREADS)]
+
+    def __call__(self, car, ln, mode, vc):
+        n = len(ln["ks"])
+        if n < 2 * TABLE_CHUNK_MIN:
+            return SV.demand_tables(self.cars[0], ln, mode, vc)
+        k = min(TABLE_THREADS, n // TABLE_CHUNK_MIN)
+        cuts = np.linspace(0, n, k + 1).astype(int)
+        keys = [x for x in ("ks", "kv", "gy0", "gz0", "cap_scale") if ln.get(x) is not None]
+
+        def part(i):
+            a, b = cuts[i], cuts[i + 1]
+            sub = {x: np.asarray(ln[x])[a:b] for x in keys}
+            return SV.demand_tables(self.cars[i], sub, mode, vc[a:b])
+
+        outs = list(_thread_pool().map(part, range(k)))
+        return {x: np.concatenate([o[x] for o in outs]) for x in ("V", "up", "dn", "ok")}
+
+
 # ── The objective with its gradient ──────────────────────────────────────────
 
 def _arrays(layout: dict | None) -> dict | None:
@@ -676,7 +717,10 @@ class _Objective:
         self.car, self.cor, self.topo, self.B, self.M, self.lam = car, cor, topo, B, M, lam
         if not isinstance(car, _FastCar) and hasattr(car, "load"):
             self.car = _FastCar(car)
-        self.solve_kw = {}
+        self.solve_kw = {"tables": _ThreadedTables(self.car)} if TABLE_THREADS > 1 else {}
+        # (the adjoint is NOT threaded: its arrays are small and its many short
+        # operations contend for the GIL: Le Mans 0.227 s threaded vs 0.112 serial)
+        self.ab = None
         self.c = _rows_s(cor)
         self.Bc = B.tocsc()
         self.lo_r, self.hi_r = _row_bounds(cor)
@@ -779,7 +823,7 @@ class _Objective:
         self.nfev += 1
         if f < self.best[0]:
             self.best = (f, p.copy(), T)
-        adj = _adjoint(self.car, ln, sol)
+        adj = _adjoint(self.car, ln, sol, ab=self.ab)
         self.loose = max(self.loose, adj["loose_share"])
         return f, self.gradient(p, ln, adj) + self.overshoot(p)[1]
 
@@ -793,7 +837,9 @@ class _Objective:
         grow = np.clip((np.asarray(ln["lap_dist"]) / step).astype(int), 0, N - 1)   # grid point -> row
         keys = ("ks", "kv", "gy0", "gz0", "grade")
         grad = np.zeros(K)
-        for g, own in zip(self.groups, self.owner):
+
+        def group(gi):
+            g, own = self.groups[gi], self.owner[gi]
             dn = np.zeros(N)
             for j in g:
                 col = self.Bc.indices[self.Bc.indptr[j]:self.Bc.indptr[j + 1]]
@@ -811,7 +857,13 @@ class _Objective:
                 per += self.lam * (ep - em) / ln["ds"]
             o = own[grow]
             m = o >= 0
-            grad += np.bincount(o[m], weights=per[m], minlength=K)
+            return np.bincount(o[m], weights=per[m], minlength=K)
+
+        # groups in threads (fix round 3); summed in group order: deterministic
+        gs = range(len(self.groups))
+        parts = list(_thread_pool().map(group, gs)) if TABLE_THREADS > 1 else [group(i) for i in gs]
+        for part_ in parts:
+            grad += part_
         grad /= 2 * FD_N_M
         # the path length part, exact: ds = length / M
         dL = _dlength_dn(self.cor, self.c, n, self.rx, self.rz)
