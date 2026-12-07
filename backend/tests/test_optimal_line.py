@@ -202,6 +202,36 @@ def test_deterministic():
     assert r1["time_s"] == r2["time_s"] and r1["starts"] == r2["starts"]
 
 
+def test_smoothness_lambda_not_on_min_curvature(flat_rect):
+    """Review I-2: lambda is calibrated on the driven line (B) or, without
+    one, never on the minimum-curvature line (the smoothest line gives the
+    largest lambda); the penalty on the RESULT stays < 0.05 s (§5.3)."""
+    cor, corners, car, res = flat_rect
+    assert res["lambda_line"] == "centre"
+    assert 0.0 <= res["smooth_penalty_s"] < 0.05
+
+
+def test_unsolvable_start_is_skipped(monkeypatch):
+    """§11 R5 on a wild raw start: that start is skipped with a note, the
+    others still run."""
+    cor, _ = _rect(long=250.0, short=100.0)
+    car = true_car()
+    real = OL.lap_time
+    wild = np.full(cor["rows"], 1.234)
+
+    def lap_time(car_, cor_, topo_, n):
+        if np.allclose(n, 1.234):
+            raise ValueError("corner_limit (design §11 R5): test")
+        return real(car_, cor_, topo_, n)
+
+    monkeypatch.setattr(OL, "lap_time", lap_time)
+    res = OL.optimise(car, cor, None, {"W": wild, "A": OL.min_curvature(cor)}, max_iter=5,
+                      log=lambda *a: None)
+    assert "W" in res["skipped"] and res["start"] == "A"
+    with pytest.raises(ValueError):
+        OL.optimise(car, cor, None, {"W": wild}, max_iter=5, log=lambda *a: None)
+
+
 def test_result_shape(narrow_run):
     cor, car, n_d, res = narrow_run
     for k in ("n", "time_s", "start", "history", "starts"):

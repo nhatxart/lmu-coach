@@ -77,6 +77,7 @@ KAPPA_STRAIGHT = 1.0 / 1500.0    # ... at or below which it is 30 m (log-blend b
 # after it (the exit run to the edge), where the start line is still straight
 CTRL_REACH_M = 60.0
 KAPPA_LAYOUT_SIGMA_M = 5.0
+CTRL_SLACK_M = 1.0               # control box beyond the loosest row bound of its support
 
 # smoothness penalty (§5.3): lambda so that it adds this to the objective on
 # the calibration start (B, the driven line, when given); design limit < 0.05 s
@@ -103,8 +104,17 @@ NEAR_V = 0.03
 LBFGS_MAXITER = 400
 LBFGS_RESTARTS = 4               # a restart after an early stop (line-search failure on a kink)
 MIN_GAIN_S = 1e-4                # a restart that gains less ends the descent
-ROUNDS_MAX = 8                   # re-knotting rounds per start
-ROUND_MIN_GAIN_S = 2e-3          # a round that gains less ends the start
+LBFGS_FTOL = 1e-9                # relative: ~1e-7 s on a 2-minute lap
+SMOOTH_MAX_S = 0.05              # the penalty on the RESULT must stay below this (§5.3)
+# iteration caps per stage (deterministic stop; the wall clock is a safety net)
+TRIAGE_ITERS = 25
+ITERS_FINE = 3000                # safety cap; COTA converges in ~1700 (fix round 1)
+ROUNDS_MAX = 8                   # re-knotting rounds per stage
+# CONVERGED = a re-knotting round gains less than this share of the lap
+# (COTA 0.061 s, the test rectangle 0.019 s). WHY relative and this size:
+# measured on COTA (fix round 1) the rounds gained 2.72, 0.065, 0.036 s, each
+# ~100-400 s; a 2 ms rule never stops inside the 15-min budget.
+ROUND_MIN_GAIN_REL = 5e-4
 
 MINCURV_REG = 1e-4               # pull towards the previous iterate (straights are flat in kappa), 1/m^2
 MINCURV_FD = 1e-3                # m, the Jacobian's central difference
@@ -491,7 +501,7 @@ def _adjoint(car, ln: dict, sol: dict, debug: bool = False) -> dict:
 
 # ── Control points (periodic cubic B-spline) ─────────────────────────────────
 
-def _knots(cor: dict, n_start: np.ndarray) -> np.ndarray:
+def _knots(cor: dict, n_start: np.ndarray, corner_m: float = CTRL_CORNER_M) -> np.ndarray:
     """Knot positions (corridor s, increasing in [0, L)) from the start line's
     |curvature|: CTRL_CORNER_M apart where it bends, up to CTRL_STRAIGHT_M on
     straights (log-blend), CTRL_REACH_M max-filter."""
@@ -503,7 +513,7 @@ def _knots(cor: dict, n_start: np.ndarray) -> np.ndarray:
     env = maximum_filter1d(kap, size=2 * int(round(CTRL_REACH_M / step)) + 1, mode="wrap")
     u = np.clip((np.log(np.maximum(env, 1e-12)) - math.log(KAPPA_STRAIGHT))
                 / (math.log(KAPPA_CORNER) - math.log(KAPPA_STRAIGHT)), 0.0, 1.0)
-    spacing = CTRL_STRAIGHT_M * (CTRL_CORNER_M / CTRL_STRAIGHT_M) ** u
+    spacing = CTRL_STRAIGHT_M * (corner_m / CTRL_STRAIGHT_M) ** u
     dens = gaussian_filter1d(1.0 / spacing, 2.0, mode="wrap")
     cum = np.concatenate([[0.0], np.cumsum(dens * np.diff(np.append(c, c[0] + L)))])
     total = cum[-1]
@@ -538,19 +548,22 @@ def _basis(cor: dict, knots: np.ndarray) -> sparse.csr_matrix:
 
 
 def _ctrl_bounds(cor: dict, B: sparse.csr_matrix) -> tuple[np.ndarray, np.ndarray]:
-    """Per control point, the tightest row bounds over its support: then every
-    row (a convex combination) is inside its own bounds."""
+    """Per control point, the LOOSEST row bounds over its support (+ 1 m): the
+    controls are boxed only to keep them finite; rows are clipped to their
+    own bounds in _Objective.n_of.
+    PREVIOUSLY the tightest row bounds over the support, so every row was
+    inside its bounds by construction. On COTA (width 5-31 m) that made the
+    best fit of start A 27 s slower than A itself (rms 0.58 m, up to 5 m off
+    where the width changes; 12/6/2026, fix round 1). Fix: clip per row (the
+    fit of A then loses 0.16 s at 8 m knots, 0.0005 s at 4 m); the gradient
+    leaves out the clipped rows."""
     lo_r, hi_r = _row_bounds(cor)
     Bc = B.tocsc()
     K = B.shape[1]
     lo, hi = np.empty(K), np.empty(K)
     for j in range(K):
         r = Bc.indices[Bc.indptr[j]:Bc.indptr[j + 1]]
-        lo[j], hi[j] = lo_r[r].max(), hi_r[r].min()
-    bad = lo > hi
-    if bad.any():                                           # a row narrower than nothing: centre it
-        mid = 0.5 * (lo[bad] + hi[bad])
-        lo[bad] = hi[bad] = mid
+        lo[j], hi[j] = lo_r[r].min() - CTRL_SLACK_M, hi_r[r].max() + CTRL_SLACK_M
     return lo, hi
 
 
@@ -670,7 +683,11 @@ class _Objective:
         return f, self.gradient(p, ln, adj)
 
     def gradient(self, p, ln, adj):
-        n = self.n_of(p)
+        raw = self.B @ p
+        n = np.minimum(np.maximum(raw, self.lo_r), self.hi_r)
+        # rows held at their bound do not move with p (one-sided: a row exactly
+        # at the bound counts as free, so a control can pull it back inside)
+        free = (raw >= self.lo_r) & (raw <= self.hi_r)
         N, K, M = len(n), len(p), len(ln["ks"])
         step = float(self.cor["row_step_m"])
         grow = np.clip((np.asarray(ln["lap_dist"]) / step).astype(int), 0, N - 1)   # grid point -> row
@@ -681,6 +698,7 @@ class _Objective:
             for j in g:
                 col = self.Bc.indices[self.Bc.indptr[j]:self.Bc.indptr[j + 1]]
                 dn[col] += self.Bc.data[self.Bc.indptr[j]:self.Bc.indptr[j + 1]]
+            dn *= free
             lp = self.geometry(n + FD_N_M * dn)
             lm = self.geometry(n - FD_N_M * dn)
             per = np.zeros(M)
@@ -698,143 +716,221 @@ class _Objective:
         # the path length part, exact: ds = length / M
         dL = _dlength_dn(self.cor, self.c, n, self.rx, self.rz)
         d_ds = adj["ds"] - (self.lam * _smooth_term(ln) / ln["ds"] if self.lam else 0.0)
-        grad += d_ds * (self.Bc.T @ dL) / M
+        grad += d_ds * (self.Bc.T @ (dL * free)) / M
         return grad
 
 
 def _descend(obj: _Objective, p0, lo, hi, deadline: float, name: str, hist: list, t0: float,
-             max_iter: int | None = None, stopped: dict | None = None, it0: int = 0):
-    """L-BFGS-B from p0, restarted after an early stop while it still gains.
-    Stops at the deadline (wall clock) or after max_iter iterations in all.
-    Returns (obj.best, iterations used)."""
+             max_iter: int, it0: int, stats: dict):
+    """L-BFGS-B from p0, restarted after an early stop (a line-search failure
+    on a kink) while a restart still gains MIN_GAIN_S. Returns (obj.best,
+    iterations used, why): why = converged | max_iter | budget."""
     bounds = list(zip(lo, hi))
     p = np.clip(p0, lo, hi)
     last = math.inf
     it_total = [0]
-    it_base = it0
     stop = {"why": None}
 
     def cb(xk):
         it_total[0] += 1
-        hist.append({"start": name, "iter": it_base + it_total[0], "time_s": round(obj.best[2], 5),
+        hist.append({"start": name, "iter": it0 + it_total[0], "time_s": round(obj.best[2], 5),
                      "f": round(obj.best[0], 6), "elapsed_s": round(_time.perf_counter() - t0, 2)})
-        if it_total[0] % 10 == 0:
-            obj.log(f"[optimal-line] {name}: iter {it_total[0]}  T {obj.best[2]:.4f} s  "
-                    f"({_time.perf_counter() - t0:.0f} s)")
+        if (it0 + it_total[0]) % 25 == 0:
+            obj.log(f"[optimal-line] {name}: iter {it0 + it_total[0]}  T {obj.best[2]:.4f} s  "
+                    f"({_time.perf_counter() - t0:.0f} s, {obj.nfev} solves)")
+        if it_total[0] >= max_iter:
+            stop["why"] = "max_iter"
+            raise StopIteration
         if _time.perf_counter() > deadline:
             stop["why"] = "budget"
             raise StopIteration
-        if max_iter is not None and it_total[0] >= max_iter:
-            stop["why"] = "max_iter"
-            raise StopIteration
 
     for k in range(LBFGS_RESTARTS + 1):
+        if max_iter - it_total[0] <= 0:
+            stop["why"] = "max_iter"
+            break
         try:
             res = minimize(obj, p, jac=True, method="L-BFGS-B", bounds=bounds, callback=cb,
-                           options=dict(maxiter=LBFGS_MAXITER, maxcor=20, ftol=1e-12, gtol=1e-7))
+                           options=dict(maxiter=LBFGS_MAXITER, maxcor=20, ftol=LBFGS_FTOL, gtol=1e-7))
             msg = str(res.message)
         except StopIteration:                       # older scipy re-raises it
             msg = "stopped"
-        msg = stop["why"] or msg
+        stats["descents"] = stats.get("descents", 0) + 1
+        if "ABNORMAL" in msg:
+            stats["line_search_failures"] = stats.get("line_search_failures", 0) + 1
+        if k > 0:
+            stats["restarts"] = stats.get("restarts", 0) + 1
         f_best, p_best = obj.best[0], obj.best[1]
-        obj.log(f"[optimal-line] {name}: descent {k + 1} stopped ({msg}); f {f_best:.4f}")
-        if stopped is not None:
-            stopped[name] = stop["why"] or "converged"
-        if stop["why"] or last - f_best < MIN_GAIN_S:
+        obj.log(f"[optimal-line] {name}: descent {k + 1} ended ({stop['why'] or msg}); f {f_best:.4f}")
+        if stop["why"] or p_best is None or last - f_best < MIN_GAIN_S:
             break
         last = f_best
         p = p_best.copy()
-    return obj.best, it_total[0]
+    return obj.best, it_total[0], stop["why"] or "converged"
+
+
+def _stage(car, cor, topo, M, lam, n_start, corner_m, max_iter, deadline, name, hist, t0, log,
+           stats, it0=0):
+    """One stage: re-knotting rounds (knots ~corner_m in corners) from n_start
+    until a round gains < ROUND_MIN_GAIN_REL of the lap (converged), its
+    iteration cap or the deadline.
+    Returns (n, T, iterations, why, solves, controls, adjoint loose share).
+    WHY rounds with new control points: the knots follow the curvature of
+    the line they are laid on; once the descent has moved the line, the
+    corners it now drives have the wrong spacing. Re-knotting on the current
+    best gained 0.18 s on the test rectangle after a first "converged"
+    descent (12/6/2026)."""
+    n_cur, T_cur = n_start, lap_time(car, cor, topo, n_start)
+    used, nfev, why, K, loose = 0, 0, "converged", 0, 0.0
+    for rnd in range(ROUNDS_MAX):
+        knots = _knots(cor, n_cur, corner_m)
+        B = _basis(cor, knots)
+        lo, hi = _ctrl_bounds(cor, B)
+        p0 = np.clip(lsq_linear(B, n_cur, method="trf", lsq_solver="lsmr", tol=1e-10).x, lo, hi)
+        K = len(knots)
+        obj = _Objective(car, cor, topo, B, M, lam, log)
+        (_f, p_best, _T), its, why = _descend(obj, p0, lo, hi, deadline, name, hist, t0,
+                                              max_iter - used, it0 + used, stats)
+        used += its
+        nfev += obj.nfev
+        loose = max(loose, obj.loose)
+        if p_best is None:
+            break
+        n_opt = obj.n_of(p_best)
+        try:
+            T_opt = lap_time(car, cor, topo, n_opt)
+        except ValueError:
+            break
+        log(f"[optimal-line] {name}: {corner_m:.0f} m round {rnd + 1}, {K} controls: "
+            f"{T_cur:.4f} -> {T_opt:.4f} s")
+        gain = T_cur - T_opt
+        if T_opt < T_cur:
+            n_cur, T_cur = n_opt, T_opt
+        if why != "converged" or gain < ROUND_MIN_GAIN_REL * T_cur:
+            break
+    return n_cur, T_cur, used, why, nfev, K, loose
 
 
 def optimise(car, cor: dict, topo: dict | None, starts: dict, budget_s: float = 900.0,
              log=print, max_iter: int | None = None) -> dict:
-    """Minimum lap time from each start (§5.3, R4). `starts`: {name: n per
+    """Minimum lap time from the starts (§5.3, R4). `starts`: {name: n per
     corridor row} (A = min_curvature, B = the driven line, extra starts from
-    laps that beat the line; each clipped to the bounds first). Returns
-    {n, time_s, start, history, starts: {name: time_s of the best line from
-     that start}, start_raw: {name: time_s of the clipped start itself},
-     lambda, smooth_penalty_s (lambda * the term on the calibration start,
-     B when given), controls: {name: count}, loose_share, elapsed_s, stopped}.
-    time_s is lap_time() of n; n is the best of every optimum AND every
-    clipped start, so time_s <= every start's own time (V-T1).
-    budget_s is shared by the starts still to run (wall clock); max_iter caps
-    the L-BFGS-B iterations per start. Deterministic when every start stops
-    by convergence or max_iter, not by the budget (`stopped` says which)."""
+    laps that beat the line; each clipped to the bounds first).
+
+    Schedule (fix round 1, I-1):
+    1. triage: each start a short descent (TRIAGE_ITERS);
+    2. the best of them goes on to convergence (8 m knots in corners, 30 m
+       on straights, re-knotted per round), warm-started from its triage line;
+    3. if the smoothness penalty on the result is >= SMOOTH_MAX_S, lambda is
+       scaled down and the fine stage runs again.
+    Every raw start and every stage's line is a candidate; the result is the
+    best by lap_time(), so time_s <= every start's own time (V-T1).
+
+    Stopping is by convergence or iteration count (ITERS_FINE, TRIAGE_ITERS,
+    or `max_iter` per stage when given): deterministic. The wall clock
+    (budget_s) is only a safety net; a stage it stops marks the result
+    `deterministic: False` (`stopped` per stage says why).
+
+    lambda (§5.3): calibrated so the penalty is SMOOTH_TARGET_S on the DRIVEN
+    line (start B); without B on the first start that is not A, else on the
+    corridor's centre line (never the minimum-curvature line: the smoothest
+    line gives the largest lambda). Reported: `smooth_penalty_s` = lambda *
+    the term on the RESULT (< SMOOTH_MAX_S).
+    PREVIOUSLY lambda was calibrated on the first start, A on the test
+    rectangle: lambda 717, the penalty of the centre line 0.275 s (review I-2).
+
+    Returns {n, time_s, start, history, starts {name: best time from it},
+     start_raw, lambda, lambda_line, smooth_penalty_s, controls, solves,
+     iterations, stopped, deterministic, descent (restarts, line-search
+     failures), adjoint_loose_share, skipped {name: reason}, elapsed_s}."""
     t0 = _time.perf_counter()
+    deadline = t0 + budget_s
     if not starts:
         raise ValueError("optimise needs at least one start")
     cor, topo = _arrays(cor), _arrays(topo)
-    names = list(starts)
-    raw = {k: clip_to_bounds(cor, starts[k])[0] for k in names}
     c = _rows_s(cor)
-    # the grid size and the smoothness weight come from the calibration start
-    cal = "B" if "B" in raw else names[0]
-    M = max(int(round(_path_length(cor, c, raw[cal]) / SV.DS)), 8)
-    S0 = _smooth_term(_line_fixed(cor, topo, c, raw[cal], M))
-    lam = SMOOTH_TARGET_S / S0 if S0 > 0 else 0.0
+    names, raw, raw_times, skipped = [], {}, {}, {}
+    for k in starts:
+        n0 = clip_to_bounds(cor, starts[k])[0]
+        try:
+            raw_times[k] = lap_time(car, cor, topo, n0)
+        except ValueError as e:                       # §11 R5 on a wild start
+            skipped[k] = f"start skipped: {e}"
+            log(f"[optimal-line] start {k} skipped: {e}")
+            continue
+        names.append(k)
+        raw[k] = n0
+    if not names:
+        raise ValueError("optimise: no start can be solved (" + "; ".join(skipped.values()) + ")")
+    if "B" in raw:
+        cal = "B"
+    else:
+        cal = next((k for k in names if k != "A"), None)
+    n_cal = raw[cal] if cal else clip_to_bounds(cor, np.zeros(int(cor["rows"])))[0]
+    cal = cal or "centre"
+    M = max(int(round(_path_length(cor, c, n_cal) / SV.DS)), 8)
+    S_cal = _smooth_term(_line_fixed(cor, topo, c, n_cal, M))
+    lam = SMOOTH_TARGET_S / S_cal if S_cal > 0 else 0.0
     log(f"[optimal-line] {len(names)} start(s), {cor['rows']} rows, grid {M}, "
-        f"lambda {lam:.4g} (penalty {SMOOTH_TARGET_S} s on start {cal})")
+        f"lambda {lam:.4g} ({SMOOTH_TARGET_S} s on the {cal} line)")
 
-    cands = []                     # (time_s, name, n)
-    hist: list = []
-    stopped: dict = {}             # start -> why its descent ended
-    out_starts, raw_times, ctrls = {}, {}, {}
-    loose = 0.0
-    for k, name in enumerate(names):
-        n0 = raw[name]
-        T_raw = lap_time(car, cor, topo, n0)
-        raw_times[name] = T_raw
-        cands.append((T_raw, name, n0))
-        left = budget_s - (_time.perf_counter() - t0)
-        deadline = _time.perf_counter() + max(left, 0.0) / (len(names) - k)
-        hist.append({"start": name, "iter": 0, "time_s": round(T_raw, 5), "f": None,
-                     "elapsed_s": round(_time.perf_counter() - t0, 2)})
-        log(f"[optimal-line] start {name}: T {T_raw:.4f} s")
-        out_starts[name] = T_raw
-        # WHY rounds with new control points: the knots follow the curvature
-        # of the line they are laid on; once the descent has moved the line,
-        # the corners it now drives have the wrong spacing (and the fit's
-        # memory is stale). Re-knotting on the current best and descending
-        # again gained 0.18 s on the test rectangle after the first descent
-        # had "converged" (12/6/2026).
-        n_cur, T_cur, used, nfev = n0, T_raw, 0, 0
-        for rnd in range(ROUNDS_MAX):
-            knots = _knots(cor, n_cur)
-            B = _basis(cor, knots)
-            lo, hi = _ctrl_bounds(cor, B)
-            p0 = lsq_linear(B, n_cur, bounds=(lo, hi + 1e-12), method="trf", lsq_solver="lsmr",
-                            tol=1e-10).x
-            p0 = np.clip(p0, lo, hi)
-            ctrls[name] = len(knots)
-            obj = _Objective(car, cor, topo, B, M, lam, log)
-            rem = None if max_iter is None else max_iter - used
-            if rem is not None and rem <= 0:
-                break
-            (_f, p_best, _T), its = _descend(obj, p0, lo, hi, deadline, name, hist, t0, rem, stopped,
-                                             it0=used)
-            used += its
-            nfev += obj.nfev
-            loose = max(loose, obj.loose)
-            if p_best is None:
-                break
-            n_opt = obj.n_of(p_best)
-            T_opt = lap_time(car, cor, topo, n_opt)
-            cands.append((T_opt, name, n_opt))
-            log(f"[optimal-line] start {name}: round {rnd + 1}, {len(knots)} control points: "
-                f"{T_cur:.4f} -> {T_opt:.4f} s")
-            gain = T_cur - T_opt
-            if T_opt < T_cur:
-                n_cur, T_cur = n_opt, T_opt
-            if gain < ROUND_MIN_GAIN_S or stopped.get(name) in ("budget", "max_iter"):
-                break
-        out_starts[name] = min(T_raw, T_cur)
-        log(f"[optimal-line] start {name}: {T_raw:.4f} -> {out_starts[name]:.4f} s "
-            f"({nfev} solves, {_time.perf_counter() - t0:.0f} s)")
-    # deterministic choice: lowest time, then the start order
+    it_f = ITERS_FINE if max_iter is None else max_iter
+    it_t = TRIAGE_ITERS if max_iter is None else min(TRIAGE_ITERS, max_iter)
+    cands = [(raw_times[k], k, raw[k]) for k in names]
+    hist: list = [{"start": k, "iter": 0, "time_s": round(raw_times[k], 5), "f": None,
+                   "elapsed_s": round(_time.perf_counter() - t0, 2)} for k in names]
+    stopped, stats, out_starts = {}, {k: {} for k in names}, dict(raw_times)
+    solves, iters, ctrls, loose = 0, {}, {}, 0.0
+
+    def run(name, n_in, corner_m, cap, label):
+        nonlocal solves, loose
+        n, T, its, why, nf, K, lo_ = _stage(car, cor, topo, M, lam, n_in, corner_m, cap, deadline,
+                                            name, hist, t0, log, stats[name], iters.get(name, 0))
+        iters[name] = iters.get(name, 0) + its
+        solves += nf
+        loose = max(loose, lo_)
+        ctrls[f"{name}:{label}"] = K
+        stopped[f"{name}:{label}"] = why
+        cands.append((T, name, n))
+        out_starts[name] = min(out_starts[name], T)
+        return n, T
+
     order = {nm: i for i, nm in enumerate(names)}
+    # 1. triage
+    cur = {k: raw[k] for k in names}
+    if len(names) > 1:
+        for k in names:
+            cur[k], _ = run(k, raw[k], CTRL_CORNER_M, it_t, "triage")
+        best = min(names, key=lambda k: (out_starts[k], order[k]))
+        log(f"[optimal-line] triage: " + ", ".join(f"{k} {out_starts[k]:.4f}" for k in names)
+            + f" -> {best}")
+    else:
+        best = names[0]
+    # 2. the best start to convergence (warm: from its triage line)
+    # PREVIOUSLY (fix round 1, first try) a coarse stage with 30 m knots
+    # everywhere came first: on 90 deg R40 corners 30 m knots cannot draw the
+    # corner, so the coarse optimum was SLOWER than its start (rectangle
+    # 37.35 -> 39.28 s; COTA 125.75 -> 127.93 s in 300 iterations), and the
+    # fine stage restarted from the raw start. Fix: one 8 m stage.
+    n_f, T_f = run(best, cur[best], CTRL_CORNER_M, it_f, "fine")
+    # 3. the penalty on the result
+    pen = lam * _smooth_term(_line_fixed(cor, topo, c, n_f, M))
+    for _ in range(3):
+        if pen < SMOOTH_MAX_S or lam == 0:
+            break
+        lam *= SMOOTH_TARGET_S / pen
+        log(f"[optimal-line] penalty {pen:.3f} s on the result: lambda -> {lam:.4g}")
+        n_f, T_f = run(best, n_f, CTRL_CORNER_M, it_f, "fine")
+        pen = lam * _smooth_term(_line_fixed(cor, topo, c, n_f, M))
+
     T_best, name_best, n_best = min(cands, key=lambda x: (x[0], order[x[1]]))
     n_best, _ = clip_to_bounds(cor, n_best)
+    pen_best = lam * _smooth_term(_line_fixed(cor, topo, c, n_best, M))
+    log(f"[optimal-line] result {T_best:.4f} s from {name_best} ({solves} solves, "
+        f"{_time.perf_counter() - t0:.0f} s)")
     return dict(n=n_best, time_s=float(T_best), start=name_best, history=hist, starts=out_starts,
-                start_raw=raw_times, **{"lambda": lam}, smooth_penalty_s=lam * S0, controls=ctrls,
-                loose_share=loose, elapsed_s=round(_time.perf_counter() - t0, 2), stopped=stopped)
+                start_raw=raw_times, **{"lambda": lam}, lambda_line=cal, smooth_penalty_s=pen_best,
+                controls=ctrls, solves=solves, iterations=iters, stopped=stopped,
+                deterministic=all(v != "budget" for v in stopped.values()),
+                descent=stats, adjoint_loose_share=loose, skipped=skipped,
+                elapsed_s=round(_time.perf_counter() - t0, 2))
