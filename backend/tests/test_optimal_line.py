@@ -303,6 +303,7 @@ def test_range_of_converged_starts():
     res = OL.optimise(car, cor, None, starts, log=lambda *a: None, apex_probes=False, workers=2,
                       round_min_gain_s=0.02)
     assert set(res["converged_lines"]) <= {"A", "B", "splice"} and {"A", "B"} <= set(res["converged_lines"])
+    assert res["converged"] and res["convergence_criterion_s"] == 0.02
     lo, hi = res["time_range_s"]
     assert lo == min(res["converged_times_s"].values()) and hi == max(res["converged_times_s"].values())
     assert res["time_s"] <= lo + 1e-9
@@ -505,3 +506,29 @@ def test_sector_splice_takes_each_faster_sector():
     sp = OL._sector_splice(dict(car=car, cor=cor, topo=None), {"X": x, "Y": y}, bnd, lambda *a: None)
     assert sp is not None and set(sp["choice"].values()) == {"X", "Y"}
     assert sp["T"] < min(OL.lap_time(car, cor, None, x), OL.lap_time(car, cor, None, y)) - 0.01
+
+
+def test_unconverged_result_says_so():
+    """Review round 5 item 1: a result from a run stopped by its cap is
+    `converged: False`, with no criterion / round gain copied from it, and
+    the range covers converged runs only (none here)."""
+    cor, _ = _rect(long=250.0, short=100.0)
+    res = OL.optimise(true_car(), cor, None, {"A": OL.min_curvature(cor)}, max_iter=2, log=lambda *a: None,
+                      apex_probes=False, workers=1)
+    assert res["stopped"]["A"] == "max_iter"
+    assert res["converged"] is False and res["time_range_s"] is None
+    assert res["convergence_criterion_s"] is None and res["converged_round_gain_s"] is None
+
+
+def test_skipped_stages_mark_budget():
+    """Review round 5 item 2: when the deadline has passed, the splice and
+    the probes are skipped AND recorded as "budget", so the run is not
+    reported deterministic; V-T1 still holds (the raw starts)."""
+    cor, _ = _rect(long=250.0, short=100.0)
+    car = true_car()
+    starts = {"A": OL.min_curvature(cor), "B": _driven_like(cor)}
+    res = OL.optimise(car, cor, None, starts, budget_s=0.0, log=lambda *a: None, workers=1)
+    assert res["stopped"]["splice"] == "budget" and res["stopped"]["probes"] == "budget"
+    assert res["deterministic"] is False and res["converged"] is False
+    for k, n in starts.items():
+        assert res["time_s"] <= OL.lap_time(car, cor, None, OL.clip_to_bounds(cor, n)[0]) + 1e-6

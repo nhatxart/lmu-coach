@@ -1952,7 +1952,16 @@ def optimise(car, cor: dict, topo: dict | None, starts: dict, budget_s: float = 
     centre line. `lambda` and `smooth_penalty_s` are those of the run that
     produced the result (review round 4 item 6).
 
-    Returns {n, time_s, start, via, history, starts {name: best time from it},
+    `converged` (review round 5): True only when the result IS the final line
+    of a run that converged under the 2 ms rule (a start, the splice or the
+    probes re-convergence); then convergence_criterion_s /
+    converged_round_gain_s are that run's. Otherwise (a budget- or cap-stopped
+    run, a raw start, a probe variant gave the best time) converged is False,
+    `via` says which, those two are None and time_range_s still spans the
+    converged runs only (the result may lie outside it). A stage skipped for
+    the deadline (splice, probes) is in `stopped` as "budget".
+
+    Returns {n, time_s, start, via, converged, history, starts {name: best time from it},
      start_raw, time_range_s, converged_times_s, converged_lines, probes,
      splice, lambda, lambda_line, smooth_penalty_s, controls, solves,
      iterations, stopped, deterministic, adjoint_loose_share, skipped,
@@ -1987,8 +1996,8 @@ def optimise(car, cor: dict, topo: dict | None, starts: dict, budget_s: float = 
     log(f"[optimal-line] {len(names)} start(s), {cor['rows']} rows, grid {M}, "
         f"lambda {lam0:.4g} ({SMOOTH_TARGET_S} s on the {cal} line), workers {workers}")
     order = {nm: i for i, nm in enumerate(names)}
-    # candidates: (T, start order, start name, n, via, lambda)
-    cands = [(raw_times[k], order[k], k, raw[k], "start", lam0) for k in names]
+    # candidates: (T, start order, start name, n, via, lambda, converged-run key or None)
+    cands = [(raw_times[k], order[k], k, raw[k], "start", lam0, None) for k in names]
     hist = [{"start": k, "iter": 0, "time_s": round(raw_times[k], 5), "elapsed_s": 0.0} for k in names]
     out_starts = dict(raw_times)
     cap_given = max_iter is not None
@@ -1997,10 +2006,10 @@ def optimise(car, cor: dict, topo: dict | None, starts: dict, budget_s: float = 
     ctx_full_cap = max_iter if cap_given else ITERS_FINE
     pool = _Pool(workers, log)
     solves, iters, ctrls, loose, stopped = 0, {}, {}, 0.0, {}
-    conv_lines, conv_times, crit, last_gain = {}, {}, None, None
+    conv_lines, conv_times, conv_crit = {}, {}, {}
 
     def absorb(res: dict, owner_of=None):
-        nonlocal solves, loose, crit, last_gain
+        nonlocal solves, loose
         for k, r in res.items():
             owner = owner_of or k
             hist.extend(r["hist"])
@@ -2011,9 +2020,10 @@ def optimise(car, cor: dict, topo: dict | None, starts: dict, budget_s: float = 
             skipped.update(r["skipped"])
             stopped[k] = r["why"]
             for T_, n_, lam_ in r["lines"]:
-                cands.append((T_, order[owner], owner, n_, k if owner_of else "converge", lam_))
+                cands.append((T_, order[owner], owner, n_, k if owner_of else "converge", lam_, k))
             if r["converged"]:
                 conv_lines[k], conv_times[k] = r["n"], r["T"]
+                conv_crit[k] = (r["criterion_s"], r["last_gain_s"])
             log(f"[optimal-line] {k}: -> {r['T']:.4f} s ({r['why']}, {r['solves']} solves, "
                 f"{r['sector_rounds']} sector + {r['full_rounds']} full-lap rounds)")
 
@@ -2027,17 +2037,20 @@ def optimise(car, cor: dict, topo: dict | None, starts: dict, budget_s: float = 
             out_starts[k] = min(out_starts[k], res[k]["T"])
         best_k = min(names, key=lambda k: (res[k]["T"], order[k]))
         nb, Tb, lam_b = res[best_k]["n"], res[best_k]["T"], res[best_k]["lam"]
-        crit, last_gain = res[best_k]["criterion_s"], res[best_k]["last_gain_s"]
 
         # 2. sector splice of the converged lines
         splice = None
-        if len(names) > 1 and _time.time() < deadline:
+        if len(names) > 1 and _time.time() >= deadline:
+            # PREVIOUSLY a stage skipped for the deadline left no trace, so
+            # `deterministic` read True (review round 5 item 2). Fix: recorded.
+            stopped["splice"] = "budget"
+        elif len(names) > 1:
             prep = _prepare_job(dict(ctx, n=nb, T=Tb, lam=lam_b, name=best_k))
             sp = _sector_splice(ctx, {k: res[k]["n"] for k in names}, prep["bounds"], log)
             if sp is not None:
                 splice = dict(time_s=sp["T"], predicted_s=sp["predicted"], choice=sp["choice"],
                               sector_times=sp["sector_times"], before_s=Tb)
-                cands.append((sp["T"], order[best_k], best_k, sp["n"], "splice-raw", lam_b))
+                cands.append((sp["T"], order[best_k], best_k, sp["n"], "splice-raw", lam_b, None))
                 tol = round_min_gain_s if round_min_gain_s is not None else ROUND_MIN_GAIN_S
                 if sp["predicted"] < Tb - tol:
                     r2 = _converge_many(ctx, {"splice": (sp["n"], lam_b)}, pool, log)
@@ -2045,11 +2058,12 @@ def optimise(car, cor: dict, topo: dict | None, starts: dict, budget_s: float = 
                     splice.update(converged_time_s=r2["splice"]["T"], converged=r2["splice"]["converged"])
                     if r2["splice"]["T"] < Tb:
                         nb, Tb, lam_b = r2["splice"]["n"], r2["splice"]["T"], r2["splice"]["lam"]
-                        crit, last_gain = r2["splice"]["criterion_s"], r2["splice"]["last_gain_s"]
 
         # 3. apex probes on the best line
         probes = []
-        if apex_probes and _time.time() < deadline:
+        if apex_probes and _time.time() >= deadline:
+            stopped["probes"] = "budget"                 # (as the splice above)
+        elif apex_probes:
             prep = _prepare_job(dict(ctx, n=nb, T=Tb, lam=lam_b, name="probes"))
             corners = [cn for cn in _corners(cor, nb) if cn["at_edge"]]
             items, pairs = [], []
@@ -2078,7 +2092,7 @@ def optimise(car, cor: dict, topo: dict | None, starts: dict, budget_s: float = 
                     info.update(time_s=pr["T"], forced_time_s=pr["forced_T"], gain_s=Tb - pr["T"],
                                 converged=pr["converged"], stopped=pr["stopped"])
                     stopped[f"probe{pr['k']}"] = pr["stopped"]
-                    cands.append((pr["T"], order[best_k], best_k, pr["n"], f"probe{pr['k']}", lam_b))
+                    cands.append((pr["T"], order[best_k], best_k, pr["n"], f"probe{pr['k']}", lam_b, None))
                     if Tb - pr["T"] > ROUND_MIN_GAIN_S:
                         trial = clip_to_bounds(cor, _splice(merged, pr["n"], c, L, cn["s"]))[0]
                         try:
@@ -2092,25 +2106,32 @@ def optimise(car, cor: dict, topo: dict | None, starts: dict, budget_s: float = 
                     info["note"] = pr.get("note")
                 probes.append(info)
             if Tm < Tb - ROUND_MIN_GAIN_S:
-                cands.append((Tm, order[best_k], best_k, merged, "probes-merged", lam_b))
+                cands.append((Tm, order[best_k], best_k, merged, "probes-merged", lam_b, None))
                 r3 = _converge_many(ctx, {"probes": (merged, lam_b)}, pool, log)
                 absorb(r3, owner_of=best_k)
-                if r3["probes"]["converged"] and r3["probes"]["T"] < Tb:
-                    crit, last_gain = r3["probes"]["criterion_s"], r3["probes"]["last_gain_s"]
             log(f"[optimal-line] apex probes: {len(corners)} corners at the edge, "
                 f"{sum(1 for p in probes if p.get('spliced'))} spliced, {Tb:.4f} -> {Tm:.4f} s")
     finally:
         pool.close()
 
-    T_best, _, name_best, n_best, via, lam_res = min(cands, key=lambda x: (x[0], x[1]))
+    T_best, _, name_best, n_best, via, lam_res, run = min(cands, key=lambda x: (x[0], x[1]))
+    # converged: the result IS the final line of a run that converged under
+    # the 2 ms rule; crit / last_gain only from such a run.
+    # PREVIOUSLY they were copied from the splice re-convergence even when the
+    # budget had stopped it (COTA 120.676 s, outside time_range_s; review round
+    # 5 item 1). Fix: an unconverged best says so (converged False, via).
+    converged = run is not None and run in conv_times and T_best == conv_times[run]
+    crit, last_gain = conv_crit[run] if converged else (None, None)
     n_best, _ = clip_to_bounds(cor, n_best)
     pen_best = lam_res * _smooth_term(_line_fixed(cor, topo, c, n_best, M))
     rng = [float(min(conv_times.values())), float(max(conv_times.values()))] if conv_times else None
-    log(f"[optimal-line] result {T_best:.4f} s from {name_best} via {via} ({solves} solves, "
+    log(f"[optimal-line] result {T_best:.4f} s from {name_best} via {via}, "
+        f"{'converged' if converged else 'NOT converged'} ({solves} solves, "
         f"{_time.time() - t0:.0f} s); converged range {rng}")
     for k in names:
-        out_starts[k] = min(out_starts[k], *(T_ for T_, _, nm, _, _, _ in cands if nm == k))
-    return dict(n=n_best, time_s=float(T_best), start=name_best, via=via, history=hist,
+        out_starts[k] = min(out_starts[k], *(T_ for T_, _, nm, _, _, _, _ in cands if nm == k))
+    return dict(n=n_best, time_s=float(T_best), start=name_best, via=via, converged=bool(converged),
+                history=hist,
                 starts=out_starts, start_raw=raw_times, time_range_s=rng, converged_times_s=conv_times,
                 converged_lines=conv_lines, probes=probes, splice=splice,
                 **{"lambda": lam_res}, lambda_line=cal, smooth_penalty_s=pen_best,
