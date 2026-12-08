@@ -50,8 +50,14 @@ Method (design §12 leaves it to the builder; measured in the task-6 report):
   _WindowObjective) in worker processes, with full-lap rounds as the
   convergence check (_converge_many); lines turning > KINK_MAX_DEG at a row
   are refused (check_kinks); the converged starts are spliced sector by
-  sector (_sector_splice). Measured in the task-6 report: COTA both starts
-  converged in 826 s (default workers); Le Mans converged in 1507 s.
+  sector (_sector_splice).
+- Speed against the 15-minute budget (review D2) is NOT met on every track.
+  Measured with the default settings on this PC (task-6 report, fix round
+  5; starts A = minimum curvature, B = centre line): COTA both starts
+  converge (A 612 s, B 841 s) but the splice re-convergence is stopped by
+  the budget; Le Mans does not converge within 900 s (A converged at
+  1246 s with a 2300 s budget, B still descending at the 40-round cap).
+  A run the budget stops returns its best line with `converged: False`.
 """
 from __future__ import annotations
 
