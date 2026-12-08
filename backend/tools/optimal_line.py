@@ -3,6 +3,22 @@ Optimal line tool (design docs/superpowers/specs/2026-12-04-optimal-line-design.
 
     python -I backend/tools/optimal_line.py --validate                 # every track with recordings
     python -I backend/tools/optimal_line.py --validate --track fuji    # one track (catalog slug)
+    python -I backend/tools/optimal_line.py --file <recording>         # one file's optimal line -> cache
+    python -I backend/tools/optimal_line.py --all [--track cota]       # every file with a fit and a corridor
+    python -I backend/tools/optimal_line.py --report [--file <rec>]    # best lap vs the line, gate V-T5
+
+--file / --all (spec §11 R2, R4, R9): one optimal line per recording with the
+file's own car fit, starts A (minimum curvature) and B (its best qualifying
+lap), then every qualifying lap as an extra start when it beats the line;
+written to <grip_profiles>/optimal_line/<stem>_<fit>_v<N>.json. Each file
+takes up to its budget, max(900 s, 162 s per km of layout) plus a short R4
+pass: ~15 min for tracks up to 5.5 km, ~37 min on Le Mans. --all over ~60
+recordings therefore takes a day or more; run it overnight (fresh caches
+are skipped, so it can be stopped and restarted).
+--report: per cached file the best qualifying lap's T_d, T_opt, line gain and
+its range over the converged starts, T_est = lap time - gain, the public
+reference (car best, else class), % and band, the share of the line on
+unknown / unstable edges; V-T5 fails when any T_est is below reference x 0.995.
 
 --validate runs the geometry gates on the recordings (opened read-only) against the built
 data/track_reference/<slug>.corridor.json and .topography.json (BUILD_TRACK_REFERENCE.ps1):
@@ -190,14 +206,122 @@ def validate_track(slug: str, files: list[Path], survey: dict) -> dict:
     return {"slug": slug, "vc1": vc1, "vc1_game": vg, "vc1_noshift": vn, "shift": sh, "laps": rows, "legacy": nleg}
 
 
+def _store(a):
+    from app.ideal_store import default_store
+    dirs = [Path(a.sessions)] + ([Path(a.reference)] if a.reference else [])
+    return default_store(dirs)
+
+
+def _files(a) -> list[Path]:
+    if a.file:
+        p = Path(a.file)
+        if not p.exists():
+            p = Path(a.sessions) / a.file
+        return [p]
+    return [Path(p) for p in sorted(glob.glob(os.path.join(a.sessions, "*.duckdb")))]
+
+
+def run_files(a) -> int:
+    """--file / --all: the optimal line of each recording into the cache."""
+    from app import optimal_line_file as OF
+    store = _store(a)
+    files = _files(a)
+    if a.track:
+        files = [f for f in files if f in {Path(p) for p in recordings_by_slug(a.sessions).get(a.track, [])}]
+    bad = 0
+    for f in files:
+        if not a.force and OF.load_cached(f, store) is not None:
+            print(f"{f.name}: cached (fresh), skipped; --force to rerun")
+            continue
+        t0 = time.time()
+        try:
+            r = OF.run_file(f, store, log=print, budget_s=a.budget, workers=a.workers)
+        except OF.FileRefused as e:
+            print(f"{f.name}: refused ({e})")
+            continue
+        if not r["v_t1"]["ok"]:
+            bad += 1
+        print(f"{f.name}: T_opt {r['time_s']:.3f} s, range {r['time_range_s']}, "
+              f"{'converged' if r['converged'] else 'NOT converged'}, V-T1 {'ok' if r['v_t1']['ok'] else 'FAILED ' + str(r['v_t1']['violations'])}, "
+              f"extra starts {r['extra_starts']}, {time.time() - t0:.0f} s", flush=True)
+    return 1 if bad else 0
+
+
+def report(a) -> int:
+    """--report: per file with a fresh cache, the best qualifying lap against
+    the optimal line (T_d, T_opt, line gain and range, T_est, the public
+    reference, % and band, edge-limited share) and gate V-T5."""
+    from app import ideal_lap as IL
+    from app import optimal_line_file as OF
+    store = _store(a)
+    rows, v_t5 = [], []
+    for f in _files(a):
+        c = OF.load_cached(f, store)
+        if c is None:
+            if a.file:
+                print(f"{f.name}: no fresh cache (run --file first)")
+            continue
+        car, info = store.car_for_lap(f, None)
+        cor, _, topo, _ = OF.default_layouts(c["track"], c["layout_len_m"])
+        bk = int(c["best_lap"])
+        try:
+            _, qual = OF.file_laps(f)
+            lap = next(l for l in qual if int(l.lap_number) == bk)
+            lines = OF.lap_lines(f, qual, cor)
+            corners = OF.corner_windows(c["track"], IL._layout_name(f), c["layout_len_m"], cor, topo, lines[bk])
+            r = OF.compare(car, cor, topo, c, lines[bk], corners, lap_time_s=float(lap.lap_time_s),
+                           fit_confidence=info.get("confidence"))
+        except Exception as e:                  # one file must not stop the report
+            print(f"{f.name}: compare failed ({type(e).__name__}: {e})")
+            continue
+        o, p = r["optimal"], r["public"]
+        rg = o["line_gain_range_s"]
+        ref = "no public reference" if p is None else (
+            f"ref {p['reference_s']:.3f} ({p['kind']}) T_est {p['pct_estimate']:.2f} % {p['band_estimate']}, "
+            f"lap {p['pct_driven']:.2f} % {p['band_driven']}")
+        if p is not None:
+            v_t5.append((f.name, r["public_check"] != "faster_than_public_best"))
+        print(f"{f.name}\n  L{bk} {lap.lap_time_s:.3f} s  T_d {r['driven']['time_model_s']:.3f}  "
+              f"T_opt {o['time_model_s']:.3f}  gain {o['line_gain_s']:.3f} s "
+              f"[{'-' if rg is None else '%.3f..%.3f' % tuple(rg)}]{' (within uncertainty)' if o['within_uncertainty'] else ''}  "
+              f"T_est {r['t_est_s']:.3f}  {ref}\n  converged {c['converged']}  edge-limited "
+              f"{100 * r['edge_limited_share']:.1f} %  clipped {100 * r['clipped_share']:.1f} %  confidence "
+              f"{r['confidence']}  V-T1 {'ok' if c['v_t1']['ok'] else 'FAILED'}  run {c['elapsed_s']:.0f} s")
+        top = sorted(r["corners"], key=lambda x: -x["gain_s"])[:3]
+        print("  largest corner gains: " + ", ".join(
+            f"{x['name']} {x['gain_s']:+.3f} s{' (within spread)' if x['within_uncertainty'] else ''}" for x in top))
+        for n_ in r["notes"]:
+            print(f"  note: {n_}")
+        rows.append(r)
+    ok = all(v for _, v in v_t5)
+    print(f"\nV-T5 (no T_est below the public reference x 0.995): {'PASS' if ok else 'FAIL'} "
+          f"({sum(v for _, v in v_t5)}/{len(v_t5)} files with a reference; {len(rows) - len(v_t5)} without)")
+    for name, v in v_t5:
+        if not v:
+            print(f"  FAIL {name}")
+    return 0 if ok else 1
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--validate", action="store_true", help="V-C1 and V-G on the recordings")
+    ap.add_argument("--file", help="one recording (name in --sessions or a path): its optimal line")
+    ap.add_argument("--all", action="store_true", help="every recording with a car fit and a corridor "
+                    "(fresh caches skipped). Expect hours: ~15 min per file up to 5.5 km, ~37 min on Le Mans")
+    ap.add_argument("--report", action="store_true", help="best lap vs the optimal line per cached file, V-T5")
+    ap.add_argument("--force", action="store_true", help="rerun even when the cache is fresh")
+    ap.add_argument("--budget", type=float, help="seconds per file (default max(900, 162 per km), spec R9)")
+    ap.add_argument("--workers", type=int, help="processes (default all cores but two, <= 14)")
     ap.add_argument("--track", help="catalog slug (e.g. fuji); default: every track with recordings")
     ap.add_argument("--sessions", default=str(REPO / "data" / "sessions"))
     ap.add_argument("--reference", default=str(REPO / "data" / "reference_laps"),
                     help="kept laps folder, used once like the topography; \"\" = off")
     a = ap.parse_args()
+    if a.file or a.all:
+        rc = run_files(a)
+        return report(a) or rc if a.report else rc
+    if a.report:
+        return report(a)
     if not a.validate:
         ap.print_help()
         return 1

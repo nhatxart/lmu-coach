@@ -34,6 +34,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
+from scipy.ndimage import gaussian_filter1d
 
 from . import ideal_solver as SV
 from . import line_geometry as LG
@@ -53,7 +54,8 @@ EDGE_SHARE_MEDIUM = 0.10           # more of the line on unknown / unstable edge
 TURN_IN_FRAC = 0.3                 # §6: turn-in / exit where |kappa_h| > 30 % of the window's peak
 CONF = ("high", "medium", "low")
 WRAP_BLEND_M = 40.0                # close_line: = line_validate.WRAP_EXCLUDE_M
-CLIP_SLOPE = 0.1                   # driven_line: m of lateral change per m along the track (~5.7 deg)
+CLIP_SIGMA_M = 6.0                 # driven_line: the clip's correction spread over this (Gaussian sigma)
+CLIP_ITERS = 200
 
 
 class FileRefused(Exception):
@@ -182,40 +184,32 @@ def close_line(cor: dict, n, blend_m: float = WRAP_BLEND_M) -> np.ndarray:
     return n
 
 
-def _slope_envelope(lim: np.ndarray, slope: float, upper: bool) -> np.ndarray:
-    """Periodic slope-limited envelope of per-row bounds: for the upper bound
-    min_j (hi_j + slope |i - j|), for the lower max_j (lo_j - slope |i - j|),
-    by forward and backward passes over two laps."""
-    N = len(lim)
-    e = np.concatenate([lim, lim, lim]).astype(float)
-    for i in range(1, len(e)):
-        e[i] = min(e[i], e[i - 1] + slope) if upper else max(e[i], e[i - 1] - slope)
-    for i in range(len(e) - 2, -1, -1):
-        e[i] = min(e[i], e[i + 1] + slope) if upper else max(e[i], e[i + 1] - slope)
-    return e[N:2 * N]
-
-
 def driven_line(cor: dict, n) -> tuple[np.ndarray, float]:
     """(the drivable clipped line, clipped_share) of a lap's n (§11 R3).
     clipped_share is optimal_line.clip_to_bounds' (rows moved > 0.1 m by the
-    plain clip). The line: closed (close_line), then clipped to the bounds
-    made slope-limited (CLIP_SLOPE m per m).
+    plain clip). The line: closed (close_line), then pushed inside the bounds
+    by a SMOOTH correction: the plain clip's correction d spread with a
+    Gaussian of CLIP_SIGMA_M and added, repeated until every row is within
+    1 mm, then the plain clip. Rows the plain clip leaves alone stay as
+    driven, apart from the spread of a nearby correction.
     WHY not the plain clip: the corridor's bounds step where an edge stops
     being known (real COTA: the left bound 8.1 m before the line, 0 after it;
     Road Atlanta's short last row 5.95 -> 0 m); a lap 3 m left of centre
-    clipped there jumps 3 m in one 2 m row, a kink lap_time refuses. With the
-    envelope the clipped line ramps towards the bound before the step, still
-    inside the bounds everywhere."""
+    clipped there jumps 3 m in one 2 m row, a kink lap_time refuses.
+    PREVIOUSLY (first draft of 12/8) the line was clipped to slope-limited
+    bounds (0.1 m per m): on COTA every lap came out kinked (18-29 deg),
+    because real lines cross the corridor centre at up to 0.65 m per m and the
+    envelope bent lines that were INSIDE the bounds. Fix: only the rows the
+    plain clip moves are corrected."""
     nc = close_line(cor, n)
     share = OL.clip_to_bounds(cor, n)[1]
-    lo, hi = OL._row_bounds(cor)
-    step = float(cor["row_step_m"]) * CLIP_SLOPE
-    lo_e, hi_e = _slope_envelope(lo, step, upper=False), _slope_envelope(hi, step, upper=True)
-    bad = lo_e > hi_e
-    if bad.any():                     # the bounds' own envelope crossed: plain bounds there
-        lo_e[bad], hi_e[bad] = lo[bad], hi[bad]
-    return np.minimum(np.maximum(nc, lo_e), hi_e), share
-
+    sig = CLIP_SIGMA_M / float(cor["row_step_m"])
+    for _ in range(CLIP_ITERS):
+        d = OL.clip_to_bounds(cor, nc)[0] - nc
+        if np.max(np.abs(d)) < 1e-3:
+            break
+        nc = nc + gaussian_filter1d(d, sig, mode="wrap")
+    return OL.clip_to_bounds(cor, nc)[0], share
 
 def _load_laps(path: Path):
     from .telemetry import load_telemetry_file
@@ -356,6 +350,11 @@ def run_file(path, store, log=print, *, layouts=None, profiles_dir=None, budget_
     viol = {k: round(T_opt - T, 6) for k, T in times.items() if T < T_opt - 1e-6}
     if viol:
         log(f"[optimal-line] V-T1 FAILED on laps {sorted(viol)} (by {viol} s): investigate")
+    # PREVIOUSLY a lap lap_time refused (kinked line) was simply not compared,
+    # so V-T1 read ok with every lap refused (first COTA run, 12/8/2026). Fix:
+    # a refused lap is unchecked, and V-T1 is not ok while any lap is.
+    if bad:
+        log(f"[optimal-line] V-T1 unchecked on laps {sorted(bad)}: {bad}")
     rng = [min(conv_t.values()), max(conv_t.values())] if conv_t else None
     ident = identify_car(dict(qual[0].meta), qual[0].car_name)
     try:
@@ -379,7 +378,8 @@ def run_file(path, store, log=print, *, layouts=None, profiles_dir=None, budget_
         "laps_refused": {str(k): v for k, v in bad.items()},
         "lap_times_s": {str(int(l.lap_number)): float(l.lap_time_s) for l in qual},
         "best_lap": bk,
-        "v_t1": {"ok": not viol, "violations": {str(k): v for k, v in viol.items()}},
+        "v_t1": {"ok": not viol and not bad, "violations": {str(k): v for k, v in viol.items()},
+                 "unchecked": sorted(int(k) for k in bad)},
         "budget_s": budget, "elapsed_s": round(_time.time() - t0, 1),
         "built": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }

@@ -5,6 +5,9 @@
 #
 #   .\OPTIMAL_LINE.ps1 --validate                 geometry gates V-C1 / V-G on every track with recordings
 #   .\OPTIMAL_LINE.ps1 --validate --track fuji    one track
+#   .\OPTIMAL_LINE.ps1 --file <recording.duckdb>  one recording's optimal line (~15 min; Le Mans ~37 min)
+#   .\OPTIMAL_LINE.ps1 --all --report             every recording (a day or more; restartable), then the report
+#   .\OPTIMAL_LINE.ps1 --report                   best lap vs the optimal line per cached file, gate V-T5
 #
 # Needs the corridor and topography built first: .\BUILD_TRACK_REFERENCE.ps1 --topography-only,
 # then .\BUILD_TRACK_REFERENCE.ps1 --corridor-only. Recordings are opened read-only.

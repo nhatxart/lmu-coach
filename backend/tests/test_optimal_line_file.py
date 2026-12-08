@@ -184,6 +184,34 @@ def test_compare_clipped_out_lap_is_low(ring):
     assert any("leaves the corridor" in s for s in c["notes"])
 
 
+def test_driven_line_at_a_bound_step_is_drivable():
+    """A bound that steps 8 m -> 0 (an edge that stops being known, as COTA's
+    left at the line): a lap 3 m left of centre there is pushed inside without
+    a kink lap_time would refuse; a lap crossing the centre steeply but INSIDE
+    the bounds is left as driven (the first draft's slope envelope bent it)."""
+    from app import line_geometry as LG
+    th = np.linspace(0.0, 2 * np.pi, 4000, endpoint=False)
+    x, z = 300 * np.cos(th), 300 * np.sin(th)
+    wl = np.where((th > 1.0) & (th < 1.5), 0.0, 8.0)
+    cor = LG.corridor_from_centreline(x, z, wl, 8.0)
+    n = np.full(cor["rows"], -3.0)
+    nd, share = OF.driven_line(cor, n)
+    assert share > 0.02
+    lo, hi = OL._row_bounds(cor)
+    assert np.all(nd >= lo - 1e-9) and np.all(nd <= hi + 1e-9)
+    assert OL.check_kinks(cor, nd) < 10.0
+    with pytest.raises(ValueError):                  # the plain clip kinks there
+        OL.check_kinks(cor, OL.clip_to_bounds(cor, n)[0])
+    # inside the bounds: unchanged (a smooth S across the centre, 0.5 m per m)
+    cor = LG.corridor_from_centreline(x, z, 8.0, 8.0)
+    c = OL._rows_s(cor)
+    s_mid = 0.6 * cor["length_m"]
+    n2 = 3.0 * np.tanh((c - s_mid) / 6.0)
+    nd2, share2 = OF.driven_line(cor, n2)
+    m = np.abs(c - s_mid) < 200
+    assert share2 == 0.0 and np.allclose(nd2[m], n2[m], atol=1e-9)
+
+
 def _sheet(tmp_path, ref_s):
     p = tmp_path / "public_laptimes.json"
     p.write_text(json.dumps({"sheet_updated": "test", "layouts": {"Synthetic": {
