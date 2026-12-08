@@ -117,6 +117,26 @@ def _menger(px: np.ndarray, pz: np.ndarray) -> np.ndarray:
     return 2.0 * (ax * bz - az * bx) / np.maximum(den, 1e-12)
 
 
+def _turning_curvature(px: np.ndarray, pz: np.ndarray) -> np.ndarray:
+    """Signed curvature of a closed polyline at each vertex as its HEADING
+    CHANGE over arc length: the turning angle between the segments into and
+    out of the vertex (wrapped to (-pi, pi]) divided by the mean of their
+    lengths; + turning towards (-dz, dx), the sign of _menger.
+    WHY not _menger (three-point circle, 2 sin(theta) / chord): equal for the
+    few degrees a line turns per 2 m (a circle of radius 103 m: 1.6e-5
+    relative), but it saturates for a sharp turn: 156 deg at one vertex reads
+    as sin 156 = 0.41 of its 2.7 rad. The optimiser (optimal_line fix round
+    4) found that and folded COTA's hairpins into zigzags the solver saw as
+    28 deg of a 134 deg turn (114.5 s against 119.6). The heading change
+    counts every degree, so the integral of kappa over the lap is the line's
+    true total turn at any angle (optimal line fix round 5)."""
+    dx, dz = np.roll(px, -1) - px, np.roll(pz, -1) - pz
+    seg = np.hypot(dx, dz)
+    h = np.arctan2(dz, dx)                                   # heading of segment r -> r + 1
+    turn = np.angle(np.exp(1j * (h - np.roll(h, 1))))       # at vertex r: from segment r-1 to r
+    return turn / np.maximum(0.5 * (seg + np.roll(seg, 1)), 1e-12)
+
+
 def line_from_offsets(cor: dict, topo: dict | None, n, ds: float = 2.0) -> dict:
     """The solver line of n (one value per corridor row, + = right) on a
     uniform arc-length grid of its own path, periodic.
@@ -148,7 +168,8 @@ def line_from_offsets(cor: dict, topo: dict | None, n, ds: float = 2.0) -> dict:
 
     # horizontal curvature at the rows, left-positive in the corridor's own
     # handedness (left = -right = -sgn (hz, -hx)), lightly smoothed
-    kap = sgn * _menger(px, pz)
+    # PREVIOUSLY sgn * _menger(px, pz) (see _turning_curvature)
+    kap = sgn * _turning_curvature(px, pz)
     step = LP / N
     kap = gaussian_filter1d(kap, KAPPA_H_SIGMA_M / step, mode="wrap")
 

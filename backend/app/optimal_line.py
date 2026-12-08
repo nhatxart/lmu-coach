@@ -68,7 +68,8 @@ from scipy.sparse.linalg import spsolve
 from . import ideal_solver as SV
 from .ideal_car import FRONT, LAM_FLOOR, REAR
 from .ideal_state import G
-from .line_geometry import GY_SIGN, KAPPA_H_SIGMA_M, VERT_SMOOTH_M, _menger, line_from_offsets
+from .line_geometry import (GY_SIGN, KAPPA_H_SIGMA_M, VERT_SMOOTH_M, _menger, _turning_curvature,
+                            line_from_offsets)
 from .track_corridor import centre_at, world_at
 from .track_topography import _row_centres, cross_slope, lookup_height
 
@@ -298,7 +299,13 @@ def check_kinks(cor: dict, n) -> float:
     On COTA the optimiser folded two hairpins into zigzags (69 rows > 20 deg,
     one 155.7 deg): the solver saw 28 deg of a 134 deg turn and the lap read
     114.52 s against 119.60 for the best clean line. Such a line is not a
-    line a car can drive; like §11 R5 it is refused, never scored."""
+    line a car can drive; like §11 R5 it is refused, never scored.
+    Fix round 5: line_from_offsets now takes the curvature as heading change
+    over arc length (exact at any angle), which removes the exploit at its
+    root. This check STAYS as a validity check: a quasi-steady point mass
+    through a 25 deg turn within one 2 m row is still not a drivable line
+    (the curvature's 3.5 m smoothing spreads it into a radius the car could
+    take), so such a line is refused rather than scored."""
     px, pz = world_at(cor, _rows_s(cor), np.asarray(n, float))
     worst = float(np.degrees(np.abs(_row_turns(px, pz)).max()))
     if worst > KINK_MAX_DEG:
@@ -1269,7 +1276,7 @@ def _line_window(cor: dict, topo: dict | None, n: np.ndarray, M: int, g0: int, c
     sig = np.concatenate([[0.0], np.cumsum(seg[:-1])])
     frac = (L - c[-1]) / (c[0] + L - c[-1])
     sor = sig - (sig[-1] + frac * seg[-1] - LP)
-    kap = int(cor["normal_sign"]["value"]) * _menger(px, pz)
+    kap = int(cor["normal_sign"]["value"]) * _turning_curvature(px, pz)     # as line_from_offsets
     kap = gaussian_filter1d(kap, KAPPA_H_SIGMA_M / (LP / N), mode="wrap")
     dse = LP / M
     pad = GRID_PAD
