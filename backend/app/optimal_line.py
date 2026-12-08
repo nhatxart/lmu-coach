@@ -45,6 +45,13 @@ Method (design §12 leaves it to the builder; measured in the task-6 report):
   never slower than a start.
 - Deterministic: no randomness anywhere; the optimiser is L-BFGS-B with
   fixed options.
+- Fix round 4 (review D2, 12/7/2026): the descent runs per SECTOR (pieces
+  between long straights, solved on open windows, _sectors /
+  _WindowObjective) in worker processes, with full-lap rounds as the
+  convergence check (_converge_many); lines turning > KINK_MAX_DEG at a row
+  are refused (check_kinks); the converged starts are spliced sector by
+  sector (_sector_splice). Measured in the task-6 report: COTA both starts
+  converged in 826 s (default workers); Le Mans converged in 1507 s.
 """
 from __future__ import annotations
 
@@ -892,6 +899,8 @@ class _Objective:
                 src = (r + off) % N
                 m = e[src] > 0
                 np.add.at(gn, src[m], gt[m] * d[m])
+        raw = self.B @ np.asarray(p, float)                 # rows held at the far guard do not move with p
+        gn *= (raw >= self.lo_r - CTRL_SLACK_M) & (raw <= self.hi_r + CTRL_SLACK_M)
         return KINK_S_PER_RAD2 * float(ex @ ex), self.Bc.T @ gn
 
     def glued(self, p, tol=0.005) -> int:

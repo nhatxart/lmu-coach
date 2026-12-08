@@ -425,12 +425,10 @@ def test_kink_penalty_gradient():
     obj = OL._Objective(true_car(), cor, None, B, 400, 0.0, lambda *a: None)
     p = np.asarray(OL.lsq_linear(B, n).x)
     assert obj.kink(p)[0] == 0.0
-    j = int(np.argmax(np.asarray(B.sum(0)).ravel()))
     p2 = p.copy()
-    p2[j] += 3.0
+    p2[40:46] += np.array([4.0, -4.0, 4.0, -4.0, 4.0, -4.0])      # a zigzag of neighbouring controls
     pen, g = obj.kink(p2)
-    if pen == 0.0:
-        pytest.skip("step did not kink this layout")
+    assert pen > 0.0
     k = int(np.argmax(np.abs(g)))
     e = np.zeros_like(p2)
     e[k] = 1e-4
