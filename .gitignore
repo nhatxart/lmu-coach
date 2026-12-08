@@ -10,6 +10,8 @@ data/reference_laps/
 data/grip_profiles/backups/
 # ideal lap: fitted profiles (refit from the recordings) and per-recording npz caches (~8 MB each)
 data/grip_profiles/ideal_lap/
+# optimal line: per-recording results (OPTIMAL_LINE.ps1 --file / --all)
+data/grip_profiles/optimal_line/
 
 # agent / editor state
 .claude/

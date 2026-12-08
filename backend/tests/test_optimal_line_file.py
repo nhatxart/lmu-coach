@@ -1,0 +1,207 @@
+"""Optimal line per recording (design 12/4/2026 §6, §11 R2 / R3 / R4 / R7 /
+R8 D3; plan Task 7): run_file, the cache, compare and the public grounding,
+on the synthetic hilly ring (tests/synthetic_track.py) with a corridor and
+topography built from it and a store fake with a known car (as
+test_ideal_endpoint's FakeStore). Small iteration caps keep it fast."""
+import json
+import os
+
+import numpy as np
+import pytest
+
+from app import optimal_line as OL
+from app import optimal_line_file as OF
+from app import public_laptimes as PL
+from app import track_corridor as tc
+from app import track_topography as tt
+from synthetic_track import write_hilly_session
+from test_ideal_solver import _car
+
+RUN_KW = dict(workers=1, max_iter=20, round_min_gain_s=0.01, apex_probes=False, budget_s=300)
+PUBLIC_KEY = {"slug": "synthetic", "layout_len_m": None, "car_model": "Synthetic GT3",
+              "car_class": "LMGT3", "game_version": "14200"}
+
+
+class FakeStore:
+    def __init__(self, car, fp="f0"):
+        self.car, self.fp = car, fp
+
+    def car_for_lap(self, path, lap_number=None):
+        return self.car, {"fingerprint": self.fp, "confidence": "high", "notes": []}
+
+
+@pytest.fixture(scope="module")
+def ring(tmp_path_factory):
+    d = tmp_path_factory.mktemp("olf")
+    path = write_hilly_session(d / "Synthetic Hill Ring-Synthetic Car #1-2026-11-01T10_00_00Z.duckdb",
+                               lap_offsets=(0.0, 1.5, -1.5, 0.5), scoring_hold=True, cross_offset_ticks=3,
+                               g_vert=True)
+    c = tc.build_corridor([path], "synthetic-olf", "Synthetic", {})
+    cor = c["layouts"][0]
+    topo = tt.pick_layout(tt.build_topography([path], "synthetic", "Synthetic"), None)
+    cor_id = {"slug": "synthetic", "length_m": round(cor["length_m"], 3), "rows": cor["rows"], "built": cor["built"]}
+    topo_id = {"built": "t0"}
+    state = {"cor": cor, "cor_id": cor_id}
+    layouts = lambda track, lap_len: (state["cor"], state["cor_id"], topo, topo_id)   # noqa: E731
+    store = FakeStore(_car(mu=(1.6, 1.7), power=0.6))
+    prof = d / "profiles"
+    logs = []
+    res = OF.run_file(path, store, log=logs.append, layouts=layouts, profiles_dir=prof, **RUN_KW)
+    return dict(path=path, cor=cor, topo=topo, store=store, layouts=layouts, prof=prof, res=res,
+                state=state, logs=logs)
+
+
+def test_cache_written_and_reloaded(ring):
+    r = ring["res"]
+    p = OF.cache_path(ring["prof"], ring["path"].stem, "f0")
+    assert p.name == f"{ring['path'].stem}_f0_v{OL.OPTIMAL_LINE_VERSION}.json" and p.parent.name == "optimal_line"
+    assert p.exists()
+    back = OF.load_cached(ring["path"], ring["store"], layouts=ring["layouts"], profiles_dir=ring["prof"])
+    assert back is not None and back["time_s"] == pytest.approx(r["time_s"])
+    for k in ("version", "file", "fingerprint", "layout_len_m", "n", "time_s", "starts", "laps", "built",
+              "converged_lines", "converged_times_s", "time_range_s", "corridor", "topography"):
+        assert k in back, k
+    assert len(back["n"]) == ring["cor"]["rows"]
+    assert set(back["laps"]) == {"0", "1", "2", "3"}
+    # every converged start's line is kept (per-corner spread, R8 D3)
+    assert all(len(v) == ring["cor"]["rows"] for v in back["converged_lines"].values())
+
+
+def test_cache_stale(ring, tmp_path):
+    kw = dict(layouts=ring["layouts"], profiles_dir=ring["prof"])
+    # another fit fingerprint: another key, nothing cached under it
+    assert OF.load_cached(ring["path"], FakeStore(ring["store"].car, fp="f1"), **kw) is None
+    # a rebuilt corridor makes it stale
+    old = ring["state"]["cor_id"]
+    ring["state"]["cor_id"] = dict(old, built="rebuilt")
+    try:
+        assert OF.load_cached(ring["path"], ring["store"], **kw) is None
+    finally:
+        ring["state"]["cor_id"] = old
+    assert OF.load_cached(ring["path"], ring["store"], **kw) is not None
+    # touching the recording makes it stale (the file is a copy: data/sessions stays read-only)
+    st = os.stat(ring["path"])
+    os.utime(ring["path"], ns=(st.st_atime_ns, st.st_mtime_ns + 10 ** 9))
+    try:
+        assert OF.load_cached(ring["path"], ring["store"], **kw) is None
+    finally:
+        os.utime(ring["path"], ns=(st.st_atime_ns, st.st_mtime_ns))
+
+
+def test_v_t1_every_qualifying_lap(ring):
+    r = ring["res"]
+    assert r["v_t1"]["ok"], r["v_t1"]
+    assert r["laps"] and all(T >= r["time_s"] - 1e-6 for T in r["laps"].values())
+    # the starts A and B were run; B is the best lap's line
+    assert {"A", "B"} <= set(r["starts"])
+    assert r["best_lap"] == int(min(r["lap_times_s"], key=lambda k: r["lap_times_s"][k]))
+
+
+def test_r4_faster_laps_become_extra_starts(ring, tmp_path, monkeypatch):
+    """R4: when a qualifying lap beats the first pass's line, it becomes an
+    extra start (at most 3) and V-T1 holds afterwards. The first pass is
+    replaced by a fake that returns the SLOWEST lap's own line, so the other
+    laps beat it."""
+    laps, qual = OF.file_laps(ring["path"])
+    lines = OF.lap_lines(ring["path"], qual, ring["cor"])
+    times, _, _ = OF._lap_model_times(ring["store"].car, ring["cor"], ring["topo"], lines)
+    slow = max(times, key=times.get)
+    n_slow = OF.driven_line(ring["cor"], lines[slow])[0]
+    real, calls = OL.optimise, []
+
+    def fake(car, cor, topo, starts, **kw):
+        calls.append(sorted(starts))
+        if len(calls) == 1:
+            return dict(n=n_slow, time_s=times[slow], converged_times_s={}, converged_lines={}, converged=False,
+                        deterministic=True, start="B", via="start", stopped={}, starts={"B": times[slow]})
+        return real(car, cor, topo, starts, **kw)
+
+    monkeypatch.setattr(OL, "optimise", fake)
+    r = OF.run_file(ring["path"], ring["store"], log=lambda *a: None, layouts=ring["layouts"],
+                    profiles_dir=tmp_path, **RUN_KW)
+    faster = [k for k, T in times.items() if T < times[slow] and k != r["best_lap"]]
+    assert len(calls) == 2 and r["extra_starts"]
+    assert len(r["extra_starts"]) <= 3 and set(r["extra_starts"]) <= set(faster)
+    assert "P1" in calls[1] and all(f"L{k}" in calls[1] for k in r["extra_starts"])
+    assert r["v_t1"]["ok"] and all(T >= r["time_s"] - 1e-6 for T in r["laps"].values())
+
+
+def _lap_line(ring, lap):
+    laps, qual = OF.file_laps(ring["path"])
+    lines = OF.lap_lines(ring["path"], qual, ring["cor"])
+    return lines[lap], {int(l.lap_number): l.lap_time_s for l in qual}
+
+
+def test_lap_lines_from_positions(ring):
+    """The driven line is the positions projected on the corridor: lap 1 runs
+    at +1.5 m (right) on most of the lap, lap 2 at -1.5 m."""
+    laps, qual = OF.file_laps(ring["path"])
+    lines = OF.lap_lines(ring["path"], qual, ring["cor"])
+    assert np.median(lines[1]) == pytest.approx(1.5, abs=0.25)
+    assert np.median(lines[2]) == pytest.approx(-1.5, abs=0.25)
+
+
+def test_compare_rows_for_both_lines(ring):
+    n1, lt = _lap_line(ring, 1)
+    corners = OF.corner_windows("Synthetic Hill Ring", "", ring["res"]["layout_len_m"], ring["cor"], ring["topo"], n1)
+    assert len(corners) >= 2                             # the two semicircles
+    c = OF.compare(ring["store"].car, ring["cor"], ring["topo"], ring["res"], n1, corners, lap_time_s=lt[1],
+                   public_key=PUBLIC_KEY, sheet={})
+    assert c["optimal"]["line_gain_s"] >= -1e-6
+    assert c["driven"]["time_model_s"] == pytest.approx(ring["res"]["laps"]["1"], abs=1e-3)
+    assert c["optimal"]["time_model_s"] == pytest.approx(ring["res"]["time_s"], abs=1e-3)
+    assert c["clipped_share"] <= 0.02
+    assert c["corners"]
+    for row in c["corners"]:
+        for k in ("turn_in", "apex", "exit"):
+            assert set(row[k]) == {"you", "opt"} and {"s", "n"} <= set(row[k]["you"]) and {"s", "n"} <= set(row[k]["opt"])
+        for k in ("gain_s", "vmin_you_kmh", "vmin_opt_kmh", "apex_shift_m", "edge_limited", "extrapolated",
+                  "spread_s", "within_uncertainty", "gain_range_s"):
+            assert k in row
+    # R8 D3: the gain as a range over the converged starts (A and B at least)
+    rng = c["optimal"]["line_gain_range_s"]
+    if len(ring["res"]["converged_lines"]) >= 2:
+        assert rng is not None and rng[0] <= rng[1] + 1e-9
+    # no sheet: not grounded
+    assert c["public"] is None and c["public_check"] is None
+    assert any("no public reference" in s for s in c["notes"]) and c["confidence"] in ("medium", "low")
+    assert c["t_est_s"] == pytest.approx(lt[1] - c["optimal"]["line_gain_s"], abs=1e-3)
+
+
+def test_compare_clipped_out_lap_is_low(ring):
+    """A lap whose lat runs beyond the bounds (an out-lap off the track) over
+    more than 2 % of the rows: clipped_share > 0.02, the note and low."""
+    cor = ring["cor"]
+    # a smooth excursion 2 m past the right bound over ~10 % of the lap
+    # (raised-cosine ramps of 40 rows: a lap drives it, no kink of its own)
+    r = np.arange(cor["rows"])
+    a, b, ramp = 100, 100 + int(0.12 * cor["rows"]), 40
+    w = np.clip(np.minimum((r - a) / ramp, (b - r) / ramp), 0.0, 1.0)
+    n = (np.asarray(cor["b_right"]) + 2.0) * (0.5 - 0.5 * np.cos(np.pi * w))
+    c = OF.compare(ring["store"].car, cor, ring["topo"], ring["res"], n, [], lap_time_s=40.0,
+                   public_key=PUBLIC_KEY, sheet={})
+    assert c["clipped_share"] > 0.02 and c["confidence"] == "low"
+    assert any("leaves the corridor" in s for s in c["notes"])
+
+
+def _sheet(tmp_path, ref_s):
+    p = tmp_path / "public_laptimes.json"
+    p.write_text(json.dumps({"sheet_updated": "test", "layouts": {"Synthetic": {
+        "slug": "synthetic", "layout_len_m": None,
+        "class_ref": {"LMGT3": {"time_s": ref_s, "patch": "1.42"}}, "cars": []}}}), encoding="utf-8")
+    return PL.load(p)
+
+
+def test_public_grounding_flags_a_t_est_below_the_reference(ring, tmp_path):
+    n1, lt = _lap_line(ring, 1)
+    # a class reference 5 % slower than the lap: T_est beats it x 0.995
+    c = OF.compare(ring["store"].car, ring["cor"], ring["topo"], ring["res"], n1, [], lap_time_s=lt[1],
+                   public_key=PUBLIC_KEY, sheet=_sheet(tmp_path, lt[1] * 1.05))
+    assert c["public_check"] == "faster_than_public_best" and c["confidence"] == "low"
+    assert c["public"]["kind"] == "class" and c["public"]["reference_s"] == pytest.approx(lt[1] * 1.05)
+    assert any("beats the public best" in s for s in c["notes"])
+    assert c["public"]["band_estimate"] and c["public"]["pct_estimate"] < 99.5
+    # a reference well below: ok, numbers visible, nothing clamped
+    c = OF.compare(ring["store"].car, ring["cor"], ring["topo"], ring["res"], n1, [], lap_time_s=lt[1],
+                   public_key=PUBLIC_KEY, sheet=_sheet(tmp_path, lt[1] * 0.8))
+    assert c["public_check"] == "ok" and c["t_est_s"] == pytest.approx(lt[1] - c["optimal"]["line_gain_s"], abs=1e-3)

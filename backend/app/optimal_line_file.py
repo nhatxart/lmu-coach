@@ -1,0 +1,589 @@
+"""Optimal line per recording: the run, its cache and the comparison with a
+driven lap (design 2026-12-04-optimal-line-design.md §6, §11 R2 / R3 / R4 /
+R7 / R8 D3 / R9; plan Task 7).
+
+WHY a module of its own (not optimal_line.py): optimal_line.py is the
+optimiser and does no I/O; this module reads the recording, the corridor and
+the topography, writes the cache and builds the comparison.
+
+- run_file(path, store): ONE optimal line per FILE (R2): the car is
+  store.car_for_lap(path, None) (the file's own trimmed car), the corridor and
+  topography are the file's layout. Starts A (minimum curvature) and B (the
+  file's best qualifying lap), then R4: every qualifying lap solved on its
+  own clipped line; laps faster than the result become extra starts (at most
+  3) of a second pass. V-T1 is then checked on every qualifying lap and a
+  violation is recorded (and logged), never tolerated silently.
+- The driven lines (start B, R4 starts, the analysed lap in compare) are the
+  laps' 100 Hz positions retimed and projected on the corridor (HANDOFF rule
+  of Task 5, the same code as line_validate / tools/optimal_line.py
+  --validate), never raw Path Lateral.
+- Cache: <profiles>/optimal_line/<file stem>_<fit fingerprint>_v<VERSION>.json;
+  stale when the file (mtime, size), the fit fingerprint, the version, the
+  corridor (slug, length, built, rows) or the topography identity changes.
+- compare(...): §6 + R3 + R7 + R8 D3 for one lap's line.
+"""
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import math
+import re
+import time as _time
+from datetime import datetime, timezone
+from pathlib import Path
+
+import numpy as np
+
+from . import ideal_solver as SV
+from . import line_geometry as LG
+from . import line_validate as lv
+from . import optimal_line as OL
+from . import track_corridor as tcor
+from . import track_topography as tt
+
+PUBLIC_MARGIN = 0.995              # = ideal_lap.PUBLIC_MARGIN (spec R7)
+CLIPPED_SHARE_MAX = 0.02           # R3: above this the comparison is low confidence
+GAIN_UNCERTAIN_S = 0.3             # R8 D3: a lap gain below this is within the method's uncertainty
+R4_EXTRA_MAX = 3                   # R4: at most 3 extra starts
+R4_MIN_BUDGET_S = 120.0            # the R4 pass gets the rest of the budget, at least this
+EDGE_TOL_M = 0.05                  # the optimal "sits on" a bound within this
+EXTRAP_TOL_M = 0.25                # outside the driven lats by more than this: extrapolated
+EDGE_SHARE_MEDIUM = 0.10           # more of the line on unknown / unstable edges: confidence <= medium
+TURN_IN_FRAC = 0.3                 # §6: turn-in / exit where |kappa_h| > 30 % of the window's peak
+CONF = ("high", "medium", "low")
+WRAP_BLEND_M = 40.0                # close_line: = line_validate.WRAP_EXCLUDE_M
+CLIP_SLOPE = 0.1                   # driven_line: m of lateral change per m along the track (~5.7 deg)
+
+
+class FileRefused(Exception):
+    """run_file cannot run on this recording (no fit, no corridor, no laps)."""
+
+
+def _cap(conf: str, at_most: str) -> str:
+    return CONF[max(CONF.index(conf), CONF.index(at_most))]
+
+
+# ── layouts (corridor + topography) ─────────────────────────────────────────
+
+def default_layouts(track_name: str, lap_len_m: float | None):
+    """(cor, cor_id, topo, topo_id) for a lap of this track; cor None when no
+    corridor layout fits. topo None when the topography is missing or paint
+    only (flat: heights unknown), as tools/optimal_line.py --validate."""
+    cor = tcor.load_corridor(track_name, lap_len_m)
+    if cor is None:
+        return None, None, None, None
+    slug = tt.slug_for_track(track_name)
+    cor_id = {"slug": slug, "length_m": round(float(cor["length_m"]), 3), "rows": int(cor["rows"]),
+              "built": cor.get("built")}
+    topo, topo_id = None, None
+    hit = tt.load_topography(track_name, lap_len_m)
+    if hit is not None and hit[1] is not None and hit[1].get("has_heights"):
+        topo = hit[1]
+        topo_id = {"built": hit[0].get("built"), "length_m": topo.get("length_m"),
+                   "rows": topo.get("rows")}
+    return cor, cor_id, topo, topo_id
+
+
+# ── cache ────────────────────────────────────────────────────────────────────
+
+def _profiles_dir(profiles_dir=None) -> Path:
+    if profiles_dir is not None:
+        return Path(profiles_dir)
+    from . import grip_profile
+    return Path(grip_profile.PROFILES_DIR)
+
+
+def _fp_tag(fp) -> str:
+    return re.sub(r"[^A-Za-z0-9-]", "", str(fp))[:16] or "none"
+
+
+def cache_path(profiles_dir, file_stem: str, fingerprint) -> Path:
+    """<profiles>/optimal_line/<stem>_<fp>_v<VERSION>.json (spec R2)."""
+    return Path(profiles_dir) / "optimal_line" / f"{file_stem}_{_fp_tag(fingerprint)}_v{OL.OPTIMAL_LINE_VERSION}.json"
+
+
+def _file_stamp(path: Path) -> dict:
+    st = path.stat()
+    return {"mtime_ns": int(st.st_mtime_ns), "size": int(st.st_size)}
+
+
+def _car(store, path):
+    from .ideal_store import Refusal
+    got = store.car_for_lap(path, None)
+    if isinstance(got, Refusal):
+        return None, None, got.reason
+    return got[0], got[1], None
+
+
+def load_cached(path, store, layouts=None, profiles_dir=None) -> dict | None:
+    """The cache of this recording, or None when missing or stale (file mtime /
+    size, fit fingerprint, version, corridor or topography identity)."""
+    path = Path(path)
+    car, info, why = _car(store, path)
+    if car is None:
+        return None
+    p = cache_path(_profiles_dir(profiles_dir), path.stem, info.get("fingerprint"))
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    try:
+        if (data.get("version") != OL.OPTIMAL_LINE_VERSION or data.get("fingerprint") != info.get("fingerprint")
+                or data.get("file_stamp") != _file_stamp(path)):
+            return None
+    except OSError:
+        return None
+    # a rebuilt corridor / topography makes the line stale too
+    cor, cor_id, topo, topo_id = (layouts or default_layouts)(data.get("track"), data.get("layout_len_m"))
+    if cor is None or cor_id != data.get("corridor") or topo_id != data.get("topography"):
+        return None
+    return data
+
+
+# ── the laps' lines on the corridor ──────────────────────────────────────────
+
+def lap_lines(path, laps: list, cor: dict) -> dict:
+    """{lap number: n per corridor row} from each lap's 100 Hz positions:
+    the scoring channels retimed against the corridor
+    (track_corridor.retime_laps_to_corridor), the positions projected on it
+    (project_on_corridor) and put on the rows (line_validate.lap_line_offsets,
+    POS_SMOOTH_S), as V-G's gate does. NOT clipped. Laps without positions are
+    left out. The laps must be loaded at track_corridor.CORRIDOR_GRID_HZ; they
+    are retimed in place."""
+    tcor.retime_laps_to_corridor(path, laps, cor)
+    out = {}
+    for lap in laps:
+        ch = lap.channels
+        if "Pos X" not in ch or "Pos Z" not in ch:
+            continue
+        s, n = tcor.project_on_corridor(cor, lap.lap_dist_raw, ch["Pos X"], ch["Pos Z"])
+        out[int(lap.lap_number)] = lv.lap_line_offsets(cor, lap.time_s, s, n, lv.POS_SMOOTH_S)
+    return out
+
+
+def close_line(cor: dict, n, blend_m: float = WRAP_BLEND_M) -> np.ndarray:
+    """A lap's n made periodic: the rows within blend_m either side of the
+    start/finish replaced by a straight ramp from n(L - blend_m) to n(blend_m).
+    WHY: a lap's lat at its end is not its lat at its start (the car is not
+    on the same line twice), so the closed line has a step at s = 0 that the
+    car never drove: on the synthetic ring a 1.5 m step in one 2 m row turns
+    44 deg there, and lap_time refuses the line (check_kinks). The ramp
+    invents a little curvature over 2 x blend_m instead (line_validate leaves
+    the same 40 m out of V-G for this reason); a known, small bias of T_d."""
+    L = float(cor["length_m"])
+    c = OL._rows_s(cor)
+    n = np.asarray(n, float).copy()
+    a = float(np.interp(L - blend_m, c, n, period=L))
+    b = float(np.interp(blend_m, c, n, period=L))
+    d = np.where(c > L / 2, c - L, c)                       # signed distance from the line
+    m = np.abs(d) < blend_m
+    n[m] = a + (b - a) * (d[m] + blend_m) / (2 * blend_m)
+    return n
+
+
+def _slope_envelope(lim: np.ndarray, slope: float, upper: bool) -> np.ndarray:
+    """Periodic slope-limited envelope of per-row bounds: for the upper bound
+    min_j (hi_j + slope |i - j|), for the lower max_j (lo_j - slope |i - j|),
+    by forward and backward passes over two laps."""
+    N = len(lim)
+    e = np.concatenate([lim, lim, lim]).astype(float)
+    for i in range(1, len(e)):
+        e[i] = min(e[i], e[i - 1] + slope) if upper else max(e[i], e[i - 1] - slope)
+    for i in range(len(e) - 2, -1, -1):
+        e[i] = min(e[i], e[i + 1] + slope) if upper else max(e[i], e[i + 1] - slope)
+    return e[N:2 * N]
+
+
+def driven_line(cor: dict, n) -> tuple[np.ndarray, float]:
+    """(the drivable clipped line, clipped_share) of a lap's n (§11 R3).
+    clipped_share is optimal_line.clip_to_bounds' (rows moved > 0.1 m by the
+    plain clip). The line: closed (close_line), then clipped to the bounds
+    made slope-limited (CLIP_SLOPE m per m).
+    WHY not the plain clip: the corridor's bounds step where an edge stops
+    being known (real COTA: the left bound 8.1 m before the line, 0 after it;
+    Road Atlanta's short last row 5.95 -> 0 m); a lap 3 m left of centre
+    clipped there jumps 3 m in one 2 m row, a kink lap_time refuses. With the
+    envelope the clipped line ramps towards the bound before the step, still
+    inside the bounds everywhere."""
+    nc = close_line(cor, n)
+    share = OL.clip_to_bounds(cor, n)[1]
+    lo, hi = OL._row_bounds(cor)
+    step = float(cor["row_step_m"]) * CLIP_SLOPE
+    lo_e, hi_e = _slope_envelope(lo, step, upper=False), _slope_envelope(hi, step, upper=True)
+    bad = lo_e > hi_e
+    if bad.any():                     # the bounds' own envelope crossed: plain bounds there
+        lo_e[bad], hi_e[bad] = lo[bad], hi[bad]
+    return np.minimum(np.maximum(nc, lo_e), hi_e), share
+
+
+def _load_laps(path: Path):
+    from .telemetry import load_telemetry_file
+    with contextlib.redirect_stdout(io.StringIO()):
+        return load_telemetry_file(path, grid_hz=tcor.CORRIDOR_GRID_HZ)
+
+
+def _gps_time(path: Path) -> np.ndarray:
+    import duckdb
+    try:
+        con = duckdb.connect(str(path), read_only=True)
+        try:
+            return np.array(con.execute('SELECT value FROM "GPS Time" ORDER BY rowid').fetchall(), float).ravel()
+        finally:
+            con.close()
+    except Exception:
+        return np.zeros(0)
+
+
+def file_laps(path) -> tuple[list, list]:
+    """(all laps, qualifying laps) of a recording on the corridor grid; pit and
+    survey laps are not qualifying. FileRefused for an unusable file."""
+    from .ideal_state import qualifying_laps
+    path = Path(path)
+    try:
+        laps = _load_laps(path)
+    except Exception as e:
+        raise FileRefused(f"recording unreadable: {type(e).__name__}: {e}")
+    if not laps or "Pos X" not in laps[0].channels:
+        raise FileRefused("no Pos X / Pos Z (LMU export or recorder v1)")
+    # WHY: the first v4 recordings stamped rows on a ~5 Hz clock
+    # (line_validate.clock_quantised): their positions cannot be placed in time
+    if lv.clock_quantised(_gps_time(path)):
+        raise FileRefused("legacy 5 Hz clock (GPS Time mostly repeats): the line cannot be put together")
+    skip = set(tt._read_pit_laps(path) or set())
+    try:
+        sv = tcor.load_survey().get(path.name, set())
+    except Exception:
+        sv = set()
+    if sv is None:                                   # every lap of the file is a survey lap
+        return laps, []
+    skip |= set(sv)
+    return laps, qualifying_laps(laps, skip)
+
+
+def _lap_len(laps: list) -> float | None:
+    ls = [tt._lap_length_m(l) for l in laps]
+    ls = [x for x in ls if x]
+    return float(np.median(ls)) if ls else None
+
+
+def _lap_model_times(car, cor, topo, lines: dict) -> tuple[dict, dict, dict]:
+    """({lap: model time on its clipped line}, {lap: clipped share}, {lap: reason})."""
+    times, clipped, bad = {}, {}, {}
+    for k, n in lines.items():
+        nc, sh = driven_line(cor, n)
+        clipped[k] = sh
+        try:
+            times[k] = OL.lap_time(car, cor, topo, nc)
+        except ValueError as e:
+            bad[k] = str(e)
+    return times, clipped, bad
+
+
+def _lst(a, nd=6) -> list:
+    return [round(float(v), nd) for v in np.asarray(a, float)]
+
+
+def run_file(path, store, log=print, *, layouts=None, profiles_dir=None, budget_s: float | None = None,
+             workers: int | None = None, max_iter: int | None = None, round_min_gain_s: float | None = None,
+             apex_probes: bool = True, source: str = "sessions") -> dict:
+    """The optimal line of one recording (spec R2, R4), written to the cache
+    and returned as the cache dict:
+    {version, file, file_stamp, fingerprint, track, slug, layout_len_m,
+     corridor, topography, public_key, n[], time_s, converged, deterministic,
+     time_range_s, converged_times_s, converged_lines, start, via, starts,
+     extra_starts, laps {lap: time_model_s}, laps_clipped_share,
+     laps_refused, lap_times_s {lap: recorded}, best_lap, v_t1, budget_s,
+     elapsed_s, stopped, built}.
+    `budget_s` (None: optimal_line.default_budget_s, spec R9) is the file's
+    whole budget: the R4 pass gets what is left, at least R4_MIN_BUDGET_S.
+    FileRefused without a fit, a corridor or qualifying laps."""
+    from .car_identity import identify_car
+    t0 = _time.time()
+    path = Path(path)
+    car, info, why = _car(store, path)
+    if car is None:
+        raise FileRefused(f"no car fit: {why}")
+    laps, qual = file_laps(path)
+    if not qual:
+        raise FileRefused("no qualifying lap")
+    track = qual[0].track_name
+    lap_len = _lap_len(qual)
+    cor, cor_id, topo, topo_id = (layouts or default_layouts)(track, lap_len)
+    if cor is None:
+        raise FileRefused(f"no corridor for {track} ({lap_len} m): run BUILD_TRACK_REFERENCE.ps1 --corridor-only")
+    cor_a, topo_a = OL._arrays(cor), OL._arrays(topo)
+    lines = lap_lines(path, qual, cor)
+    if not lines:
+        raise FileRefused("no qualifying lap with positions")
+    best = min((l for l in qual if int(l.lap_number) in lines), key=lambda l: l.lap_time_s)
+    bk = int(best.lap_number)
+    budget = OL.default_budget_s(cor) if budget_s is None else float(budget_s)
+    kw = dict(log=log, workers=workers, max_iter=max_iter, round_min_gain_s=round_min_gain_s,
+              apex_probes=apex_probes)
+    log(f"[optimal-line] {path.name}: {len(qual)} qualifying laps, best L{bk} {best.lap_time_s:.3f} s, "
+        f"budget {budget:.0f} s, fit {info.get('fingerprint')}")
+    starts = {"A": OL.min_curvature(cor_a), "B": driven_line(cor_a, lines[bk])[0]}
+    res = OL.optimise(car, cor_a, topo_a, starts, budget_s=budget, **kw)
+    conv_t = {k: float(v) for k, v in res["converged_times_s"].items()}
+    conv_n = {k: np.asarray(v, float) for k, v in res["converged_lines"].items()}
+    n_opt, T_opt = np.asarray(res["n"], float), float(res["time_s"])
+    meta = dict(converged=res["converged"], deterministic=res["deterministic"], start=res["start"],
+                via=res["via"], stopped=dict(res["stopped"]), starts=dict(res["starts"]))
+
+    # R4: every qualifying lap on its own clipped line; faster ones are extra starts
+    times, clipped, bad = _lap_model_times(car, cor_a, topo_a, lines)
+    faster = sorted((T, k) for k, T in times.items() if T < T_opt and k != bk)
+    extra = [k for _, k in faster[:R4_EXTRA_MAX]]
+    if extra:
+        log(f"[optimal-line] R4: laps {extra} beat the line ({T_opt:.4f} s): extra starts")
+        rest = max(budget - (_time.time() - t0), R4_MIN_BUDGET_S)
+        st2 = {"P1": n_opt}
+        st2.update({f"L{k}": driven_line(cor_a, lines[k])[0] for k in extra})
+        res2 = OL.optimise(car, cor_a, topo_a, st2, budget_s=rest, **kw)
+        for k, v in res2["converged_times_s"].items():
+            conv_t[f"r4:{k}"] = float(v)
+            conv_n[f"r4:{k}"] = np.asarray(res2["converged_lines"][k], float)
+        if float(res2["time_s"]) <= T_opt:
+            n_opt, T_opt = np.asarray(res2["n"], float), float(res2["time_s"])
+            meta.update(converged=res2["converged"], start="r4:" + res2["start"], via=res2["via"])
+        meta["deterministic"] = meta["deterministic"] and res2["deterministic"]
+        meta["stopped"].update({f"r4:{k}": v for k, v in res2["stopped"].items()})
+        meta["starts"].update({f"r4:{k}": v for k, v in res2["starts"].items()})
+    # the cached time is the public lap_time of the (clipped) result
+    T_opt = OL.lap_time(car, cor_a, topo_a, n_opt)
+    # V-T1 (R4): every qualifying lap is at least as slow as the line
+    viol = {k: round(T_opt - T, 6) for k, T in times.items() if T < T_opt - 1e-6}
+    if viol:
+        log(f"[optimal-line] V-T1 FAILED on laps {sorted(viol)} (by {viol} s): investigate")
+    rng = [min(conv_t.values()), max(conv_t.values())] if conv_t else None
+    ident = identify_car(dict(qual[0].meta), qual[0].car_name)
+    try:
+        from .session_index import file_entry
+        entry = file_entry(path, source)
+    except Exception:
+        entry = {}
+    out = {
+        "version": OL.OPTIMAL_LINE_VERSION, "file": path.name, "file_stamp": _file_stamp(path),
+        "fingerprint": info.get("fingerprint"), "fit_confidence": info.get("confidence"),
+        "track": track, "slug": entry.get("track_slug") or (cor_id or {}).get("slug"),
+        "layout_len_m": lap_len, "corridor": cor_id, "topography": topo_id,
+        "public_key": {"slug": entry.get("track_slug"), "layout_len_m": entry.get("layout_len_m"),
+                       "car_model": ident.model, "car_class": ident.car_class,
+                       "game_version": ident.game_version},
+        "n": _lst(n_opt), "time_s": T_opt, "time_range_s": rng,
+        "converged_times_s": conv_t, "converged_lines": {k: _lst(v) for k, v in conv_n.items()},
+        **meta, "extra_starts": extra,
+        "laps": {str(k): v for k, v in times.items()},
+        "laps_clipped_share": {str(k): v for k, v in clipped.items()},
+        "laps_refused": {str(k): v for k, v in bad.items()},
+        "lap_times_s": {str(int(l.lap_number)): float(l.lap_time_s) for l in qual},
+        "best_lap": bk,
+        "v_t1": {"ok": not viol, "violations": {str(k): v for k, v in viol.items()}},
+        "budget_s": budget, "elapsed_s": round(_time.time() - t0, 1),
+        "built": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+    p = cache_path(_profiles_dir(profiles_dir), path.stem, info.get("fingerprint"))
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name("." + p.name + ".tmp")
+    tmp.write_text(json.dumps(out, separators=(",", ":")), encoding="utf-8")
+    tmp.replace(p)
+    log(f"[optimal-line] {path.name}: T_opt {T_opt:.4f} s ({'converged' if out['converged'] else 'NOT converged'}), "
+        f"range {rng}, V-T1 {'ok' if not viol else 'FAILED'}, {out['elapsed_s']:.0f} s -> {p.name}")
+    return out
+
+
+# ── corner windows on the corridor ──────────────────────────────────────────
+
+def corner_windows(track_name: str, layout_name: str, lap_len: float | None, cor: dict, topo, n_ref) -> list:
+    """[(n, name, s0, s1)] in corridor s: the ideal lap's corner windows
+    (ideal_lap._corner_windows: the track reference, else curvature runs split
+    at the map's labels) found in game Lap Dist and scaled to the corridor's
+    length. The curvature runs come from the line n_ref through the corridor
+    (line_from_offsets: lap_dist and ks), NOT through ideal_lap's own line
+    helpers (ideal_lap.py's line ignores gy0)."""
+    from . import ideal_lap as IL
+    L = float(cor["length_m"])
+    ln = LG.line_from_offsets(cor, topo, np.asarray(n_ref, float))
+    # WHY scale: corridor s is the game's Lap Dist retimed; its length is the
+    # layout's median lap, within a few tenths of a % of this file's laps
+    k = L / float(lap_len) if lap_len else 1.0
+    lnd = {"lap_dist_mono": np.asarray(ln["lap_dist"]) / k, "ks": np.asarray(ln["ks"])}
+    labels = IL.map_labels_for(track_name, layout_name, lap_len)
+    wins, _src = IL._corner_windows(track_name, lap_len, lnd, lap_len or L, map_labels=labels)
+    return [(int(n), str(name), float(s0) * k, float(s1) * k) for n, name, s0, s1 in wins]
+
+
+# ── compare (§6, R3, R7, R8 D3) ──────────────────────────────────────────────
+
+def _solved(car, cor, topo, n) -> dict:
+    OL.check_kinks(cor, n)
+    ln = LG.line_from_offsets(cor, topo, np.asarray(n, float))
+    sol = SV.solve(car, ln, OL.MODE, clamp=False, tables=OL._ChunkedTables(car, fast=False))
+    v = np.asarray(sol["v"], float)
+    dt = 2.0 * float(ln["ds"]) / (v + np.roll(v, -1))       # segment i -> i + 1
+    return {"ln": ln, "v": v, "dt": dt, "time": float(sol["time"])}
+
+
+def _cyc(a, a0, L):
+    return np.mod(np.asarray(a, float) - a0, L)
+
+
+def _in_window(ld, s0, s1, L):
+    s0, s1 = s0 % L, s1 % L
+    return (ld >= s0) & (ld <= s1) if s1 >= s0 else (ld >= s0) | (ld <= s1)
+
+
+def _points(sl: dict, s0: float, s1: float, L: float) -> dict | None:
+    """The window's grid points of one solved line in path order, and its
+    turn-in / apex / exit (§6: first / last point with |kappa_h| > 30 % of the
+    window's peak; apex = the point of minimum speed)."""
+    ld = np.asarray(sl["ln"]["lap_dist"], float)
+    idx = np.flatnonzero(_in_window(ld, s0, s1, L))
+    if len(idx) < 3:
+        return None
+    idx = idx[np.argsort(_cyc(ld[idx], s0 % L, L), kind="stable")]
+    kh = np.abs(np.asarray(sl["ln"]["kappa_h"], float)[idx])
+    on = np.flatnonzero(kh > TURN_IN_FRAC * kh.max()) if kh.max() > 0 else np.array([0, len(idx) - 1])
+    ti, ex = idx[on[0]], idx[on[-1]]
+    ap = idx[int(np.argmin(sl["v"][idx]))]
+    n = np.asarray(sl["ln"]["n"], float)
+    pt = lambda i: {"s": round(float(ld[i]), 2), "n": round(float(n[i]), 3)}   # noqa: E731
+    sign = float(np.sign(np.sum(np.asarray(sl["ln"]["kappa_h"], float)[idx])))
+    return {"idx": idx, "time": float(sl["dt"][idx].sum()), "vmin": float(sl["v"][idx].min()),
+            "turn_in": pt(ti), "apex": pt(ap), "exit": pt(ex), "turn": "left" if sign > 0 else "right"}
+
+
+def public_check(public_key: dict | None, lap_time_s: float | None, t_est_s: float | None,
+                 sheet: dict | None = None) -> tuple:
+    """(public, public_check) of spec R7: reference = the car's best for the
+    patch, else the class reference; t_est below reference x PUBLIC_MARGIN ->
+    'faster_than_public_best'. (None, None) without a sheet, a match or a
+    reference. `sheet`: the sheet's data (None: the imported file)."""
+    from . import public_laptimes as PL
+    if not public_key or lap_time_s is None or t_est_s is None:
+        return None, None
+    m = PL.match(public_key.get("slug"), public_key.get("layout_len_m"), public_key.get("car_model") or "",
+                 public_key.get("car_class") or "", public_key.get("game_version"), data=sheet)
+    if not m:
+        return None, None
+    ref, kind = (m["car_best_s"], "car") if m.get("car_best_s") else (m.get("class_ref_s"), "class")
+    if not ref:
+        return None, None
+    pct_d, pct_e = 100.0 * lap_time_s / ref, 100.0 * t_est_s / ref
+    pub = {"reference_s": ref, "kind": kind, "tab": m.get("tab"), "car": m.get("car"),
+           "patch": m.get("patch") if kind == "car" else m.get("class_ref_patch"),
+           "patch_match": m.get("patch_match") if kind == "car" else None,
+           "pct_driven": round(pct_d, 2), "pct_estimate": round(pct_e, 2),
+           "band_driven": PL.band(pct_d), "band_estimate": PL.band(pct_e),
+           "sheet_updated": m.get("sheet_updated")}
+    return pub, ("faster_than_public_best" if t_est_s < ref * PUBLIC_MARGIN else "ok")
+
+
+def compare(car, cor: dict, topo, cached: dict, lap_lat, corners: list, *, lap_time_s: float | None = None,
+            public_key: dict | None = None, sheet: dict | None = None,
+            fit_confidence: str | None = None) -> dict:
+    """The analysed lap's line (lap_lat: n per corridor row, unclipped, from
+    lap_lines) against the cached optimal line, under the same plain model
+    (§6). `corners`: [(n, name, s0, s1)] in corridor s (corner_windows).
+    `lap_time_s`: the lap's recorded time (R7's T_est); `public_key` (default
+    cached['public_key']) and `sheet` (the public sheet's data; None = the
+    imported file) for the public grounding.
+
+    Returns {driven {time_model_s}, optimal {time_model_s, line_gain_s,
+    line_gain_range_s, within_uncertainty}, corners [...], clipped_share,
+    edge_limited_share, converged, t_est_s, public, public_check, confidence,
+    notes}."""
+    cor, topo = OL._arrays(cor), OL._arrays(topo)
+    L = float(cor["length_m"])
+    notes = []
+    conf = "high" if fit_confidence is None else _cap("high", fit_confidence)
+    n_d, clipped = driven_line(cor, lap_lat)
+    n_o = OL.clip_to_bounds(cor, cached["n"])[0]
+    you = _solved(car, cor, topo, n_d)
+    opt = _solved(car, cor, topo, n_o)
+    conv = {k: _solved(car, cor, topo, OL.clip_to_bounds(cor, v)[0])
+            for k, v in (cached.get("converged_lines") or {}).items()}
+    T_d, T_o = you["time"], opt["time"]
+    gain = T_d - T_o
+    rng = None
+    if len(conv) >= 2:
+        ts = [c["time"] for c in conv.values()]
+        rng = [T_d - max(ts), T_d - min(ts)]
+    else:
+        notes.append("fewer than 2 starts converged: the line gain has no range")
+    if clipped > CLIPPED_SHARE_MAX:
+        notes.append("your lap leaves the corridor; the comparison uses it clipped")
+        conf = "low"
+    if gain < -1e-6:
+        # a lap faster than the cached optimum under the same model: for a
+        # qualifying lap V-T1 forbids it (run_file's R4), for any other lap
+        # the optimiser missed a better line
+        notes.append("your line is faster than the optimal line under the same model: the optimiser missed it")
+        conf = "low"
+    if not cached.get("converged"):
+        notes.append("the optimal line did not converge (budget or cap): its time is an upper bound")
+        conf = _cap(conf, "medium")
+    within = bool(gain < GAIN_UNCERTAIN_S)
+    if within:
+        notes.append(f"line gain below {GAIN_UNCERTAIN_S} s: within the method's uncertainty")
+
+    # edges: where the optimal line sits on a bound that is not measured
+    # (src < 2: driven only / unknown) or unstable between files
+    lo, hi = -np.asarray(cor["b_left"], float), np.asarray(cor["b_right"], float)
+    on_l, on_r = n_o <= lo + EDGE_TOL_M, n_o >= hi - EDGE_TOL_M
+    weak_l = (np.asarray(cor["src_left"]) < 2) | np.asarray(cor.get("unstable_left", [False] * len(lo)), bool)
+    weak_r = (np.asarray(cor["src_right"]) < 2) | np.asarray(cor.get("unstable_right", [False] * len(lo)), bool)
+    edge_rows = (on_l & weak_l) | (on_r & weak_r)
+    extrap_rows = (n_o < -np.asarray(cor["driven_left"], float) - EXTRAP_TOL_M) | \
+                  (n_o > np.asarray(cor["driven_right"], float) + EXTRAP_TOL_M)
+    edge_share = float(np.mean(edge_rows))
+    if edge_share > EDGE_SHARE_MEDIUM:
+        notes.append(f"{100 * edge_share:.0f} % of the optimal line sits on track edges that are unknown or "
+                     "unstable: a survey lap there would firm it up")
+        conf = _cap(conf, "medium")
+    rows_s = OL._rows_s(cor)
+
+    out_c = []
+    for (k, name, s0, s1) in corners:
+        py, po = _points(you, s0, s1, L), _points(opt, s0, s1, L)
+        if py is None or po is None:
+            continue
+        ct = [p["time"] for p in (_points(c, s0, s1, L) for c in conv.values()) if p is not None]
+        cg = py["time"] - po["time"]
+        spread = (max(ct) - min(ct)) if len(ct) >= 2 else None
+        rmask = _in_window(rows_s, s0, s1, L)
+        out_c.append({
+            "n": k, "name": name, "s0": round(s0 % L, 1), "s1": round(s1 % L, 1), "turn": po["turn"],
+            "gain_s": round(cg, 4),
+            "gain_range_s": None if spread is None else [round(py["time"] - max(ct), 4), round(py["time"] - min(ct), 4)],
+            "spread_s": None if spread is None else round(spread, 4),
+            "within_uncertainty": None if spread is None else bool(cg < spread),
+            "vmin_you_kmh": round(3.6 * py["vmin"], 2), "vmin_opt_kmh": round(3.6 * po["vmin"], 2),
+            "turn_in": {"you": py["turn_in"], "opt": po["turn_in"]},
+            "apex": {"you": py["apex"], "opt": po["apex"]},
+            "exit": {"you": py["exit"], "opt": po["exit"]},
+            "apex_shift_m": round(float((po["apex"]["s"] - py["apex"]["s"] + L / 2) % L - L / 2), 2),
+            "edge_limited": bool(edge_rows[rmask].any()),
+            "extrapolated": bool(extrap_rows[rmask].any()),
+        })
+
+    t_est = None if lap_time_s is None else float(lap_time_s) - gain
+    pk = public_key if public_key is not None else cached.get("public_key")
+    pub, check = public_check(pk, lap_time_s, t_est, sheet)
+    if pub is None:
+        notes.append("no public reference for this car and layout: the result is not grounded")
+        conf = _cap(conf, "medium")
+    elif check == "faster_than_public_best":
+        notes.append("the optimal line beats the public best for this car: almost surely a model error")
+        conf = "low"
+    return {
+        "driven": {"time_model_s": round(T_d, 4)},
+        "optimal": {"time_model_s": round(T_o, 4), "line_gain_s": round(gain, 4),
+                    "line_gain_range_s": None if rng is None else [round(rng[0], 4), round(rng[1], 4)],
+                    "within_uncertainty": within},
+        "corners": out_c, "clipped_share": round(clipped, 4), "edge_limited_share": round(edge_share, 4),
+        "converged": bool(cached.get("converged")),
+        "t_est_s": None if t_est is None else round(t_est, 3), "public": pub, "public_check": check,
+        "confidence": conf, "notes": notes,
+    }
