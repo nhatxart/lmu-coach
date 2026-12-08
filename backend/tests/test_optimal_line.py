@@ -63,16 +63,6 @@ def _bank_topo(cor, corner, deg=6.0, ramp=40.0):
             "h": [0.0] * cor["rows"], "bank": list(t / 2 * wgt), "camber2": list(t / (4 * HALF_W) * wgt)}
 
 
-def _apex(cor, n, corner):
-    """Apex = row of the largest inside (left, n < 0) offset within the corner
-    +-60 m: (its s minus the corner's geometric midpoint, its n)."""
-    c = OL._rows_s(cor)
-    a, b = corner
-    win = (c > a - 60) & (c < b + 60)
-    i = np.flatnonzero(win)[np.argmin(n[win])]
-    return c[i] - 0.5 * (a + b), n[i]
-
-
 def _in_bounds(cor, n, tol=1e-6):
     return bool(np.all(n >= -np.asarray(cor["b_left"]) - tol) and np.all(n <= np.asarray(cor["b_right"]) + tol))
 
@@ -112,73 +102,103 @@ def test_clip_to_bounds_share():
 
 # ── the optimiser on synthetic corridors ────────────────────────────────────
 
+def _apex_heading(cor, topo, n, corner, tol=0.05):
+    """The apex metric of the apex investigation (docs/superpowers/spikes/
+    optimal-line/q1b_shape.py): the heading turned (deg, counted from 100 m
+    before the corner) at the MIDDLE of the inside contact (rows within tol of
+    the inside edge; 45 deg = symmetric on a 90 deg corner), that point's
+    distance after the corner's geometric midpoint (m) and its n. Without a
+    contact: the row of the largest inside offset."""
+    ln = LG.line_from_offsets(cor, topo, n)
+    ld, kh, ds = np.asarray(ln["lap_dist"]), np.asarray(ln["kappa_h"]), ln["ds"]
+    a, b = corner
+    mid = 0.5 * (a + b)
+    gw = np.flatnonzero((ld > a - 100) & (ld < b + 150))
+    head = np.cumsum(kh[gw]) * ds
+    ng = np.asarray(ln["n"])[gw]
+    cont = np.flatnonzero(ng <= -HALF_W + tol)
+    i = int(cont[len(cont) // 2]) if len(cont) else int(np.argmin(ng))
+    return math.degrees(head[i]), float(ld[gw[i]] - mid), float(ng[i])
+
+
 @pytest.fixture(scope="module")
 def flat_rect():
+    """The flat rectangle's optimum from start A (true_car), shared by V-T3a
+    and the banked V-T3b runs (their start). Probes off: on the flat
+    rectangle every probe was slower (fix rounds 3-4), and the fast suite
+    needs this fixture."""
     cor, corners = _rect()
     car = true_car()
-    res = OL.optimise(car, cor, None, {"A": OL.min_curvature(cor)}, log=lambda *a: None, workers=WORKERS)
+    res = OL.optimise(car, cor, None, {"A": OL.min_curvature(cor)}, log=lambda *a: None, workers=WORKERS,
+                      apex_probes=False)
     return cor, corners, car, res
 
 
-# MODEL LIMIT (task-6 report, 12/6/2026), the brief's numbers kept: on this
-# corner the plain model's best lines put the inside contact ~1 m after the
-# midpoint. Converged optima from 5 starts lie within 0.05 s (37.264-37.311 s)
-# with the apex at +0.8 .. +4.8 m; the best two at +0.8 m. Textbook two-arc
-# lines do favour a late apex (apex +6.8 m is 0.17 s faster than the symmetric
-# one), but a progressive (spiral) entry with the contact at the middle beats
-# the best two-arc line by 0.08 s on the same lap. Derivative-free search
-# (Powell over the corner's 37 controls) found no later apex either. Strict:
-# if the method ever gets there, the marker must go.
-# Fix round 1 (review I-2): not the smoothness penalty: lambda 0 -> apex
-# +0.75 m (37.2827 s); lambda calibrated on the centre line (52.5, was 717) ->
-# +0.75 m (37.2341 s). Probe: 180 deg R15 hairpins before 600 m straights ->
-# apex +3.4 / +4.3 m (task-6 report).
-@pytest.mark.xfail(strict=True, reason="model limit: optimum apex +0.8 m after the midpoint (see report)")
-def test_late_apex_before_long_straight(flat_rect):
-    cor, corners, car, res = flat_rect
-    n = res["n"]
-    for k in (1, 3):                               # both corners onto the 600 m straight
-        after, _ = _apex(cor, n, corners[k])
-        assert after >= 5.0, (k, after)
-        # the exit uses the outside edge
-        c = OL._rows_s(cor)
-        b = corners[k][1]
-        ex = (c > b) & (c < b + 200)
-        assert n[ex].max() >= HALF_W - 0.1
+# V-T3a / V-T3b as decided by the user (spec §11 R9, D1 resolved, 12/7/2026):
+# the physics the apex investigation established for a quasi-steady point
+# mass (independent collocation cross-check within 0.3 ms), replacing the
+# former expectations "apex >= 5 m late with true_car" and "6 deg outside bank
+# moves the apex >= 1 m wider" (both xfail(strict) through fix round 5).
+# PREVIOUSLY test_late_apex_before_long_straight / test_banked_outside_goes_wider
+# (xfail) and test_steep_bank_goes_wider (the 24 deg case, now V-T3b).
 
-
-# MODEL LIMIT (task-6 report, 12/6/2026), the brief's numbers kept: the bank
-# (0 at the inside edge, 6 deg at the outside, linear cross slope) lowers the
-# lap by 0.15 s on the flat optimum, but at the apex (n ~ -6) the slope is ~0;
-# moving the apex 1 m wider costs +0.09 s banked (+0.13 s flat), so the
-# optimum keeps the inside (apex n -5.966 banked vs -5.965 flat).
-@pytest.mark.xfail(strict=True, reason="model limit: banked apex offset unchanged (see report)")
-def test_banked_outside_goes_wider(flat_rect):
+def test_vt3a_true_car_apex_near_symmetric(flat_rect):
+    """V-T3a (1): on the 90 deg R40 corner before the 600 m straight the
+    true_car optimum puts the apex at 45-52 deg of heading turned (the
+    investigation: optimiser 46.9, collocation 48.8 deg)."""
     cor, corners, car, res = flat_rect
-    topo = _bank_topo(cor, corners[1])
-    # from the flat optimum: the descent goes wherever the bank pays
-    banked = OL.optimise(car, cor, topo, {"flat": res["n"]}, log=lambda *a: None, max_iter=120,
-                         apex_probes=False)
-    _, n_flat = _apex(cor, res["n"], corners[1])
-    _, n_bank = _apex(cor, banked["n"], corners[1])
-    assert n_bank >= n_flat + 1.0, (n_flat, n_bank)
+    head, after, _ = _apex_heading(cor, None, res["n"], corners[1])
+    print(f"V-T3a true_car: apex {head:.1f} deg, {after:+.1f} m, T {res['time_s']:.4f}")
+    assert 45.0 <= head <= 52.0, (head, after)
 
 
 @pytest.mark.slow
-def test_steep_bank_goes_wider(flat_rect):
-    """Fix round 3 (apex investigation Q4): cross slope 0 at the inside edge
-    rising to 24 deg at the outside (2 deg/m) on corner 1. There a line with
-    the apex >= 4 m wider is 0.22 s faster than the inside one (the
-    investigation's forced-bound runs: 36.31 vs 36.53 s); the clipped-row
-    optimiser stayed on the inside edge. Acceptance (investigation proposal
-    1): from the flat optimum, apex >= 1 m wider and T <= 36.31 s."""
+def test_vt3a_strong_car_apex_late(flat_rect):
+    """V-T3a (2): a car with 3x braking, drive and power (longitudinal
+    capacity well above the lateral one) apexes late: >= 5 m after the
+    corner's midpoint and >= 55 deg (investigation: +10.6 m / 61.4 deg)."""
+    import dataclasses
+    cor, corners, _, _ = flat_rect
+    base = true_car()
+    strong = dataclasses.replace(base, kt=3.0 * base.kt, kb=3.0 * base.kb,
+                                 power_g=[3.0 * g for g in base.power_g])
+    res = OL.optimise(strong, cor, None, {"A": OL.min_curvature(cor)}, log=lambda *a: None, workers=WORKERS,
+                      apex_probes=False)
+    head, after, _ = _apex_heading(cor, None, res["n"], corners[1])
+    print(f"V-T3a strong: apex {head:.1f} deg, {after:+.1f} m, T {res['time_s']:.4f}")
+    assert after >= 5.0 and head >= 55.0, (head, after, res["time_s"])
+
+
+@pytest.mark.slow
+def test_vt3b_steep_outside_bank_goes_wider(flat_rect):
+    """V-T3b (1): cross slope 0 at the inside edge rising to 24 deg at the
+    outside (2 deg/m) on corner 1: the optimum's apex is >= 1 m wider than
+    the flat optimum's and the lap is faster than keeping the flat line on
+    the banked track (investigation Q4: forced 4 m wider is 0.22 s faster;
+    fix round 3 acceptance T <= 36.31 s kept)."""
     cor, corners, car, res = flat_rect
     topo = _bank_topo(cor, corners[1], deg=24.0)
     banked = OL.optimise(car, cor, topo, {"flat": res["n"]}, log=lambda *a: None, workers=WORKERS)
-    _, n_flat = _apex(cor, res["n"], corners[1])
-    _, n_bank = _apex(cor, banked["n"], corners[1])
+    _, _, n_flat = _apex_heading(cor, None, res["n"], corners[1])
+    _, _, n_bank = _apex_heading(cor, topo, banked["n"], corners[1])
+    t_flat_line = OL.lap_time(car, cor, topo, res["n"])
+    print(f"V-T3b 24 deg: apex n {n_flat:+.2f} -> {n_bank:+.2f}, T {t_flat_line:.4f} -> {banked['time_s']:.4f}")
     assert n_bank >= n_flat + 1.0, (n_flat, n_bank, banked["time_s"])
-    assert banked["time_s"] <= 36.31, (banked["time_s"], n_bank)
+    assert banked["time_s"] < t_flat_line - 1e-3, (banked["time_s"], t_flat_line)
+    assert banked["time_s"] <= 36.31, banked["time_s"]
+
+
+@pytest.mark.slow
+def test_vt3b_mild_outside_bank_keeps_inside(flat_rect):
+    """V-T3b (2): 0 -> 6 deg (0.5 deg/m) is not enough to pay for a wider apex
+    (investigation Q4: forced 1 m wider costs +40 ms): with the apex probes
+    on, the optimum keeps the apex on the inside edge."""
+    cor, corners, car, res = flat_rect
+    topo = _bank_topo(cor, corners[1], deg=6.0)
+    banked = OL.optimise(car, cor, topo, {"flat": res["n"]}, log=lambda *a: None, workers=WORKERS)
+    _, _, n_bank = _apex_heading(cor, topo, banked["n"], corners[1])
+    print(f"V-T3b 6 deg: apex n {n_bank:+.3f}, T {banked['time_s']:.4f}, probes {banked['probes']}")
+    assert n_bank <= -HALF_W + 0.05, (n_bank, banked["time_s"])
 
 
 @pytest.mark.slow
@@ -532,3 +552,16 @@ def test_skipped_stages_mark_budget():
     assert res["deterministic"] is False and res["converged"] is False
     for k, n in starts.items():
         assert res["time_s"] <= OL.lap_time(car, cor, None, OL.clip_to_bounds(cor, n)[0]) + 1e-6
+
+
+def test_default_budget_scales_with_track_length():
+    """Spec §11 R9 (D2 revised): no budget given -> max(900 s, 162 s per km of
+    the layout): COTA 5.5 km -> 900 s, Le Mans 13.62 km -> 2207 s; an explicit
+    budget is used as given."""
+    cor, _ = _rect()
+    assert OL.default_budget_s({"length_m": 5494.0}) == 900.0
+    assert OL.default_budget_s({"length_m": 13621.0}) == pytest.approx(162.0 * 13.621)
+    assert OL.default_budget_s({"length_m": 1000.0 * 900.0 / 162.0}) == pytest.approx(900.0)
+    assert OL.default_budget_s(cor) == 900.0
+    import inspect
+    assert inspect.signature(OL.optimise).parameters["budget_s"].default is None

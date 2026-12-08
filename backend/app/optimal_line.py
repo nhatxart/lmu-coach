@@ -51,13 +51,16 @@ Method (design §12 leaves it to the builder; measured in the task-6 report):
   convergence check (_converge_many); lines turning > KINK_MAX_DEG at a row
   are refused (check_kinks); the converged starts are spliced sector by
   sector (_sector_splice).
-- Speed against the 15-minute budget (review D2) is NOT met on every track.
-  Measured with the default settings on this PC (task-6 report, fix round
-  5; starts A = minimum curvature, B = centre line): COTA both starts
-  converge (A 612 s, B 841 s) but the splice re-convergence is stopped by
-  the budget; Le Mans does not converge within 900 s (A converged at
-  1246 s with a 2300 s budget, B still descending at the 40-round cap).
-  A run the budget stops returns its best line with `converged: False`.
+- Budget (spec §11 R9, D2 revised by the user): default_budget_s =
+  max(900 s, 162 s per km of layout), the 2 ms rule unchanged. Measured at
+  af8f50f with the default settings on this PC (task-6 report, fix round 5;
+  starts A = minimum curvature, B = centre line): COTA (5.5 km, 900 s) both
+  starts converge (A 612 s, B 841 s), the splice re-convergence is stopped
+  by the budget; Le Mans (13.6 km, now 2207 s) start A converges in 1246 s,
+  the centre-line start B was still descending at the 40-round cap (run of
+  2190 s). So D2 as revised holds for the minimum-curvature start; a start
+  as far off as the centre line may still end at its caps. A run the budget
+  or a cap stops returns its best line with `converged: False`.
 """
 from __future__ import annotations
 
@@ -1950,7 +1953,19 @@ def _splice(base: np.ndarray, other: np.ndarray, c: np.ndarray, L: float, s0: fl
     return base + w * (other - base)
 
 
-def optimise(car, cor: dict, topo: dict | None, starts: dict, budget_s: float = 900.0,
+# R9 D2 revised (user, 12/7/2026): the wall-clock budget scales with the
+# track: max(BUDGET_MIN_S, BUDGET_S_PER_KM * layout km) (2.7 min per km; COTA
+# 5.5 km -> 900 s, Le Mans 13.6 km -> 2207 s); the 2 ms rule is unchanged
+BUDGET_MIN_S = 900.0
+BUDGET_S_PER_KM = 162.0
+
+
+def default_budget_s(cor: dict) -> float:
+    """optimise's budget when the caller passes none (spec §11 R9)."""
+    return max(BUDGET_MIN_S, BUDGET_S_PER_KM * float(cor["length_m"]) / 1000.0)
+
+
+def optimise(car, cor: dict, topo: dict | None, starts: dict, budget_s: float | None = None,
              log=print, max_iter: int | None = None, round_min_gain_s: float | None = None,
              workers: int | None = None, apex_probes: bool = True) -> dict:
     """Minimum lap time from the starts (§5.3, R4, R8 D3). `starts`: {name: n
@@ -1987,7 +2002,8 @@ def optimise(car, cor: dict, topo: dict | None, starts: dict, budget_s: float = 
     Stopping: convergence (2 ms rule, `round_min_gain_s` overrides), the caps
     (SECTOR_ROUNDS_MAX rounds; `max_iter` per descent job when given, else
     SECTOR_ITERS per sector job and ITERS_FINE per full-lap round); the wall
-    clock (budget_s) is a safety net: a run it stops is `deterministic: False`.
+    clock (budget_s; None = default_budget_s(cor), spec §11 R9) is a safety
+    net: a run it stops is `deterministic: False`.
 
     lambda (§5.3): calibrated so the penalty is SMOOTH_TARGET_S on the DRIVEN
     line (B); without B on the first start that is not A, else on the
@@ -2009,6 +2025,8 @@ def optimise(car, cor: dict, topo: dict | None, starts: dict, budget_s: float = 
      iterations, stopped, deterministic, adjoint_loose_share, skipped,
      convergence_criterion_s, converged_round_gain_s, workers, elapsed_s}."""
     t0 = _time.time()
+    if budget_s is None:
+        budget_s = default_budget_s(cor)
     deadline = t0 + budget_s
     if not starts:
         raise ValueError("optimise needs at least one start")
