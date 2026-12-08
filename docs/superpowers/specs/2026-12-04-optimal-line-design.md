@@ -329,6 +329,18 @@ R8 User decisions after Task 6 (12/6/2026):
   Flag "within the method's uncertainty" (shown, not headlined): a lap gain < 0.3 s, and a
   corner gain smaller than that corner's own spread across the starts.
 
+R9 User decisions after Task 6's five fix rounds (12/7/2026):
+- D2 revised: the budget SCALES WITH TRACK LENGTH: `budget_s = max(900, 162 * layout_len_km)`
+  (2.7 min per km; COTA 5.5 km -> 15 min, Le Mans 13.6 km -> ~37 min). The 2 ms convergence
+  rule is unchanged. Measured at HEAD af8f50f: Le Mans start A converges in 1246 s.
+- D1 resolved: V-T3a/b are REPLACED by the physics the investigation
+  (`docs/superpowers/spikes/optimal-line/2026-12-06-apex-investigation.md`, independent
+  collocation cross-check within 0.3 ms) showed a point-mass model implies:
+  V-T3a: on the 90 deg R40 rectangle corner the `true_car()` apex lies at 45-52 deg of heading
+  turned (middle of the inside contact), and a car with 3x braking, drive and power apexes
+  >= 5 m late / >= 55 deg. V-T3b: an outside bank rising 0 -> 24 deg moves the apex >= 1 m wider
+  and is faster; 0 -> 6 deg keeps the apex on the inside edge.
+
 ## 12. Left to the builder
 Exact smoothing constants within the stated intents, the control-point layout, the gradient
 method, data structures, test fixtures. Any change to a limit in §4 / §10 goes back to the user.
