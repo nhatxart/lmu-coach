@@ -1157,6 +1157,12 @@ SECTOR_ROUNDS_MAX = 40           # rounds per start (sector + full-lap), a deter
 # (-1.34 s) on one core until the budget stopped it
 FULL_CHECK_ITERS = 300
 SPLICE_BLEND_M = 40.0            # the sector splice blends lines over +- this at a boundary
+# a sector longer than this is split once at its longest flat-out run meeting
+# these relaxed minimums (_boundaries, fix round 5)
+SECTOR_SPLIT_M = 3000.0
+SECTOR_SPLIT_RUN_M = 150.0
+SECTOR_SPLIT_ACCEL_M = 60.0
+SECTOR_SPLIT_BRAKE_M = 20.0
 
 
 def _cyc(a, a0, L):
@@ -1171,16 +1177,23 @@ def _boundaries(ln: dict, sol: dict) -> list[dict]:
     around its top-speed point P): P, the grid point `a` SECTOR_EDGE_FRAC back
     into the acceleration part (the entry of the window that starts here) and
     `b` that far on into the braking part (the exit of the window that ends
-    here), as grid indices and lap_dist. Sorted by lap_dist of P."""
+    here), as grid indices and lap_dist. Sorted by lap_dist of P.
+    Then (fix round 5) every sector longer than SECTOR_SPLIT_M is split once at
+    the longest flat-out run inside it that meets the relaxed minimums
+    SECTOR_SPLIT_RUN_M / SECTOR_SPLIT_ACCEL_M / SECTOR_SPLIT_BRAKE_M.
+    WHY: Le Mans' sector from the Ford chicanes to Tertre Rouge (4.35 km, 2419
+    points, 384 controls) has no straight with 60 m of braking; its job set the
+    time of every round (55-100 s, fix round 4)."""
     v, vc = np.asarray(sol["v"], float), np.asarray(sol["vc"], float)
     M, ds = len(v), float(ln["ds"])
+    lap = np.asarray(ln["lap_dist"], float)
     free = v < vc - SECTOR_SLACK_V
     if free.all() or not free.any():
         return []
     start = int(np.argmin(free))                        # a corner-limited point
     order = (np.arange(M) + start) % M
     f2 = free[order]
-    out, k = [], 0
+    runs, k = [], 0
     while k < M:
         if not f2[k]:
             k += 1
@@ -1192,14 +1205,30 @@ def _boundaries(ln: dict, sol: dict) -> list[dict]:
         k = j
         cnt = len(pts)
         top = int(np.argmax(v[pts]))
-        if cnt * ds < SECTOR_STRAIGHT_M or top * ds < SECTOR_ACCEL_M or (cnt - 1 - top) * ds < SECTOR_BRAKE_M:
-            continue
+        acc, brk = top * ds, (cnt - 1 - top) * ds
         a = int(pts[int(round((1.0 - SECTOR_EDGE_FRAC) * top))])
         b = int(pts[top + int(round(SECTOR_EDGE_FRAC * (cnt - 1 - top)))])
         P = int(pts[top])
-        out.append(dict(P=P, a=a, b=b, s=float(ln["lap_dist"][P]), s_a=float(ln["lap_dist"][a]),
-                        s_b=float(ln["lap_dist"][b])))
-    return sorted(out, key=lambda d: d["s"])
+        runs.append(dict(P=P, a=a, b=b, s=float(lap[P]), s_a=float(lap[a]), s_b=float(lap[b]),
+                         length=cnt * ds, acc=acc, brk=brk))
+    strict = [r for r in runs if r["length"] >= SECTOR_STRAIGHT_M and r["acc"] >= SECTOR_ACCEL_M
+              and r["brk"] >= SECTOR_BRAKE_M]
+    out = sorted(strict, key=lambda d: d["s"])
+    if len(out) >= 2:
+        L = M * ds
+        extra = []
+        for i in range(len(out)):
+            s0, s1 = out[i]["s"], out[(i + 1) % len(out)]["s"]
+            span = _cyc(s1, s0, L) or L
+            if span <= SECTOR_SPLIT_M:
+                continue
+            inner = [r for r in runs if r not in out and 0 < _cyc(r["s"], s0, L) < span
+                     and r["length"] >= SECTOR_SPLIT_RUN_M and r["acc"] >= SECTOR_SPLIT_ACCEL_M
+                     and r["brk"] >= SECTOR_SPLIT_BRAKE_M]
+            if inner:
+                extra.append(max(inner, key=lambda r: (r["length"], -r["s"])))
+        out = sorted(out + extra, key=lambda d: d["s"])
+    return [{k: r[k] for k in ("P", "a", "b", "s", "s_a", "s_b")} for r in out]
 
 
 def _sectors(cor: dict, B, ln: dict, sol: dict, bd: list | None = None) -> list[dict]:
