@@ -12,7 +12,11 @@ from synthetic_ideal import true_car
 
 R_CORNER = 40.0
 HALF_W = 6.0                     # width 12 m
-WORKERS = 8                      # processes for the probe-heavy runs (results do not depend on it)
+# processes for the longer runs (results do not depend on it). PREVIOUSLY 8:
+# oversubscribed the PC when the suite runs alongside other work (review
+# round 4 item 7). The multi-minute runs are marked slow: run them with
+#   ... python -m pytest backend/tests/test_optimal_line.py --runslow
+WORKERS = 2
 
 
 def _circle(r=100.0, wobble=0.0, k=8, n_pts=4000):
@@ -160,6 +164,7 @@ def test_banked_outside_goes_wider(flat_rect):
     assert n_bank >= n_flat + 1.0, (n_flat, n_bank)
 
 
+@pytest.mark.slow
 def test_steep_bank_goes_wider(flat_rect):
     """Fix round 3 (apex investigation Q4): cross slope 0 at the inside edge
     rising to 24 deg at the outside (2 deg/m) on corner 1. There a line with
@@ -176,6 +181,7 @@ def test_steep_bank_goes_wider(flat_rect):
     assert banked["time_s"] <= 36.31, (banked["time_s"], n_bank)
 
 
+@pytest.mark.slow
 def test_weak_traction_improves_on_start():
     """Fix round 3 (apex investigation Q2): with kt 0.5 the optimiser returned
     start A unchanged (the 8 m fit of A was 0.31 s slower and the descent
@@ -211,7 +217,8 @@ def narrow_run():
     cor["b_right"] = list(5.0 + 1.5 * np.cos(2 * np.pi * 5 * c / L))
     car = true_car()
     n_d = _driven_like(cor)
-    res = OL.optimise(car, cor, None, {"B": n_d}, log=lambda *a: None, max_iter=80, apex_probes=False)
+    res = OL.optimise(car, cor, None, {"B": n_d}, log=lambda *a: None, max_iter=80, apex_probes=False,
+                      workers=1)
     return cor, car, n_d, res
 
 
@@ -233,18 +240,33 @@ def test_deterministic():
     cor, _ = _rect(long=250.0, short=100.0)
     car = true_car()
     starts = {"A": OL.min_curvature(cor), "B": _driven_like(cor)}
-    r1 = OL.optimise(car, cor, None, starts, max_iter=30, log=lambda *a: None, apex_probes=False)
-    r2 = OL.optimise(car, cor, None, starts, max_iter=30, log=lambda *a: None, apex_probes=False,
+    r1 = OL.optimise(car, cor, None, starts, max_iter=15, log=lambda *a: None, apex_probes=False, workers=1)
+    r2 = OL.optimise(car, cor, None, starts, max_iter=15, log=lambda *a: None, apex_probes=False,
                      workers=2)                      # processes give the same result
     assert np.array_equal(r1["n"], r2["n"])
     assert r1["time_s"] == r2["time_s"] and r1["starts"] == r2["starts"]
 
 
+@pytest.mark.slow
 def test_smoothness_lambda_not_on_min_curvature(flat_rect):
     """Review I-2: lambda is calibrated on the driven line (B) or, without
     one, never on the minimum-curvature line (the smoothest line gives the
-    largest lambda); the penalty on the RESULT stays < 0.05 s (§5.3)."""
+    largest lambda); the penalty on the RESULT stays < 0.05 s (§5.3).
+    D3 (review round 4 item 3): the converged range holds the starts and the
+    re-converged splice / probes lines only, never a forced probe variant
+    (those are in `probes`)."""
     cor, corners, car, res = flat_rect
+    assert res["lambda_line"] == "centre"
+    assert 0.0 <= res["smooth_penalty_s"] < 0.05
+    assert set(res["converged_times_s"]) <= {"A", "splice", "probes"}
+    assert all(isinstance(p, dict) and "kind" in p for p in res["probes"])
+
+
+def test_lambda_without_driven_line_is_centre():
+    """Fast version of the above: no B -> calibrated on the centre line."""
+    cor, _ = _rect(long=250.0, short=100.0)
+    res = OL.optimise(true_car(), cor, None, {"A": OL.min_curvature(cor)}, max_iter=3, log=lambda *a: None,
+                      apex_probes=False, workers=1)
     assert res["lambda_line"] == "centre"
     assert 0.0 <= res["smooth_penalty_s"] < 0.05
 
@@ -264,10 +286,10 @@ def test_unsolvable_start_is_skipped(monkeypatch):
 
     monkeypatch.setattr(OL, "lap_time", lap_time)
     res = OL.optimise(car, cor, None, {"W": wild, "A": OL.min_curvature(cor)}, max_iter=5,
-                      log=lambda *a: None, apex_probes=False)
+                      log=lambda *a: None, apex_probes=False, workers=1)
     assert "W" in res["skipped"] and res["start"] == "A"
     with pytest.raises(ValueError):
-        OL.optimise(car, cor, None, {"W": wild}, max_iter=5, log=lambda *a: None)
+        OL.optimise(car, cor, None, {"W": wild}, max_iter=5, log=lambda *a: None, workers=1)
 
 
 def test_range_of_converged_starts():
@@ -276,8 +298,11 @@ def test_range_of_converged_starts():
     cor, _ = _rect(long=250.0, short=100.0)
     car = true_car()
     starts = {"A": OL.min_curvature(cor), "B": _driven_like(cor)}
-    res = OL.optimise(car, cor, None, starts, log=lambda *a: None, apex_probes=False, workers=2)
-    assert set(res["converged_lines"]) == {"A", "B"}
+    # (reduced size for the fast suite: converged = a full-lap round gains
+    # < 20 ms here instead of the 2 ms default; the schedule is the same)
+    res = OL.optimise(car, cor, None, starts, log=lambda *a: None, apex_probes=False, workers=2,
+                      round_min_gain_s=0.02)
+    assert set(res["converged_lines"]) <= {"A", "B", "splice"} and {"A", "B"} <= set(res["converged_lines"])
     lo, hi = res["time_range_s"]
     assert lo == min(res["converged_times_s"].values()) and hi == max(res["converged_times_s"].values())
     assert res["time_s"] <= lo + 1e-9
@@ -293,3 +318,192 @@ def test_result_shape(narrow_run):
     assert res["start"] == "B" or res["start"] in res["starts"]
     assert len(res["n"]) == cor["rows"]
     assert OL.OPTIMAL_LINE_VERSION == 1
+
+
+# ── fix round 4: sectors, windows, kinks, pool fallback ─────────────────────
+
+def _hilly_banked(cor, corner):
+    """_bank_topo plus a height wave (grade and kappa_v non-zero)."""
+    topo = _bank_topo(cor, corner, deg=8.0)
+    c = OL._rows_s(cor)
+    topo["h"] = list(3.0 * np.sin(2 * np.pi * 2 * c / cor["length_m"]))
+    return topo
+
+
+def test_line_window_matches_line_geometry():
+    """_line_window (a sector's grid points only) gives line_from_offsets'
+    solver keys on those points, also across the lap's start."""
+    cor, corners = _rect()
+    topo = OL._arrays(_hilly_banked(cor, corners[1]))
+    cor = OL._arrays(cor)
+    n = OL.min_curvature(cor)
+    c = OL._rows_s(cor)
+    M = 860
+    full = OL._line_fixed(cor, topo, c, n, M)
+    obj = OL._Objective(true_car(), cor, topo, OL._basis(cor, OL._knots(cor, n)), M, 0.0, lambda *a: None)
+    for g0, cnt in ((100, 300), (M - 120, 250)):
+        w = OL._line_window(cor, topo, n, M, g0, cnt, obj.rows)
+        idx = (g0 + np.arange(cnt)) % M
+        assert w["ds"] == pytest.approx(full["ds"], abs=1e-12)
+        for k in ("ks", "kv", "grade", "gy0", "gz0", "kappa_h"):
+            assert np.allclose(w[k], np.asarray(full[k])[idx], atol=1e-9, rtol=0), k
+
+
+def test_sectors_and_window_gradient():
+    """The 600 / 150 rectangle has two long straights -> two sectors whose free
+    controls never overlap; a sector's window gradient matches central
+    differences of its own objective, and its objective at the round's
+    controls equals the full lap time to within the quadrature (< 5 ms)."""
+    cor, corners = _rect()
+    cor = OL._arrays(cor)
+    car = true_car()
+    n = OL.min_curvature(cor)
+    T = OL.lap_time(car, cor, None, n)
+    M = 860
+    pr = OL._prepare_job(dict(car=car, cor=cor, topo=None, M=M, n=n, T=T, lam=0.0, name="A"))
+    secs = pr["sectors"]
+    assert len(secs) == 2 and len(pr["bounds"]) == 2
+    assert not set(secs[0]["free"]) & set(secs[1]["free"])
+    full = OL._Objective(car, cor, None, pr["B"], M, 0.0, lambda *a: None)
+    f_full, g_full = full(pr["p0"])
+    T_full = full.value(pr["p0"])[1]
+    for s in secs:
+        w = OL._WindowObjective(car, cor, None, pr["B"], M, 0.0, lambda *a: None, pr["p0"], s)
+        x = pr["p0"][s["free"]]
+        f, g = w(x)
+        assert w.value(x)[1] == pytest.approx(T_full, abs=5e-3)
+        # the window's gradient IS the full lap's on its controls (Le Mans /
+        # COTA: cosine 1.000, scratch/r4_diag.py)
+        gf = g_full[s["free"]]
+        assert np.linalg.norm(g - gf) < 0.02 * np.linalg.norm(gf), s["k"]
+        # and agrees with central differences as the full adjoint does (within
+        # ~2-15 % at binding switches, task-6 report round 1)
+        for j in np.argsort(-np.abs(g))[:2]:
+            e = np.zeros_like(x)
+            e[j] = 1e-3
+            fd = (w.value(x + e)[0] - w.value(x - e)[0]) / 2e-3
+            assert g[j] == pytest.approx(fd, rel=0.15, abs=1e-3), (s["k"], j, g[j], fd)
+
+
+def test_open_window_solve():
+    """solve(ends=...) on a piece of the lap with the lap's own speeds at its
+    ends reproduces the lap's speeds inside (window between two straights)."""
+    from app import ideal_solver as SV
+    cor, _ = _rect()
+    car = true_car()
+    ln = LG.line_from_offsets(cor, None, OL.min_curvature(cor))
+    sol = SV.solve(car, ln, "balanced", clamp=False)
+    bd = OL._boundaries(ln, sol)
+    a, b = bd[0]["a"], bd[1]["b"]
+    sub = {k: np.asarray(ln[k])[a:b + 1] for k in ("ks", "kv", "grade", "gy0", "gz0")}
+    sub["ds"] = ln["ds"]
+    w = SV.solve(car, sub, "balanced", clamp=False, ends=(sol["v"][a], sol["v"][b]))
+    assert np.allclose(w["v"], sol["v"][a:b + 1], atol=1e-9)
+
+
+def test_kinked_line_refused():
+    """A line folded into a zigzag (rows turning > 25 deg) is refused like
+    §11 R5 (ValueError), never scored: the three-point curvature would see a
+    fraction of its turn (fix round 4, COTA)."""
+    cor, _ = _rect()
+    n = OL.min_curvature(cor)
+    assert OL.check_kinks(cor, n) < 10.0
+    zig = n.copy()
+    zig[300:306] = np.where(np.arange(6) % 2 == 0, -5.5, 5.5)
+    zig = OL.clip_to_bounds(cor, zig)[0]
+    with pytest.raises(ValueError, match="kinked"):
+        OL.lap_time(true_car(), cor, None, zig)
+
+
+def test_kink_penalty_gradient():
+    """The kink penalty is zero on a smooth line and its gradient matches
+    central differences on a line with a sharp step."""
+    cor, _ = _rect(long=250.0, short=100.0)
+    cor = OL._arrays(cor)
+    n = OL.min_curvature(cor)
+    B = OL._basis(cor, OL._knots(cor, n, corner_m=4.0))
+    obj = OL._Objective(true_car(), cor, None, B, 400, 0.0, lambda *a: None)
+    p = np.asarray(OL.lsq_linear(B, n).x)
+    assert obj.kink(p)[0] == 0.0
+    j = int(np.argmax(np.asarray(B.sum(0)).ravel()))
+    p2 = p.copy()
+    p2[j] += 3.0
+    pen, g = obj.kink(p2)
+    if pen == 0.0:
+        pytest.skip("step did not kink this layout")
+    k = int(np.argmax(np.abs(g)))
+    e = np.zeros_like(p2)
+    e[k] = 1e-4
+    fd = (obj.kink(p2 + e)[0] - obj.kink(p2 - e)[0]) / 2e-4
+    assert g[k] == pytest.approx(fd, rel=0.02)
+
+
+def test_chunked_tables_without_load():
+    """Review round 4 item 5: a car without `.load` is used as it is; the
+    chunked tables equal demand_tables on the whole line."""
+    from app import ideal_solver as SV
+    car = true_car()
+
+    class NoLoad:
+        def __init__(self, c):
+            self._c = c
+
+        def __getattr__(self, k):
+            if k == "load":
+                raise AttributeError(k)
+            return getattr(self._c, k)
+
+    cor, _ = _rect()
+    ln = LG.line_from_offsets(cor, None, OL.min_curvature(cor))
+    assert len(ln["ks"]) > OL.TABLE_CHUNK
+    vc, _ = SV.corner_limit(car, ln, "balanced")
+    nl = NoLoad(car)
+    ref = SV.demand_tables(car, ln, "balanced", vc)
+    tab = OL._ChunkedTables(nl)
+    assert tab.car is nl
+    out = tab(nl, ln, "balanced", vc)
+    for k in ("V", "up", "dn", "ok"):
+        assert np.array_equal(out[k], ref[k]), k
+
+
+def test_pool_falls_back_to_serial(monkeypatch):
+    """Review round 4 item 4: no worker processes (Docker without /dev/shm,
+    a sandbox) -> the jobs run in this process, same result, with a log line."""
+    import concurrent.futures as cf
+    cor, _ = _rect(long=250.0, short=100.0)
+    car = true_car()
+    starts = {"A": OL.min_curvature(cor), "B": _driven_like(cor)}
+    ref = OL.optimise(car, cor, None, starts, max_iter=5, log=lambda *a: None, apex_probes=False, workers=1)
+
+    def broken(*a, **k):
+        raise OSError("no /dev/shm")
+
+    monkeypatch.setattr(cf, "ProcessPoolExecutor", broken)
+    logs = []
+    res = OL.optimise(car, cor, None, starts, max_iter=5, log=logs.append, apex_probes=False, workers=2)
+    assert any("running serially" in str(m) for m in logs)
+    assert np.array_equal(res["n"], ref["n"]) and res["time_s"] == ref["time_s"]
+
+
+def test_sector_splice_takes_each_faster_sector():
+    """Review round 4 item 2: two lines, each spoiled in a different sector;
+    the splice takes the clean piece of each and beats both."""
+    cor, corners = _rect()
+    cor = OL._arrays(cor)
+    car = true_car()
+    n = OL.min_curvature(cor)
+    c = OL._rows_s(cor)
+    ln = LG.line_from_offsets(cor, None, n)
+    from app import ideal_solver as SV
+    bnd = [b["s"] for b in OL._boundaries(ln, SV.solve(car, ln, "balanced", clamp=False))]
+
+    def spoil(k):
+        a, b = corners[k]
+        m = (c > a - 30) & (c < b + 30)
+        w = np.sin(np.pi * np.clip((c - (a - 30)) / (b - a + 60), 0, 1))
+        return OL.clip_to_bounds(cor, np.where(m, n + 2.5 * w, n))[0]
+
+    x, y = spoil(1), spoil(2)                       # one in each sector (boundaries on the long straights)
+    sp = OL._sector_splice(dict(car=car, cor=cor, topo=None), {"X": x, "Y": y}, bnd, lambda *a: None)
+    assert sp is not None and set(sp["choice"].values()) == {"X", "Y"}
+    assert sp["T"] < min(OL.lap_time(car, cor, None, x), OL.lap_time(car, cor, None, y)) - 0.01

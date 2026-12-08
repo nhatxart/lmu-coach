@@ -84,6 +84,12 @@ CTRL_SLACK_M = 1.0               # control box beyond the loosest row bound of i
 # (~gradient / 2k) stays inside the margin. PREVIOUSLY 1.0 with clipped rows.
 OVERSHOOT_S_PER_M2 = 1000.0
 BOUND_MARGIN_M = 0.005
+# kinks (fix round 4, check_kinks): a line turning more than KINK_MAX_DEG at a
+# row is refused; the descent is kept away by a smooth penalty on the turning
+# angle above KINK_PEN_DEG (s per rad^2 per row; 30 deg costs ~7 s per row)
+KINK_MAX_DEG = 25.0
+KINK_PEN_DEG = 15.0
+KINK_S_PER_RAD2 = 100.0
 # start fit (fix round 3): refine knots while the fit is slower than its line by more than
 FIT_LOSS_S = 2e-3
 FIT_RES_M = 0.01                 # rows missing the line by more than this mark their interval
@@ -95,7 +101,12 @@ PROBE_KAPPA = 1.0 / 250.0       # a corner: the line's |curvature| peaks above t
 PROBE_SEP_M = 60.0               # corners at least this far apart
 PROBE_FIND_M = 60.0              # the apex is searched +- this around the peak
 PROBE_HALF_M = 30.0              # the bound is moved over +- this around the apex
-PROBE_D_M = (2.0, 4.0)           # wider / tighter by (each a probe)
+# wider by (one probe per corner whose apex is on the inside edge).
+# PREVIOUSLY (2.0, 4.0), wider or tighter, every corner: Le Mans 10 probes 163 s
+# (fix round 4 run 2, none faster); COTA did not fit at all (fix round 3). Fix
+# (review round 4, D2): one depth, only apexes on the edge. 4 m because the 24
+# deg bank case needs it (36.123 s at 4 m vs 36.317 at 2 m, fix round 3).
+PROBE_D_M = (4.0,)
 PROBE_ITERS = 400                # cap per probe stage (forced, then relaxed; 2 ms rule)
 PROBE_SPLICE_M = 150.0           # a probe's line replaces the best line over +- this
 
@@ -264,10 +275,36 @@ def _box_qp(H, q, lo, hi, x0, max_iter: int = 200) -> np.ndarray:
 
 # ── Lap time (the plain model) ───────────────────────────────────────────────
 
+def _row_turns(px: np.ndarray, pz: np.ndarray) -> np.ndarray:
+    """Turning angle (rad, signed) of the closed row polyline at each row."""
+    h = np.arctan2(np.roll(pz, -1) - pz, np.roll(px, -1) - px)
+    return np.angle(np.exp(1j * (h - np.roll(h, 1))))
+
+
+def check_kinks(cor: dict, n) -> float:
+    """The largest row turning angle (deg) of the line n; ValueError above
+    KINK_MAX_DEG.
+    WHY (fix round 4): line_from_offsets' curvature is the three-point
+    (Menger) circle, 2 sin(theta) / chord: right for the few degrees a real
+    line turns per 2 m row (every converged and driven-like line: <= 10.1
+    deg), but it undercounts a sharp kink badly (theta 156 deg -> sin 0.41).
+    On COTA the optimiser folded two hairpins into zigzags (69 rows > 20 deg,
+    one 155.7 deg): the solver saw 28 deg of a 134 deg turn and the lap read
+    114.52 s against 119.60 for the best clean line. Such a line is not a
+    line a car can drive; like §11 R5 it is refused, never scored."""
+    px, pz = world_at(cor, _rows_s(cor), np.asarray(n, float))
+    worst = float(np.degrees(np.abs(_row_turns(px, pz)).max()))
+    if worst > KINK_MAX_DEG:
+        raise ValueError(f"line kinked: a row turns {worst:.1f} deg (> {KINK_MAX_DEG} deg; the "
+                         "three-point curvature cannot represent it)")
+    return worst
+
+
 def lap_time(car, cor: dict, topo: dict | None, n) -> float:
     """The plain model's lap time (s) on the line n: line_from_offsets on its
     default 2 m grid, ideal_solver.solve(car, ln, "balanced", clamp=False);
-    no p_off, no v_clamp (§5)."""
+    no p_off, no v_clamp (§5). ValueError for a kinked line (check_kinks)."""
+    check_kinks(_arrays(cor), n)
     ln = line_from_offsets(_arrays(cor), _arrays(topo), np.asarray(n, float))
     # (the demand tables in cache-sized chunks: the same arrays, ~6x faster on
     # Le Mans; the car itself, not _FastCar)
@@ -740,6 +777,10 @@ class _Objective:
         self.Bc = B.tocsc()
         self.lo_r, self.hi_r = _row_bounds(cor)
         self.rx, self.rz = _right_vectors(cor, self.c)
+        x, z, hx, hz = centre_at(self.cor, self.c)
+        sg = int(self.cor["normal_sign"]["value"])
+        self.rows = (x, z, sg * hz, -sg * hx)               # world_at = centre + n * right, exactly
+        self._kcol = _mincurv_colours(len(self.c), len(self.c) - len(self.c) % 3)
         self.best = (math.inf, None, math.inf)              # (f, p, T)
         self.nfev = 0
         self.log = log
@@ -811,7 +852,7 @@ class _Objective:
         except ValueError:                                  # §11 R5 on a wild trial line
             return None
         T = float(sol["time"])
-        return T + self.lam * _smooth_term(ln) + self.overshoot(p)[0], T, ln, sol
+        return T + self.lam * _smooth_term(ln) + self.overshoot(p)[0] + self.kink(p)[0], T, ln, sol
 
     def overshoot(self, p):
         """(penalty s, its gradient): the row bounds as a smooth exterior
@@ -824,6 +865,34 @@ class _Objective:
         ex = (np.maximum(raw - (self.hi_r - BOUND_MARGIN_M), 0.0)
               - np.maximum((self.lo_r + BOUND_MARGIN_M) - raw, 0.0))
         return OVERSHOOT_S_PER_M2 * float(ex @ ex), 2.0 * OVERSHOOT_S_PER_M2 * (self.Bc.T @ ex)
+
+    def _turns(self, n):
+        cx, cz, rx, rz = self.rows
+        return _row_turns(cx + n * rx, cz + n * rz)
+
+    def kink(self, p):
+        """(penalty s, its gradient): KINK_S_PER_RAD2 * sum over rows of
+        (|turning angle| - KINK_PEN_DEG)+^2 of the evaluated line (check_kinks).
+        The gradient is exact in structure: a row's angle depends on n of
+        itself and its two neighbours, found by 3-colour central differences
+        (as min_curvature's Jacobian); zero (no extra work) while every row is
+        below the threshold, i.e. on every reasonable line."""
+        n = self.n_eval(p)
+        t = self._turns(n)
+        ex = np.maximum(np.abs(t) - math.radians(KINK_PEN_DEG), 0.0)
+        if not ex.any():
+            return 0.0, 0.0
+        gt = 2.0 * KINK_S_PER_RAD2 * ex * np.sign(t)        # dP/d turn per row
+        N = len(n)
+        r = np.arange(N)
+        gn = np.zeros(N)
+        for e in self._kcol:
+            d = (self._turns(n + MINCURV_FD * e) - self._turns(n - MINCURV_FD * e)) / (2 * MINCURV_FD)
+            for off in (-1, 0, 1):
+                src = (r + off) % N
+                m = e[src] > 0
+                np.add.at(gn, src[m], gt[m] * d[m])
+        return KINK_S_PER_RAD2 * float(ex @ ex), self.Bc.T @ gn
 
     def glued(self, p, tol=0.005) -> int:
         """Rows whose B p lies past the TRUE bound by more than tol (the
@@ -842,7 +911,7 @@ class _Objective:
             self.best = (f, p.copy(), T)
         adj = _adjoint(self.car, ln, sol, ab=self.ab)
         self.loose = max(self.loose, adj["loose_share"])
-        return f, self.gradient(p, ln, adj) + self.overshoot(p)[1]
+        return f, self.gradient(p, ln, adj) + self.overshoot(p)[1] + self.kink(p)[1]
 
     def gradient(self, p, ln, adj):
         raw = self.B @ p
@@ -1064,7 +1133,13 @@ SECTOR_ACCEL_M = 100.0           # the boundary straight's acceleration part at 
 SECTOR_BRAKE_M = 60.0            # ... and its braking part
 SECTOR_EDGE_FRAC = 0.6           # window ends this far back into the acceleration / on into the braking part
 SECTOR_ITERS = 250               # L-BFGS-B iteration cap per sector job and round
-SECTOR_ROUNDS_MAX = 24           # rounds per start (sector + full-lap), a deterministic cap
+SECTOR_ROUNDS_MAX = 40           # rounds per start (sector + full-lap), a deterministic cap
+# a sectored line's full-lap round (the convergence check) stops after this many
+# iterations and hands back to the sectors when still descending.
+# WHY: COTA start B (fix round 4 run): the sector rounds stalled at 122.194 s on
+# kinks of the lap time, the full-lap round then descended 1780 solves
+# (-1.34 s) on one core until the budget stopped it
+FULL_CHECK_ITERS = 300
 SPLICE_BLEND_M = 40.0            # the sector splice blends lines over +- this at a boundary
 
 
@@ -1236,9 +1311,6 @@ class _WindowObjective(_Objective):
         self.Sm_out = float(sector["Sm_out"])
         self._ctrl = self.free
         super().__init__(car, cor, topo, B, M, lam, log)
-        x, z, hx, hz = centre_at(self.cor, self.c)
-        sg = int(self.cor["normal_sign"]["value"])
-        self.rows = (x, z, sg * hz, -sg * hx)
 
     def _groups(self, ctrl=None):
         super()._groups(self._ctrl)
@@ -1265,7 +1337,7 @@ class _WindowObjective(_Objective):
         except ValueError:
             return None
         T = float(sol["time"]) + ln["ds"] * self.S_out
-        return T + self.lam * self.smooth(ln) + self.overshoot(p)[0], T, ln, sol
+        return T + self.lam * self.smooth(ln) + self.overshoot(p)[0] + self.kink(p)[0], T, ln, sol
 
     def __call__(self, x):
         x = np.asarray(x, float)
@@ -1279,7 +1351,8 @@ class _WindowObjective(_Objective):
         adj = _adjoint(self.car, ln, sol, open_ends=True)
         self.loose = max(self.loose, adj["loose_share"])
         p = self.full(x)
-        return f, self.window_gradient(p, ln, adj) + self.overshoot(p)[1][self.free]
+        kg = self.kink(p)[1]
+        return f, self.window_gradient(p, ln, adj) + (self.overshoot(p)[1] + kg)[self.free]
 
     def window_gradient(self, p, ln, adj):
         """As _Objective.gradient, on the window's grid points only."""
@@ -1350,7 +1423,8 @@ def _prepare_job(job: dict) -> dict:
     n, T = job["n"], job["T"]
     B, lo, hi, p0, fit = _fit(car, cor, topo, n, T, _knots(cor, n, CTRL_CORNER_M))
     prev = job.get("param")
-    if prev is not None and fit["loss_s"] > FIT_LOSS_S:
+    # (a fit that cannot be scored, e.g. kinked, has loss inf: _fit)
+    if prev is not None and not (fit["loss_s"] <= FIT_LOSS_S):
         # WHY keep the last round's controls when the re-fit loses: n IS
         # clip(B p) of that parameterisation (no loss), and a lossy re-fit
         # cost up to 1.6 s per round on Le Mans (fix round 4, run 1), time the
@@ -1362,7 +1436,10 @@ def _prepare_job(job: dict) -> dict:
     sol = SV.solve(obj.car, ln, MODE, clamp=False, **obj.solve_kw)
     bd = _boundaries(ln, sol)
     secs = _sectors(cor, B, ln, sol, bd) if job.get("sectors", True) else []
-    T_fit = T if fit.get("kept_previous") else lap_time(car, cor, topo, obj.n_of(p0))
+    try:
+        T_fit = T if fit.get("kept_previous") else lap_time(car, cor, topo, obj.n_of(p0))
+    except ValueError:                                  # the round must then beat it with a valid line
+        T_fit = math.inf
     return dict(name=job["name"], B=B, lo=lo, hi=hi, p0=p0, fit=fit, sectors=secs, T_fit=T_fit,
                 bounds=[d["s"] for d in bd])
 
@@ -1482,7 +1559,7 @@ def _converge_many(ctx: dict, lines: dict, pool: "_Pool", log) -> dict:
         st[k] = dict(name=k, n=n, T=T, lam=lam, phase="sector", rounds=0, its=0, nfev=0, loose=0.0,
                      why=None, done=False, lines=[(T, n, lam)], round_gains=[], hist=[], skipped={},
                      K=0, k_re=0, last_gain=None, no_sectors=False, sector_rounds=0, full_rounds=0,
-                     param=None)
+                     param=None, reknot=False)
 
     def finish(s, why):
         s["done"], s["why"] = True, why
@@ -1500,7 +1577,7 @@ def _converge_many(ctx: dict, lines: dict, pool: "_Pool", log) -> dict:
         sec_act = [s for s in act if s["phase"] == "sector"]
         full_act = [s for s in act if s["phase"] == "full"]
         preps = pool.map(_job, [("prepare", dict(ctx, n=s["n"], T=s["T"], lam=s["lam"], name=s["name"],
-                                                     param=s["param"]))
+                                                     param=None if s["reknot"] else s["param"]))
                                 for s in sec_act]) if sec_act else []
         items, owners = [], []
         for s, pr in zip(sec_act, preps):
@@ -1515,8 +1592,12 @@ def _converge_many(ctx: dict, lines: dict, pool: "_Pool", log) -> dict:
                                              sector=sec, name=f"{s['name']}:sector{sec['k']}")))
                 owners.append(s["name"])
         for s in full_act:
-            items.append(("full", dict(ctx, n=s["n"], T=s["T"], lam=s["lam"], name=s["name"], cap=ctx["cap_full"],
-                                     param=s["param"])))
+            # a sectored line's full-lap round is the convergence check from
+            # its own controls (no re-fit loss), capped at FULL_CHECK_ITERS; a
+            # line without sectors runs fix round 3's rounds unchanged
+            cap = ctx["cap_full"] if (s["no_sectors"] or ctx.get("cap_given")) else FULL_CHECK_ITERS
+            items.append(("full", dict(ctx, n=s["n"], T=s["T"], lam=s["lam"], name=s["name"], cap=cap,
+                                     param=None if s["no_sectors"] else s["param"])))
             owners.append(s["name"])
         labels = sorted({o for o in owners})
         cost = [len(j["sector"]["free"]) * len(j["sector"]["idx"]) if kind == "sector" else 1e18
@@ -1548,15 +1629,20 @@ def _converge_many(ctx: dict, lines: dict, pool: "_Pool", log) -> dict:
                     pr_ = s["prep"]
                     s["param"] = (pr_["B"], pr_["lo"], pr_["hi"], p_new)
                     s["lines"].append((T_new, n_new, s["lam"]))
-                log(f"[optimal-line] {name}: sector round {s['sector_rounds']}, {len(rs)} sectors, "
+                log(f"[optimal-line] {name}: sector round {s['sector_rounds']}"
+                    f"{' (new knots)' if s['reknot'] else ''}, {len(rs)} sectors, "
                     f"{s['K']} controls: {T_old:.4f} -> {s['T']:.4f} s ({info}; {_time.time() - ctx['t0']:.0f} s)")
                 s["round_gains"].append(round(gain, 6))
                 if budget:
                     finish(s, "budget")
                 elif capped:
                     finish(s, "max_iter")
+                elif gain < tol and not s["reknot"]:
+                    s["reknot"] = True                  # a stall: once more on new knots
                 elif gain < tol:
-                    s["phase"] = "full"
+                    s["phase"], s["reknot"] = "full", False
+                else:
+                    s["reknot"] = False
             else:
                 (_, r), = rs
                 s["full_rounds"] += 1
@@ -1572,8 +1658,10 @@ def _converge_many(ctx: dict, lines: dict, pool: "_Pool", log) -> dict:
                     f"({r['why']}, {r['nfev']} solves; {_time.time() - ctx['t0']:.0f} s)")
                 if r["why"] == "budget":
                     finish(s, "budget")
-                elif r["why"] == "max_iter":
+                elif r["why"] == "max_iter" and (s["no_sectors"] or ctx.get("cap_given")):
                     finish(s, "max_iter")
+                elif r["why"] == "max_iter":
+                    s["phase"] = "sector"                # still descending: back to the sectors
                 elif gain < tol:
                     pen = s["lam"] * _smooth_term(_line_fixed(cor, topo, c, s["n"], M))
                     if pen >= SMOOTH_MAX_S and s["lam"] > 0 and s["k_re"] < 3:
@@ -1657,6 +1745,7 @@ def _sector_splice(ctx: dict, lines: dict, bnd_s: list, log) -> dict | None:
         times[k] = np.bincount(sec, weights=ln["ds"] / np.asarray(sol["v"]), minlength=Kb)
     choice = [min(names, key=lambda k: (times[k][j], names.index(k))) for j in range(Kb)]
     if len(set(choice)) < 2:
+        log(f"[optimal-line] sector splice: every one of {Kb} sectors is fastest on {choice[0]}")
         return None
     L, c = float(cor["length_m"]), _rows_s(cor)
     stacked = np.stack([np.asarray(lines[k], float) for k in names])
