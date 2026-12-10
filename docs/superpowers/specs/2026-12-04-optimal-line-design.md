@@ -341,6 +341,17 @@ R9 User decisions after Task 6's five fix rounds (12/7/2026):
   >= 5 m late / >= 55 deg. V-T3b: an outside bank rising 0 -> 24 deg moves the apex >= 1 m wider
   and is faster; 0 -> 6 deg keeps the apex on the inside edge.
 
+R10 User decision after Task 7 (12/10/2026): Road Atlanta failed V-T5 (T_est 98.31 % of the
+public car best) because the optimal line used Track Edge width no lap in 11 recordings drove.
+The usable bound becomes DRIVEN WIDTH + MARGIN until a survey confirms the edge:
+  `b_side = min(edge_bound_side, reach_side + DRIVEN_MARGIN_M)` where `edge_bound_side` is the
+  §3.3 bound (w + kerb allowance, or driven_side when the edge is unknown), `reach_side` = the
+  largest |lat| on that side reached on track surface by a qualifying lap OR a survey lap (survey
+  laps confirm width; they still do not count as race laps anywhere else), and
+  `DRIVEN_MARGIN_M = 0.5` [Opus]. A row nobody reached on a side: `reach = 0` on that side.
+  New per-side source code 4 = "limited to driven width" where the cap binds; the corridor JSON
+  keeps `b_edge_left/right` (the old bound) for the write-up and the UI.
+
 ## 12. Left to the builder
 Exact smoothing constants within the stated intents, the control-point layout, the gradient
 method, data structures, test fixtures. Any change to a limit in §4 / §10 goes back to the user.
