@@ -162,6 +162,13 @@ def test_compare_rows_for_both_lines(ring):
     rng = c["optimal"]["line_gain_range_s"]
     if len(ring["res"]["converged_lines"]) >= 2:
         assert rng is not None and rng[0] <= rng[1] + 1e-9
+    # R8 D3 flags: lap gain < 0.3 s; corner gain smaller than its own spread
+    assert c["optimal"]["within_uncertainty"] == (c["optimal"]["line_gain_s"] < OF.GAIN_UNCERTAIN_S)
+    if c["optimal"]["within_uncertainty"]:
+        assert any("within the method's uncertainty" in s for s in c["notes"])
+    for row in c["corners"]:
+        if row["spread_s"] is not None:
+            assert row["within_uncertainty"] == (row["gain_s"] < row["spread_s"])
     # no sheet: not grounded
     assert c["public"] is None and c["public_check"] is None
     assert any("no public reference" in s for s in c["notes"]) and c["confidence"] in ("medium", "low")
