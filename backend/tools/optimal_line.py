@@ -209,7 +209,7 @@ def validate_track(slug: str, files: list[Path], survey: dict) -> dict:
 def _store(a):
     from app.ideal_store import default_store
     dirs = [Path(a.sessions)] + ([Path(a.reference)] if a.reference else [])
-    return default_store(dirs)
+    return default_store(dirs, profiles_dir=a.profiles_dir)
 
 
 def _files(a) -> list[Path]:
@@ -230,12 +230,13 @@ def run_files(a) -> int:
         files = [f for f in files if f in {Path(p) for p in recordings_by_slug(a.sessions).get(a.track, [])}]
     bad = 0
     for f in files:
-        if not a.force and OF.load_cached(f, store) is not None:
+        if not a.force and OF.load_cached(f, store, profiles_dir=a.profiles_dir) is not None:
             print(f"{f.name}: cached (fresh), skipped; --force to rerun")
             continue
         t0 = time.time()
         try:
-            r = OF.run_file(f, store, log=print, budget_s=a.budget, workers=a.workers)
+            r = OF.run_file(f, store, log=print, budget_s=a.budget, workers=a.workers,
+                            profiles_dir=a.profiles_dir)
         except OF.FileRefused as e:
             print(f"{f.name}: refused ({e})")
             continue
@@ -256,7 +257,7 @@ def report(a) -> int:
     store = _store(a)
     rows, v_t5 = [], []
     for f in _files(a):
-        c = OF.load_cached(f, store)
+        c = OF.load_cached(f, store, profiles_dir=a.profiles_dir)
         if c is None:
             if a.file:
                 print(f"{f.name}: no fresh cache (run --file first)")
@@ -314,6 +315,12 @@ def main() -> int:
     ap.add_argument("--workers", type=int, help="processes (default all cores but two, <= 14)")
     ap.add_argument("--track", help="catalog slug (e.g. fuji); default: every track with recordings")
     ap.add_argument("--sessions", default=str(REPO / "data" / "sessions"))
+    # PREVIOUSLY the profiles folder was grip_profile.PROFILES_DIR ("/data/grip_profiles",
+    # the container's mount): on the Windows host that is C:\data\grip_profiles, so the
+    # caches landed outside the repo where the backend (GRIP_PROFILES_PATH, default
+    # ./data/grip_profiles) never sees them. Fix: the repo's folder, as ingest_sessions.
+    ap.add_argument("--profiles-dir", type=Path, default=REPO / "data" / "grip_profiles",
+                    help="grip profiles folder (ideal_lap fits, optimal_line caches)")
     ap.add_argument("--reference", default=str(REPO / "data" / "reference_laps"),
                     help="kept laps folder, used once like the topography; \"\" = off")
     a = ap.parse_args()
