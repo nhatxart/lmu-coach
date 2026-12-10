@@ -584,6 +584,9 @@ def compare(car, cor: dict, topo, cached: dict, lap_lat, corners: list, *, lap_t
     extrap_rows = (n_o < -np.asarray(cor["driven_left"], float) - EXTRAP_TOL_M) | \
                   (n_o > np.asarray(cor["driven_right"], float) + EXTRAP_TOL_M)
     edge_share = float(np.mean(edge_rows))
+    # R10: where the optimum sits on a bound limited to the driven width (src 4)
+    lim_rows = ((on_l & (np.asarray(cor["src_left"]) == 4)) | (on_r & (np.asarray(cor["src_right"]) == 4)))
+    lim_share = float(np.mean(lim_rows))
     if edge_share > EDGE_SHARE_MEDIUM:
         notes.append(f"{100 * edge_share:.0f} % of the optimal line sits on track edges that are unknown or "
                      "unstable: a survey lap there would firm it up")
@@ -629,6 +632,7 @@ def compare(car, cor: dict, topo, cached: dict, lap_lat, corners: list, *, lap_t
                     "line_gain_range_s": None if rng is None else [round(rng[0], 4), round(rng[1], 4)],
                     "within_uncertainty": within},
         "corners": out_c, "clipped_share": round(clipped, 4), "edge_limited_share": round(edge_share, 4),
+        "driven_limited_share": round(lim_share, 4),
         "converged": bool(cached.get("converged")),
         "t_est_s": None if t_est is None else round(t_est, 3), "public": pub, "public_check": check,
         "confidence": conf, "notes": notes,

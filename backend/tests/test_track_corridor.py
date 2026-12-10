@@ -25,6 +25,22 @@ def _row_s(lay):
     return tt._row_centres(lay["length_m"], lay["rows"], lay["row_step_m"])
 
 
+def _assert_r10(lay):
+    """Spec R10 on every row and side: b = min(b_edge, reach + 0.5), src 4
+    exactly where the cap binds; reach >= driven (survey laps only add)."""
+    for side in ("left", "right"):
+        b = np.asarray(lay[f"b_{side}"], float)
+        be = np.asarray(lay[f"b_edge_{side}"], float)
+        rc = np.asarray(lay[f"reach_{side}"], float)
+        dv = np.asarray(lay[f"driven_{side}"], float)
+        src = np.asarray(lay[f"src_{side}"])
+        assert np.allclose(b, np.minimum(be, rc + tc.DRIVEN_MARGIN_M), atol=2e-3), side
+        cap = rc + tc.DRIVEN_MARGIN_M < be - 2e-3
+        assert np.all(src[cap] == 4), side
+        assert not np.any(src[~(rc + tc.DRIVEN_MARGIN_M < be + 2e-3)] == 4), side
+        assert np.all(rc >= dv - 1e-9), side
+
+
 @pytest.fixture(scope="module", params=[False, True], ids=["plain", "scoring_hold"])
 def three(request, tmp_path_factory):
     """The three-lap ring; also with scoring_hold (Lap Dist / Path Lateral /
@@ -105,17 +121,19 @@ def test_kerb_allow(three):
     lay = tc.build_layout_corridor(g["samples"], g["qualifying"], g["survey"],
                                    g["length_m"], paint)
     s = _row_s(lay)
-    b = np.asarray(lay["b_right"], float)
+    # the §3.3 edge bound (R10 keeps it as b_edge; b is capped at the driven width)
+    b = np.asarray(lay["b_edge_right"], float)
     src = np.asarray(lay["src_right"])
     on_kerb = (s >= 600) & (s <= 640)
     assert np.allclose(b[on_kerb], TRACK_EDGE_M + tc.KERB_ALLOW_M, atol=0.05)
-    assert np.all(src[on_kerb] == 3)
+    assert np.all(np.isin(src[on_kerb], (3, 4)))
     away = (s < 560) | (s > 690)
     assert np.allclose(b[away & (src >= 2)], TRACK_EDGE_M, atol=0.05)
     # no kerb on the left anywhere
-    bl = np.asarray(lay["b_left"], float)
+    bl = np.asarray(lay["b_edge_left"], float)
     sl = np.asarray(lay["src_left"])
     assert np.allclose(bl[sl >= 2], TRACK_EDGE_M, atol=0.05)
+    _assert_r10(lay)
 
 
 def _mirror_x(src, dst):
@@ -159,9 +177,10 @@ def test_bounds_and_world_periodic(three):
     for s in (3.0, 611.0, L - 0.5):
         assert np.allclose(tc.bounds_at(lay, s), tc.bounds_at(lay, s + L))
         assert np.allclose(tc.world_at(lay, s, 2.0), tc.world_at(lay, s - L, 2.0))
+    # R10: laps reach 1.5 m either side, the edge is 6.0: b = 1.5 + 0.5
     bl, br = tc.bounds_at(lay, 200.0)
-    assert bl == pytest.approx(TRACK_EDGE_M, abs=0.05)
-    assert br == pytest.approx(TRACK_EDGE_M, abs=0.05)
+    assert bl == pytest.approx(1.5 + tc.DRIVEN_MARGIN_M, abs=0.05)
+    assert br == pytest.approx(1.5 + tc.DRIVEN_MARGIN_M, abs=0.05)
 
 
 def _lat9_copy(src, dst, grass: bool):
@@ -235,6 +254,83 @@ def test_driven_side_without_surface_type_stops_at_the_edge(three, tmp_path):
     assert np.all(np.asarray(lay["driven_right"], float)[zone] <= TRACK_EDGE_M + tc.KERB_ALLOW_M + 0.05)
 
 
+def _relat(sm, lo, hi, new_lat):
+    """A copy of one lap's samples driven at new_lat on s lo..hi: lat and the
+    positions moved together along the sample's normal (normal sign +1 on the
+    synthetic ring), so the centre path is unchanged."""
+    sm = {k: (np.asarray(v).copy() if isinstance(v, np.ndarray) else v) for k, v in sm.items()}
+    m = (sm["s"] >= lo) & (sm["s"] <= hi)
+    dl = new_lat - np.asarray(sm["lat"], float)[m]
+    sm["lat"] = np.asarray(sm["lat"], float)
+    sm["lat"][m] = new_lat
+    sm["x"] = np.asarray(sm["x"], float)
+    sm["z"] = np.asarray(sm["z"], float)
+    sm["x"][m] += dl * np.asarray(sm["rx"], float)[m]
+    sm["z"][m] += dl * np.asarray(sm["rz"], float)[m]
+    return sm
+
+
+def _right_lap(g):
+    return int(np.argmax([np.median(sm["lat"]) for sm in g["samples"]]))
+
+
+def test_r10_bound_is_driven_width_plus_margin(plain_group):
+    """R10: a row reached only to 3 m with the edge at 6 m -> b = 3.5, src 4,
+    b_edge keeps 6.0."""
+    g = plain_group
+    k = _right_lap(g)
+    samples = list(g["samples"])
+    samples[k] = _relat(samples[k], 290.0, 350.0, 3.0)
+    lay = tc.build_layout_corridor(samples, g["qualifying"], g["survey"], g["length_m"], None)
+    s = _row_s(lay)
+    zone = (s >= 300) & (s <= 340)
+    assert np.allclose(np.asarray(lay["reach_right"], float)[zone], 3.0, atol=0.05)
+    assert np.allclose(np.asarray(lay["b_right"], float)[zone], 3.5, atol=0.05)
+    assert np.all(np.asarray(lay["src_right"])[zone] == 4)
+    assert np.allclose(np.asarray(lay["b_edge_right"], float)[zone], TRACK_EDGE_M, atol=0.05)
+    _assert_r10(lay)
+
+
+def test_r10_survey_lap_confirms_width(plain_group):
+    """A survey lap reaching 5.8 m: b = min(6.0 (edge, no kerb here), 6.3) =
+    6.0, src 2; the survey lap is not counted as driven (driven_right 0 where
+    it is the only lap on the right)."""
+    g = plain_group
+    k = _right_lap(g)
+    samples = list(g["samples"])
+    samples[k] = _relat(samples[k], 290.0, 350.0, 5.8)
+    survey = [i == k for i in range(len(samples))]
+    lay = tc.build_layout_corridor(samples, g["qualifying"], survey, g["length_m"], None)
+    s = _row_s(lay)
+    zone = (s >= 300) & (s <= 340)
+    assert np.allclose(np.asarray(lay["reach_right"], float)[zone], 5.8, atol=0.05)
+    assert np.allclose(np.asarray(lay["driven_right"], float)[zone], 0.0, atol=0.05)
+    assert np.allclose(np.asarray(lay["b_right"], float)[zone], TRACK_EDGE_M, atol=0.05)
+    assert np.all(np.asarray(lay["src_right"])[zone] == 2)
+    _assert_r10(lay)
+
+
+def test_r10_unknown_edge_not_widened_by_a_survey_lap(plain_group):
+    """Unknown edge (no Track Edge on s 100-140): the bound stays the
+    qualifying driven width (1.5, src 1), as §3.3; a survey lap reaching
+    5.8 m there does not widen it: R10's min(edge_bound, reach + 0.5) with
+    edge_bound = driven_side (the survey lap only confirms a MEASURED edge)."""
+    g = plain_group
+    k = _right_lap(g)
+    base = _edit_te(g, lambda sm: ~((sm["s"] >= 100.0) & (sm["s"] < 140.0)))
+    extra = _relat(base[k], 90.0, 150.0, 5.8)
+    samples = base + [extra]
+    qual = list(g["qualifying"]) + [True]
+    survey = list(g["survey"]) + [True]
+    lay = tc.build_layout_corridor(samples, qual, survey, g["length_m"], None)
+    s = _row_s(lay)
+    zone = (s > 104) & (s < 136)
+    assert np.allclose(np.asarray(lay["reach_right"], float)[zone], 5.8, atol=0.05)
+    assert np.allclose(np.asarray(lay["b_right"], float)[zone], 1.5, atol=0.05)
+    assert np.all(np.asarray(lay["src_right"])[zone] == 1)
+    _assert_r10(lay)
+
+
 def test_kerb_left_side(three):
     """Kerb paint mirrored to the left (negative lat): b_left = w + 0.8 there,
     the right side keeps 6.0."""
@@ -248,15 +344,16 @@ def test_kerb_left_side(three):
                                    g["length_m"], paint)
     s = _row_s(lay)
     on_kerb = (s >= 600) & (s <= 640)
-    bl, sl = np.asarray(lay["b_left"], float), np.asarray(lay["src_left"])
+    bl, sl = np.asarray(lay["b_edge_left"], float), np.asarray(lay["src_left"])
     assert np.allclose(bl[on_kerb], TRACK_EDGE_M + tc.KERB_ALLOW_M, atol=0.05)
-    assert np.all(sl[on_kerb] == 3)
+    assert np.all(np.isin(sl[on_kerb], (3, 4)))
     away = (s < 560) | (s > 690)
     assert np.allclose(bl[away & (sl >= 2)], TRACK_EDGE_M, atol=0.05)
-    br, sr = np.asarray(lay["b_right"], float), np.asarray(lay["src_right"])
+    br, sr = np.asarray(lay["b_edge_right"], float), np.asarray(lay["src_right"])
     assert not np.any(sr == 3)
     # right side: the edge, or lap 1's own kerb run (lat 5.0) where it is wider
     assert np.all(br[sr >= 2] <= TRACK_EDGE_M + 0.05)
+    _assert_r10(lay)
 
 
 def test_unstable_rows_take_smaller_file_median(tmp_path):
@@ -287,7 +384,7 @@ def test_unstable_rows_take_smaller_file_median(tmp_path):
         assert not np.any(u[outer]), side
     assert np.all(unst[inner]) and not np.any(unst[outer])
     # the pooled median there would be 6.5 (half the samples read 7.0)
-    assert np.allclose(np.asarray(lay["b_right"], float)[inner], TRACK_EDGE_M, atol=0.05)
+    assert np.allclose(np.asarray(lay["b_edge_right"], float)[inner], TRACK_EDGE_M, atol=0.05)
 
 
 def test_min_edge_samples_gate(plain_group):
@@ -308,15 +405,16 @@ def test_min_edge_samples_gate(plain_group):
     r = 50                                         # the row of s 100-102
     lay5 = build(5)
     assert lay5["n"][r] >= 15
-    assert lay5["src_left"][r] == 2 and lay5["w_left"][r] == pytest.approx(TRACK_EDGE_M, abs=0.05)
+    # known edge: src 2, or 4 where R10's driven-width cap binds (here: reach 1.5)
+    assert lay5["src_left"][r] in (2, 4) and lay5["w_left"][r] == pytest.approx(TRACK_EDGE_M, abs=0.05)
     lay4 = build(4)
     assert lay4["w_left"][r] is None
     assert lay4["src_left"][r] == 1
     assert lay4["b_left"][r] == pytest.approx(1.5, abs=0.05)
     assert lay4["driven_left"][r] == pytest.approx(1.5, abs=0.05)
     # the right side of that row and the neighbouring rows are unaffected
-    assert lay4["src_right"][r] == 2
-    assert lay4["src_left"][r - 1] == 2 and lay4["src_left"][r + 1] == 2
+    assert lay4["src_right"][r] in (2, 4)
+    assert lay4["src_left"][r - 1] in (2, 4) and lay4["src_left"][r + 1] in (2, 4)
 
 
 def test_unknown_edge_uses_driven_extent(plain_group):
@@ -333,7 +431,8 @@ def test_unknown_edge_uses_driven_extent(plain_group):
         assert all(v is None for v, z in zip(lay[f"w_{side}"], zone) if z), side
         assert np.allclose(np.asarray(lay[f"b_{side}"], float)[zone], 1.5, atol=0.05), side
         # (rows right after the line are left out: the lap blends there)
-        assert np.all(src[((s > 10) & (s < 90)) | ((s > 150) & (s < 500))] == 2), side
+        # known edge: 2, here 4 (R10: the laps reach 1.5, the edge is 6.0)
+        assert np.all(np.isin(src[((s > 10) & (s < 90)) | ((s > 150) & (s < 500))], (2, 4))), side
     assert lay["coverage"]["none"] >= 20 / lay["rows"] - 1e-9
 
 

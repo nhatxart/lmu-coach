@@ -54,6 +54,7 @@ KERB_SEARCH_M = 2.0              # kerb paint up to this far outside the edge
 KERB_INSIDE_M = 0.5              # ... and from this far inside it (one paint cell)
 TRACK_SURFACES = (0, 1, 5, 6)    # dry, wet, kerb, special (R3); 2/3/4 grass/dirt/gravel
 DRIVEN_PCT_NO_SURFACE = 98.0     # R3: files without Surface Type
+DRIVEN_MARGIN_M = 0.5            # R10: usable bound = min(edge bound, reach + this)
 MIN_SIGN_RATIO = 2.0             # spec §3.1: refuse below
 SIGN_MIN_LAT_RANGE_M = 0.5       # a row tells the sign only if its lats differ this much
 SIGN_SPREAD_FLOOR_M = 1e-3
@@ -675,7 +676,9 @@ def build_layout_corridor(samples: list[dict], qualifying: list[bool], survey: l
 
     has_kerb = _kerb_lookup(paint_layout)
     order, starts = _row_slices(row, N)
-    out = {side: {k: np.zeros(N) for k in ("w", "b", "driven")} for side in ("left", "right")}
+    out = {side: {k: np.zeros(N) for k in ("w", "b", "driven", "reach", "b_edge")}
+           for side in ("left", "right")}
+    reach_ok = driven | rep([bool(v) for v in survey]).astype(bool)
     for side in out:
         out[side]["w"][:] = np.nan
         out[side]["src"] = np.zeros(N, dtype=int)
@@ -696,39 +699,65 @@ def build_layout_corridor(samples: list[dict], qualifying: list[bool], survey: l
                     # pit merges, run-off changes: trust the narrowest reading
                     w = min(meds)
                     o["unstable"][r] = True
-            # driven_side (R3): qualifying, non-survey samples with that
-            # side's two wheels on track; files without Surface Type: p98
-            d = sel[driven[sel]]
-            dv = 0.0
-            ds = d[has_surf[d] & sok[d]]
-            if len(ds):
-                dv = float(np.max(np.abs(lat[ds])))
             kerb = has_kerb(float(centres[r]), w, sgn) if math.isfinite(w) else False
-            dn = d[~has_surf[d]]
-            if len(dn):
-                p = float(np.percentile(np.abs(lat[dn]), DRIVEN_PCT_NO_SURFACE))
-                # PREVIOUSLY the p98 of files without Surface Type counted in
-                # full. Road Atlanta 12/9/2026: three hypercar laps of 10/2-10/4
-                # (no Surface Type) ran 25-32 m left of the centre at s 860-1010
-                # (Track Edge ~7 m, positions agree: really off the track); one
-                # lap's samples make the row's p98, b_left became 32 m and the
-                # optimal line cut the corner through it (V-T5 failed, 2 s).
-                # Fix: without Surface Type nothing tells grass from asphalt,
-                # so where the game's Track Edge is measured such samples
-                # reach at most that edge (+ the kerb allowance where painted);
-                # beyond it only laps WITH Surface Type widen the corridor.
-                if math.isfinite(w):
-                    p = min(p, w + (KERB_ALLOW_M if kerb else 0.0))
-                dv = max(dv, p)
+
+            def extent(d):
+                """Largest |lat| of samples d with that side's two wheels on
+                track; files without Surface Type: p98, capped at the edge."""
+                dv = 0.0
+                ds = d[has_surf[d] & sok[d]]
+                if len(ds):
+                    dv = float(np.max(np.abs(lat[ds])))
+                dn = d[~has_surf[d]]
+                if len(dn):
+                    p = float(np.percentile(np.abs(lat[dn]), DRIVEN_PCT_NO_SURFACE))
+                    # PREVIOUSLY the p98 of files without Surface Type counted in
+                    # full. Road Atlanta 12/9/2026: three hypercar laps of 10/2-10/4
+                    # (no Surface Type) ran 25-32 m left of the centre at s 860-1010
+                    # (Track Edge ~7 m, positions agree: really off the track); one
+                    # lap's samples make the row's p98, b_left became 32 m and the
+                    # optimal line cut the corner through it (V-T5 failed, 2 s).
+                    # Fix: without Surface Type nothing tells grass from asphalt,
+                    # so where the game's Track Edge is measured such samples
+                    # reach at most that edge (+ the kerb allowance where painted);
+                    # beyond it only laps WITH Surface Type widen the corridor.
+                    if math.isfinite(w):
+                        p = min(p, w + (KERB_ALLOW_M if kerb else 0.0))
+                    dv = max(dv, p)
+                return dv
+
+            # driven_side (R3): qualifying, non-survey samples
+            dv = extent(sel[driven[sel]])
+            # reach_side (R10): qualifying OR survey samples (a survey lap
+            # confirms width; it is still not a race lap anywhere else)
+            reach = extent(sel[reach_ok[sel]])
             o["driven"][r] = dv
+            o["reach"][r] = reach
             if math.isfinite(w):
                 o["w"][r] = w
-                o["b"][r] = max(w + (KERB_ALLOW_M if kerb else 0.0), dv)
-                o["src"][r] = 3 if kerb else 2
+                edge_b = max(w + (KERB_ALLOW_M if kerb else 0.0), dv)
+                src = 3 if kerb else 2
             else:
-                o["b"][r] = dv
-                o["src"][r] = 1 if dv > 0 else 0
+                edge_b = dv
+                src = 1 if dv > 0 else 0
+            o["b_edge"][r] = edge_b
+            # R10 (user, 12/10/2026): the usable bound is the driven width +
+            # DRIVEN_MARGIN_M until a lap confirms the edge. WHY: Road Atlanta
+            # failed V-T5 (T_est 98.3 % of the public car best) with the line
+            # using Track Edge width no lap of 11 recordings drove (apex radii
+            # +60 %). Unknown edge: edge_b is already the qualifying driven
+            # width and reach >= it, so the cap never binds there (a survey
+            # lap does not widen an unknown edge: the old §3.3 bound stays the
+            # limit, as the R10 formula says).
+            cap = reach + DRIVEN_MARGIN_M
+            if cap < edge_b - 1e-9:
+                o["b"][r] = cap
+                o["src"][r] = 4
+            else:
+                o["b"][r] = edge_b
+                o["src"][r] = src
 
+    # src 4 (limited to driven width) still has a measured edge
     kl, kr = out["left"]["src"] >= 2, out["right"]["src"] >= 2
     rnd = lambda a: [round(float(v), 3) for v in a]                # noqa: E731
     rnd_n = lambda a: [None if not math.isfinite(v) else round(float(v), 3) for v in a]  # noqa: E731
@@ -750,6 +779,10 @@ def build_layout_corridor(samples: list[dict], qualifying: list[bool], survey: l
         "src_right": [int(v) for v in out["right"]["src"]],
         "driven_left": rnd(out["left"]["driven"]),
         "driven_right": rnd(out["right"]["driven"]),
+        "b_edge_left": rnd(out["left"]["b_edge"]),
+        "b_edge_right": rnd(out["right"]["b_edge"]),
+        "reach_left": rnd(out["left"]["reach"]),
+        "reach_right": rnd(out["right"]["reach"]),
         "unstable": [bool(a or b) for a, b in zip(out["left"]["unstable"],
                                                   out["right"]["unstable"])],
         "unstable_left": [bool(v) for v in out["left"]["unstable"]],

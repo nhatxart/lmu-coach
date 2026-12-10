@@ -286,7 +286,7 @@ def report(a) -> int:
               f"T_opt {o['time_model_s']:.3f}  gain {o['line_gain_s']:.3f} s "
               f"[{'-' if rg is None else '%.3f..%.3f' % tuple(rg)}]{' (within uncertainty)' if o['within_uncertainty'] else ''}  "
               f"T_est {r['t_est_s']:.3f}  {ref}\n  converged {c['converged']}  edge-limited "
-              f"{100 * r['edge_limited_share']:.1f} %  clipped {100 * r['clipped_share']:.1f} %  confidence "
+              f"{100 * r['edge_limited_share']:.1f} %  driven-width-limited {100 * r['driven_limited_share']:.1f} %  clipped {100 * r['clipped_share']:.1f} %  confidence "
               f"{r['confidence']}  V-T1 {'ok' if c['v_t1']['ok'] else 'FAILED'}  run {c['elapsed_s']:.0f} s")
         top = sorted(r["corners"], key=lambda x: -x["gain_s"])[:3]
         print("  largest corner gains: " + ", ".join(
