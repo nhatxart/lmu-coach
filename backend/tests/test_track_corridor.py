@@ -216,6 +216,25 @@ def test_driven_side_control_on_track(three, tmp_path):
     assert np.asarray(lay_on["src_right"])[zone].tolist() == [2] * int(zone.sum())
 
 
+def test_driven_side_without_surface_type_stops_at_the_edge(three, tmp_path):
+    """The lat-9 excursion of a file WITHOUT Surface Type (the 10/2026
+    hypercar files): nothing tells grass from asphalt, so it reaches at most
+    the measured Track Edge (Road Atlanta 12/9/2026: 32 m wide at T5)."""
+    path, _ = three
+    p = _lat9_copy(path, tmp_path / "nosurf.duckdb", grass=False)
+    con = duckdb.connect(str(p))
+    try:
+        con.execute('DROP TABLE "Surface Type"')
+        con.execute("DELETE FROM channelsList WHERE channelName = 'Surface Type'")
+    finally:
+        con.close()
+    lay = _layout(p)
+    s = _row_s(lay)
+    zone = (s >= 302) & (s <= 338)
+    assert np.all(np.asarray(lay["b_right"], float)[zone] <= TRACK_EDGE_M + tc.KERB_ALLOW_M + 0.05)
+    assert np.all(np.asarray(lay["driven_right"], float)[zone] <= TRACK_EDGE_M + tc.KERB_ALLOW_M + 0.05)
+
+
 def test_kerb_left_side(three):
     """Kerb paint mirrored to the left (negative lat): b_left = w + 0.8 there,
     the right side keeps 6.0."""

@@ -43,6 +43,10 @@ from . import optimal_line as OL
 from . import track_corridor as tcor
 from . import track_topography as tt
 
+# WHY its own version: the driven lines (start B, R4, V-T1's lap times) are
+# built here; a change of them makes the cache stale without touching the
+# optimiser's OPTIMAL_LINE_VERSION. 2 (12/9/2026): close_line keeps the lap's shape.
+FILE_VERSION = 2
 PUBLIC_MARGIN = 0.995              # = ideal_lap.PUBLIC_MARGIN (spec R7)
 CLIPPED_SHARE_MAX = 0.02           # R3: above this the comparison is low confidence
 GAIN_UNCERTAIN_S = 0.3             # R8 D3: a lap gain below this is within the method's uncertainty
@@ -53,7 +57,11 @@ EXTRAP_TOL_M = 0.25                # outside the driven lats by more than this: 
 EDGE_SHARE_MEDIUM = 0.10           # more of the line on unknown / unstable edges: confidence <= medium
 TURN_IN_FRAC = 0.3                 # §6: turn-in / exit where |kappa_h| > 30 % of the window's peak
 CONF = ("high", "medium", "low")
-WRAP_BLEND_M = 40.0                # close_line: = line_validate.WRAP_EXCLUDE_M
+WRAP_BLEND_M = 40.0                # close_line: the shortest blend (= line_validate.WRAP_EXCLUDE_M)
+CLOSE_KAPPA_MAX = 2e-4             # close_line: added curvature at most (0.1 g at 250 km/h)
+SMOOTHERSTEP_D2_MAX = 5.7735       # max |S''| of 6t^5 - 15t^4 + 10t^3
+CLOSE_GAP_M = 4.0                  # close_line: rows this close to the line are refilled (Hermite)
+CLOSE_FIT_M = 8.0                  # close_line: the end / start values from straight fits over this
 CLIP_SIGMA_M = 6.0                 # driven_line: the clip's correction spread over this (Gaussian sigma)
 CLIP_ITERS = 200
 
@@ -131,7 +139,8 @@ def load_cached(path, store, layouts=None, profiles_dir=None) -> dict | None:
     except (OSError, ValueError):
         return None
     try:
-        if (data.get("version") != OL.OPTIMAL_LINE_VERSION or data.get("fingerprint") != info.get("fingerprint")
+        if (data.get("version") != OL.OPTIMAL_LINE_VERSION or data.get("file_version") != FILE_VERSION
+                or data.get("fingerprint") != info.get("fingerprint")
                 or data.get("file_stamp") != _file_stamp(path)):
             return None
     except OSError:
@@ -164,24 +173,61 @@ def lap_lines(path, laps: list, cor: dict) -> dict:
     return out
 
 
-def close_line(cor: dict, n, blend_m: float = WRAP_BLEND_M) -> np.ndarray:
-    """A lap's n made periodic: the rows within blend_m either side of the
-    start/finish replaced by a straight ramp from n(L - blend_m) to n(blend_m).
+def _smootherstep(t):
+    t = np.clip(t, 0.0, 1.0)
+    return t * t * t * (t * (6.0 * t - 15.0) + 10.0)
+
+
+def close_line(cor: dict, n, blend_m: float = WRAP_BLEND_M) -> tuple[np.ndarray, float]:
+    """A lap's n made periodic, (closed n, blend length used).
+    The step J = n(start) - n(end) across the start/finish line is shared out:
+    + J/2 x S(.) on the last b metres, - J/2 x S(.) on the first b metres,
+    S a smootherstep (zero slope and curvature at both ends), so the closed
+    line is continuous and keeps the lap's own shape everywhere. The added
+    curvature is at most J/2 x 5.77 / b^2; b = blend_m, longer for a large
+    step so that it stays below CLOSE_KAPPA_MAX, at most L / 4.
     WHY: a lap's lat at its end is not its lat at its start (the car is not
     on the same line twice), so the closed line has a step at s = 0 that the
     car never drove: on the synthetic ring a 1.5 m step in one 2 m row turns
-    44 deg there, and lap_time refuses the line (check_kinks). The ramp
-    invents a little curvature over 2 x blend_m instead (line_validate leaves
-    the same 40 m out of V-G for this reason); a known, small bias of T_d."""
+    44 deg there, and lap_time refuses the line (check_kinks).
+    PREVIOUSLY (12/8) the rows within 40 m either side were replaced by a
+    straight ramp in n from n(L - 40) to n(40). Road Atlanta 12/9: the lap
+    swings 3.5 m in those 80 m (a real S out of the last corner, step only
+    0.18 m); the ramp cut it and kinked at both ends (0.013 1/m), the model
+    car slowed to 123 km/h at the line and T_d gained ~2 s that the driver
+    never lost: the line gain came out 9.2 s on an 82 s lap. Fix: keep the
+    lap's shape, smooth out only the step."""
     L = float(cor["length_m"])
     c = OL._rows_s(cor)
     n = np.asarray(n, float).copy()
-    a = float(np.interp(L - blend_m, c, n, period=L))
-    b = float(np.interp(blend_m, c, n, period=L))
     d = np.where(c > L / 2, c - L, c)                       # signed distance from the line
-    m = np.abs(d) < blend_m
-    n[m] = a + (b - a) * (d[m] + blend_m) / (2 * blend_m)
-    return n
+    # the values at the line from straight fits over CLOSE_FIT_M either side,
+    # leaving out the CLOSE_GAP_M at the line. WHY not the last row: the
+    # corridor's last row is a sliver at s ~ L (Road Atlanta 1.2 m, the
+    # synthetic ring 0.01 m) whose n is the start's, not the end's.
+    e = CLOSE_GAP_M
+    fb = (d <= -e) & (d >= -e - CLOSE_FIT_M)
+    fa = (d >= e) & (d <= e + CLOSE_FIT_M)
+    if fb.sum() < 2 or fa.sum() < 2:
+        return n, 0.0
+    pb, pa = np.polyfit(d[fb], n[fb], 1), np.polyfit(d[fa], n[fa], 1)
+    J = float(np.polyval(pa, 0.0) - np.polyval(pb, 0.0))
+    b = max(blend_m, math.sqrt(abs(J) * SMOOTHERSTEP_D2_MAX / (2.0 * CLOSE_KAPPA_MAX)))
+    b = min(b, max(blend_m, L / 4.0))
+    before, after = (d < 0) & (d > -b), (d >= 0) & (d < b)
+    n[before] += 0.5 * J * _smootherstep((d[before] + b) / b)
+    n[after] -= 0.5 * J * _smootherstep((b - d[after]) / b)
+    # the rows within e of the line: a cubic Hermite between the corrected
+    # line at -e and +e (values and slopes of the straight fits there)
+    corr = lambda x: 0.5 * J * (_smootherstep((x + b) / b) if x < 0 else -_smootherstep((b - x) / b))  # noqa: E731
+    y0, y1 = float(np.polyval(pb, -e)) + corr(-e), float(np.polyval(pa, e)) + corr(e)
+    m0, m1 = float(pb[0]), float(pa[0])
+    near = np.abs(d) < e
+    t = (d[near] + e) / (2 * e)
+    h = 2 * e
+    n[near] = ((2 * t ** 3 - 3 * t ** 2 + 1) * y0 + (t ** 3 - 2 * t ** 2 + t) * h * m0
+               + (-2 * t ** 3 + 3 * t ** 2) * y1 + (t ** 3 - t ** 2) * h * m1)
+    return n, b
 
 
 def driven_line(cor: dict, n) -> tuple[np.ndarray, float]:
@@ -201,7 +247,7 @@ def driven_line(cor: dict, n) -> tuple[np.ndarray, float]:
     because real lines cross the corridor centre at up to 0.65 m per m and the
     envelope bent lines that were INSIDE the bounds. Fix: only the rows the
     plain clip moves are corrected."""
-    nc = close_line(cor, n)
+    nc = close_line(cor, n)[0]
     share = OL.clip_to_bounds(cor, n)[1]
     sig = CLIP_SIGMA_M / float(cor["row_step_m"])
     for _ in range(CLIP_ITERS):
@@ -363,7 +409,7 @@ def run_file(path, store, log=print, *, layouts=None, profiles_dir=None, budget_
     except Exception:
         entry = {}
     out = {
-        "version": OL.OPTIMAL_LINE_VERSION, "file": path.name, "file_stamp": _file_stamp(path),
+        "version": OL.OPTIMAL_LINE_VERSION, "file_version": FILE_VERSION, "file": path.name, "file_stamp": _file_stamp(path),
         "fingerprint": info.get("fingerprint"), "fit_confidence": info.get("confidence"),
         "track": track, "slug": entry.get("track_slug") or (cor_id or {}).get("slug"),
         "layout_len_m": lap_len, "corridor": cor_id, "topography": topo_id,

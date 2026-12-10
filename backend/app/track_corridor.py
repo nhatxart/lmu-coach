@@ -703,12 +703,25 @@ def build_layout_corridor(samples: list[dict], qualifying: list[bool], survey: l
             ds = d[has_surf[d] & sok[d]]
             if len(ds):
                 dv = float(np.max(np.abs(lat[ds])))
+            kerb = has_kerb(float(centres[r]), w, sgn) if math.isfinite(w) else False
             dn = d[~has_surf[d]]
             if len(dn):
-                dv = max(dv, float(np.percentile(np.abs(lat[dn]), DRIVEN_PCT_NO_SURFACE)))
+                p = float(np.percentile(np.abs(lat[dn]), DRIVEN_PCT_NO_SURFACE))
+                # PREVIOUSLY the p98 of files without Surface Type counted in
+                # full. Road Atlanta 12/9/2026: three hypercar laps of 10/2-10/4
+                # (no Surface Type) ran 25-32 m left of the centre at s 860-1010
+                # (Track Edge ~7 m, positions agree: really off the track); one
+                # lap's samples make the row's p98, b_left became 32 m and the
+                # optimal line cut the corner through it (V-T5 failed, 2 s).
+                # Fix: without Surface Type nothing tells grass from asphalt,
+                # so where the game's Track Edge is measured such samples
+                # reach at most that edge (+ the kerb allowance where painted);
+                # beyond it only laps WITH Surface Type widen the corridor.
+                if math.isfinite(w):
+                    p = min(p, w + (KERB_ALLOW_M if kerb else 0.0))
+                dv = max(dv, p)
             o["driven"][r] = dv
             if math.isfinite(w):
-                kerb = has_kerb(float(centres[r]), w, sgn)
                 o["w"][r] = w
                 o["b"][r] = max(w + (KERB_ALLOW_M if kerb else 0.0), dv)
                 o["src"][r] = 3 if kerb else 2

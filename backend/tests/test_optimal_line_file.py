@@ -219,6 +219,44 @@ def test_driven_line_at_a_bound_step_is_drivable():
     assert share2 == 0.0 and np.allclose(nd2[m], n2[m], atol=1e-9)
 
 
+def test_close_line_keeps_the_laps_shape():
+    """close_line smooths out only the step across the start/finish: a lap
+    with a real S just before the line (3.5 m in 40 m, as Road Atlanta's last
+    corner) keeps it; the correction adds at most CLOSE_KAPPA_MAX of n''
+    (12/9/2026: the 12/8 straight ramp cut the S and kinked, 2 s of T_d)."""
+    from app import line_geometry as LG
+    th = np.linspace(0.0, 2 * np.pi, 4000, endpoint=False)
+    cor = LG.corridor_from_centreline(300 * np.cos(th), 300 * np.sin(th), 8.0, 8.0)
+    c, L = OL._rows_s(cor), float(cor["length_m"])
+    d = np.where(c > L / 2, c - L, c)
+    for J in (0.2, 5.0):
+        # the S: -0.25 -> -3.75 m before the line, back again at d = 400 m
+        # (n periodic apart from the step), plus a slow drift J over the lap:
+        # a step of J at the line only
+        n = -2.0 - 1.75 * np.tanh((d + 30.0) / 8.0) + 1.75 * np.tanh((d - 400.0) / 8.0) + 1.75
+        n = n - J * c / L
+        nc, b = OF.close_line(cor, n)
+        assert b >= OF.WRAP_BLEND_M and (J < 1 or b > OF.WRAP_BLEND_M)
+        corr = nc - n
+        far = np.abs(d) >= b
+        assert np.allclose(corr[far], 0.0)                         # untouched away from the line
+        # continuous across the line: the step is gone
+        assert abs(nc[0] - nc[-1]) < 0.05 + abs(n[1] - n[0]) + abs(n[-1] - n[-2])
+        # the correction's own n'' stays below the limit
+        h = float(cor["row_step_m"])
+        d2 = np.abs(np.diff(corr, 2)) / h ** 2
+        # the step itself and the Hermite refill sit within CLOSE_GAP_M of the line
+        inner = np.abs(d[1:-1]) > OF.CLOSE_GAP_M + 2 * h
+        assert np.max(d2[inner]) <= 1.1 * OF.CLOSE_KAPPA_MAX
+        # the S is kept: the swing over the 40 m before the line is as driven
+        # up to the shared-out step (a straight ramp from n(-40) to n(+40)
+        # halved it)
+        m = (d > -40) & (d < -2)
+        assert np.ptp(nc[m]) == pytest.approx(np.ptp(n[m]), abs=0.05 + 0.5 * J)
+        assert np.ptp(nc[m]) > 0.8 * np.ptp(n[m])
+        OL.check_kinks(cor, nc)
+
+
 def _sheet(tmp_path, ref_s):
     p = tmp_path / "public_laptimes.json"
     p.write_text(json.dumps({"sheet_updated": "test", "layouts": {"Synthetic": {
