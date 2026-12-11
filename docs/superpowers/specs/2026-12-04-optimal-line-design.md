@@ -367,6 +367,26 @@ at 160-200 km/h: the fitted grip is extrapolated on lines nobody drove. Rule [Op
   gain / T_est / V-T5 before and after. The cap is not a tolerance: V-T5 and every other limit
   are unchanged.
 
+R12 User decision after R11 (12/10/2026): LIMIT HOW FAST THE LINE MAY TIGHTEN, AT WHAT THE CAR HAS
+SHOWN. After R11 Road Atlanta still fails V-T5 (99.34 %): the point mass spreads each turn
+evenly (tightest radius 30-50 % larger than any lap: 110 vs 72-86 m at T6-7) because it has no
+yaw dynamics. Rule [Opus details]:
+- Envelope `ya_env(v)` = the p99.5 of |Yaw Accel| (rad/s^2, the recorded channel; `lap_raw`
+  `yawacc`) per 10 km/h bin over the fit group's qualifying laps, built like R11's envelope
+  (survey laps and collision samples excluded, sparse bins merged, ends held, no invented rise).
+- On a line, the yaw acceleration the path asks for at speed v is approximated by
+  `v^2 |dkappa_h/dsigma|` (the `kappa dv/dt` term is left out and stated as an approximation);
+  `dkappa_h/dsigma` is taken over the same time scale as the recorded channel's smoothing
+  (~0.2 s x v), so driven lines are not penalised for noise.
+- In the solver this is one more speed limit per point: `v <= v_yaw` with
+  `v_yaw^2 |dkappa/dsigma| = ya_env(v_yaw)` (bisection, like `corner_limit`), binding code
+  `yaw`. Applied to the optimal line AND the driven line T_d (fair comparison); the ideal lap is
+  unchanged.
+- Gate before real runs: on every qualifying driven lap of the three files the yaw limit binds
+  on <= 2 % of the rows (otherwise the kappa' scale is wrong: fix it, don't raise the
+  percentile). Report per file the share where it binds on the optimum, and gain / T_est /
+  V-T5 before and after.
+
 ## 12. Left to the builder
 Exact smoothing constants within the stated intents, the control-point layout, the gradient
 method, data structures, test fixtures. Any change to a limit in §4 / §10 goes back to the user.
