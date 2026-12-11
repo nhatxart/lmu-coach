@@ -151,6 +151,25 @@ def test_grip_cap_in_run_file_and_compare(ring, tmp_path):
     assert c0["cap_binding_share"] is None and any("not capped" in s for s in c0["notes"])
 
 
+def test_yaw_limit_in_run_file_and_compare(ring, tmp_path):
+    """Spec R12: with a tight yaw-acceleration envelope every lap's T_d is
+    slower than without (the driven lines use the limit too), the cache keeps
+    the envelope and the binding share, compare reports it for both lines."""
+    ya = {"v_kmh": [50.0, 150.0], "g": [0.3, 0.3]}
+    r = OF.run_file(ring["path"], ring["store"], log=lambda *a: None, layouts=ring["layouts"],
+                    profiles_dir=tmp_path, yaw_env=ya, **RUN_KW)
+    assert r["yaw_envelope"] == ya and r["grip_envelope"] is None
+    assert r["yaw_binding_share"] is not None
+    slower = [k for k, T in r["laps"].items() if T > ring["res"]["laps"][k] + 1e-3]
+    assert slower, (r["laps"], ring["res"]["laps"])
+    assert r["v_t1"]["ok"]
+    n1, lt = _lap_line(ring, 1)
+    c = OF.compare(ring["store"].car, ring["cor"], ring["topo"], r, n1, [], lap_time_s=lt[1],
+                   public_key=PUBLIC_KEY, sheet={})
+    assert c["driven"]["time_model_s"] == pytest.approx(r["laps"]["1"], abs=1e-3)
+    assert set(c["yaw_binding_share"]) == {"optimal", "driven"}
+
+
 def _lap_line(ring, lap):
     laps, qual = OF.file_laps(ring["path"])
     lines = OF.lap_lines(ring["path"], qual, ring["cor"])

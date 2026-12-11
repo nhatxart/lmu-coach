@@ -24,7 +24,13 @@ GZ_MIN, GZ_MAX = -0.9, 1.5
 VC_BISECT = 12                              # 0.5 m/s / 2^12: vc exact to ~1e-4 m/s
 GX_STEP = 0.025                             # the demand grids' step (g)
 DEMAND_BISECT = 4                           # 0.025 g / 2^4 = 0.0016 g
-BINDING = ("front", "rear", "brake", "traction", "power", "measured")
+BINDING = ("front", "rear", "brake", "traction", "power", "measured", "yaw")
+# Optimal line spec R12 (12/10/2026): the path's yaw acceleration v^2 |d kappa_h / d sigma|
+# (the kappa dv/dt term left out: an approximation) may not exceed the car's
+# shown envelope ya_env(v). kappa' is the difference over +-h, h = YAW_WIN_S / 2 * v
+# (the recorded Yaw Accel is smoothed over 0.2 s), at least one grid step.
+YAW_WIN_S = 0.2
+YAW_BISECT = 30
 SAT_MIN_RUN = 10                            # samples (0.2 s at 50 Hz): shorter saturated runs are dropped
 CONFLICT_MARGIN = 1.0                       # m/s, §14 R7
 
@@ -296,7 +302,61 @@ def _check_r5(car, mode, ks, kv, sc, gy0, gz0, none, allok):
         _r5_error(sub[good])
 
 
-def corner_limit(car, ln: dict, mode: str = "balanced", scan: bool = False) -> tuple[np.ndarray, np.ndarray]:
+def _interp_idx(a: np.ndarray, x: np.ndarray, periodic: bool) -> tuple:
+    """(value, i0, i1, w) of a linear interpolation of a at fractional index x
+    (periodic: wraps; else clipped to the ends)."""
+    n = len(a)
+    if periodic:
+        x = np.mod(x, n)
+        i0 = np.floor(x).astype(int) % n
+        i1 = (i0 + 1) % n
+    else:
+        x = np.clip(x, 0.0, n - 1.0)
+        i0 = np.minimum(np.floor(x).astype(int), n - 2)
+        i1 = i0 + 1
+    w = x - np.floor(x) if periodic else x - i0
+    return a[i0] * (1.0 - w) + a[i1] * w, i0, i1, w
+
+
+def kappa_rate(ln: dict, v, idx=None, periodic: bool = True) -> np.ndarray:
+    """Signed d kappa_h / d sigma at grid points idx (default all) for speeds v:
+    (kappa_h(s + h) - kappa_h(s - h)) / 2h, h = max(ds, YAW_WIN_S / 2 * v) (R12)."""
+    kh = np.asarray(ln["kappa_h"], float)
+    ds = float(ln["ds"])
+    i = np.arange(len(kh)) if idx is None else np.asarray(idx)
+    h = np.maximum(ds, 0.5 * YAW_WIN_S * np.asarray(v, float))
+    kp = _interp_idx(kh, i + h / ds, periodic)[0]
+    km = _interp_idx(kh, i - h / ds, periodic)[0]
+    return (kp - km) / (2.0 * h)
+
+
+def yaw_limit(car, ln: dict, v_hi: np.ndarray, periodic: bool = True) -> tuple[np.ndarray, np.ndarray]:
+    """(v_yaw, active) per grid point (R12): the highest v <= v_hi with
+    v^2 |kappa'(v)| <= ya_env(v), bisected like corner_limit (the feasible end);
+    `active` where it is below v_hi. A point infeasible already at VG[0] gets VG[0]."""
+    n = len(v_hi)
+    idx = np.arange(n)
+
+    def F(v):
+        return v * v * np.abs(kappa_rate(ln, v, idx, periodic)) - car.yaw_cap(v)
+
+    act = F(v_hi) > 0.0
+    if not act.any():
+        return v_hi.copy(), act
+    lo, hi = np.full(n, VG[0]), v_hi.copy()
+    none = act & (F(lo) > 0.0)
+    for _ in range(YAW_BISECT):
+        mid = 0.5 * (lo + hi)
+        good = F(mid) <= 0.0
+        lo = np.where(act & good, mid, lo)
+        hi = np.where(act & ~good, mid, hi)
+    out = np.where(act, lo, v_hi)
+    out = np.where(none, VG[0], out)
+    return out, act
+
+
+def corner_limit(car, ln: dict, mode: str = "balanced", scan: bool = False,
+                 periodic: bool = True) -> tuple[np.ndarray, np.ndarray]:
     """(vc, axle) per grid point: the highest v at which SOME tyre demand is
     feasible, and which axle limits there (0 front, 1 rear, -1 none).
     PREVIOUSLY (spike): vc was the last 0.5 m/s grid speed that was feasible,
@@ -357,6 +417,13 @@ def corner_limit(car, ln: dict, mode: str = "balanced", scan: bool = False) -> t
         best = np.where(take, room, best)
         axle = np.where(take, np.where(mf <= mr, 0, 1), axle)
     axle = np.where(allok, -1, axle)
+    # R12: one more speed limit, the car's shown yaw acceleration (a
+    # grip_envelope.CappedCar with a yaw envelope only; a fitted CarModel has
+    # none, so the ideal lap is unchanged). axle 2 = `yaw`.
+    if getattr(car, "has_yaw_cap", False) and ln.get("kappa_h") is not None:
+        vy, act = yaw_limit(car, ln, vc, periodic)
+        vc = np.where(act, vy, vc)
+        axle = np.where(act, 2, axle)
     return vc, axle
 
 
@@ -454,14 +521,15 @@ def solve(car, ln: dict, mode: str = "balanced", refine: bool = True, clamp: boo
     n = len(ks)
     fast = fast and refine
     if refine:
-        vc, axle = corner_limit(car, ln, mode, scan=not fast)
+        vc, axle = corner_limit(car, ln, mode, scan=not fast, periodic=ends is None)
     else:
         ok = _any_feasible(car, mode, VG[None, :], ks[:, None], kv[:, None], _cap_scale(ln)[:, None],
                            None if gy0 is None else gy0[:, None], None if gz0 is None else gz0[:, None])
         first_bad = np.argmax(~ok, axis=1)
         vc = np.where(ok.all(1), VG[-1], VG[np.maximum(first_bad - 1, 0)])
         axle = np.where(ok.all(1), -1, 0)
-    code = np.where(axle == 0, 0, np.where(axle == 1, 1, 4)).astype(int)
+    code = np.where(axle == 0, 0, np.where(axle == 1, 1, np.where(axle == 2, 6, 4))).astype(int)
+    yaw_root = axle == 2                         # R12: vc is the yaw limit here
     tab = (tables or demand_tables)(car, ln, mode, vc) if fast else None   # on the MODEL's corner limit
     if clamp and mode == "balanced" and ln.get("v_clamp") is not None:
         # The measurement replaces the model where there is one: at a point the
@@ -550,7 +618,7 @@ def solve(car, ln: dict, mode: str = "balanced", refine: bool = True, clamp: boo
     gx = (np.roll(vs, -1) ** 2 - vs ** 2) / (2 * G * ds)
     gxt = gx + gr + car.drag(vs)
     return dict(v=vs, vc=vc, binding=np.array(BINDING, dtype=object)[code], gxt=gxt,
-                time=float(np.sum(ds / vs)))
+                time=float(np.sum(ds / vs)), yaw_root=yaw_root)
 
 
 def envelope(v_model: np.ndarray, v_ref: np.ndarray, ds: float) -> dict:

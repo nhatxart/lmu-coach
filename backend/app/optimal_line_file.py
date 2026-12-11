@@ -48,7 +48,8 @@ from . import track_topography as tt
 # built here; a change of them makes the cache stale without touching the
 # optimiser's OPTIMAL_LINE_VERSION. 2 (12/9/2026): close_line keeps the lap's shape.
 # 3 (12/10/2026): R11 envelope without contact spikes. 4: the cap is lateral only.
-FILE_VERSION = 4
+# 5: R12 yaw envelope in the cache.
+FILE_VERSION = 5
 PUBLIC_MARGIN = 0.995              # = ideal_lap.PUBLIC_MARGIN (spec R7)
 CLIPPED_SHARE_MAX = 0.02           # R3: above this the comparison is low confidence
 CAP_BIND_FRAC = 0.95               # R11 report: a point uses >= this share of the capped lateral capacity
@@ -155,7 +156,7 @@ def load_cached(path, store, layouts=None, profiles_dir=None) -> dict | None:
     # R11: the group's laps changed -> another envelope -> stale (a store
     # without group reductions, as the tests' fake, is not checked)
     if getattr(store, "group_reductions", None) is not None:
-        if file_envelope(store, path) != data.get("grip_envelope"):
+        if file_envelopes(store, path) != (data.get("grip_envelope"), data.get("yaw_envelope")):
             return None
     return data
 
@@ -332,16 +333,29 @@ def _lst(a, nd=6) -> list:
     return [round(float(v), nd) for v in np.asarray(a, float)]
 
 
-def file_envelope(store, path) -> dict | None:
-    """Spec R11: the lateral envelope of `path`'s fit group (the reductions
-    ideal_store fits the car from), or None when the store cannot give them."""
+def file_envelopes(store, path) -> tuple:
+    """(lateral envelope R11, yaw-acceleration envelope R12) of `path`'s fit
+    group (the reductions ideal_store fits the car from); (None, None) when
+    the store cannot give them."""
     fn = getattr(store, "group_reductions", None)
     if fn is None:
-        return None
+        return None, None
     try:
-        return GE.lateral_envelope(fn(path))
+        reds = fn(path)
     except Exception:
-        return None
+        return None, None
+    return GE.lateral_envelope(reds), GE.yaw_envelope(reds)
+
+
+def file_envelope(store, path) -> dict | None:
+    return file_envelopes(store, path)[0]
+
+
+def yaw_binding_share(car, cor: dict, topo, n) -> float:
+    """R12: share of the solved line's grid points whose binding is `yaw`."""
+    if not getattr(car, "has_yaw_cap", False):
+        return 0.0
+    return float(np.mean(_solved(car, cor, topo, n)["binding"] == "yaw"))
 
 
 def cap_binding_share(car, cor: dict, topo, n) -> float:
@@ -363,7 +377,8 @@ def cap_binding_share(car, cor: dict, topo, n) -> float:
 
 def run_file(path, store, log=print, *, layouts=None, profiles_dir=None, budget_s: float | None = None,
              workers: int | None = None, max_iter: int | None = None, round_min_gain_s: float | None = None,
-             apex_probes: bool = True, source: str = "sessions", envelope: dict | None = None) -> dict:
+             apex_probes: bool = True, source: str = "sessions", envelope: dict | None = None,
+             yaw_env: dict | None = None) -> dict:
     """The optimal line of one recording (spec R2, R4), written to the cache
     and returned as the cache dict:
     {version, file, file_stamp, fingerprint, track, slug, layout_len_m,
@@ -383,11 +398,17 @@ def run_file(path, store, log=print, *, layouts=None, profiles_dir=None, budget_
         raise FileRefused(f"no car fit: {why}")
     # R11: grip capped at what the car has shown, for the optimal line AND
     # every driven line (T_d, V-T1, R4 starts)
-    env = envelope if envelope is not None else file_envelope(store, path)
-    if env is not None:
-        car = GE.CappedCar(car, env)
-    else:
+    # R12: and the speed limited where the line tightens faster than the car's
+    # shown yaw acceleration (same wrapper, the same for every line)
+    g_env, g_ya = (None, None) if (envelope is not None and yaw_env is not None) else file_envelopes(store, path)
+    env = envelope if envelope is not None else g_env
+    ya = yaw_env if yaw_env is not None else g_ya
+    if env is not None or ya is not None:
+        car = GE.CappedCar(car, env, ya)
+    if env is None:
         log(f"[optimal-line] {path.name}: no lateral envelope (R11): grip NOT capped")
+    if ya is None:
+        log(f"[optimal-line] {path.name}: no yaw-acceleration envelope (R12): no yaw limit")
     laps, qual = file_laps(path)
     if not qual:
         raise FileRefused("no qualifying lap")
@@ -447,6 +468,7 @@ def run_file(path, store, log=print, *, layouts=None, profiles_dir=None, budget_
         log(f"[optimal-line] V-T1 unchecked on laps {sorted(bad)}: {bad}")
     rng = [min(conv_t.values()), max(conv_t.values())] if conv_t else None
     cap_share = cap_binding_share(car, cor_a, topo_a, n_opt) if env is not None else None
+    yaw_share = yaw_binding_share(car, cor_a, topo_a, n_opt) if ya is not None else None
     ident = identify_car(dict(qual[0].meta), qual[0].car_name)
     try:
         from .session_index import file_entry
@@ -472,6 +494,7 @@ def run_file(path, store, log=print, *, layouts=None, profiles_dir=None, budget_
         "v_t1": {"ok": not viol and not bad, "violations": {str(k): v for k, v in viol.items()},
                  "unchecked": sorted(int(k) for k in bad)},
         "grip_envelope": env, "cap_binding_share": None if cap_share is None else round(cap_share, 4),
+        "yaw_envelope": ya, "yaw_binding_share": None if yaw_share is None else round(yaw_share, 4),
         "budget_s": budget, "elapsed_s": round(_time.time() - t0, 1),
         "built": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
@@ -514,7 +537,7 @@ def _solved(car, cor, topo, n) -> dict:
     sol = SV.solve(car, ln, OL.MODE, clamp=False, tables=OL._ChunkedTables(car, fast=False))
     v = np.asarray(sol["v"], float)
     dt = 2.0 * float(ln["ds"]) / (v + np.roll(v, -1))       # segment i -> i + 1
-    return {"ln": ln, "v": v, "dt": dt, "time": float(sol["time"])}
+    return {"ln": ln, "v": v, "dt": dt, "time": float(sol["time"]), "binding": np.asarray(sol["binding"])}
 
 
 def _cyc(a, a0, L):
@@ -591,11 +614,13 @@ def compare(car, cor: dict, topo, cached: dict, lap_lat, corners: list, *, lap_t
     notes = []
     conf = "high" if fit_confidence is None else _cap("high", fit_confidence)
     # R11: the same capped car as the cached run, for both lines
-    env = cached.get("grip_envelope")
-    if env and not isinstance(car, GE.CappedCar):
-        car = GE.CappedCar(car, env)
+    env, ya = cached.get("grip_envelope"), cached.get("yaw_envelope")
+    if (env or ya) and not isinstance(car, GE.CappedCar):
+        car = GE.CappedCar(car, env, ya)
     if not env:
         notes.append("grip not capped at the car's shown lateral envelope (no envelope)")
+    if not ya:
+        notes.append("no yaw-acceleration limit (no envelope)")
     n_d, clipped = driven_line(cor, lap_lat)
     n_o = OL.clip_to_bounds(cor, cached["n"])[0]
     you = _solved(car, cor, topo, n_d)
@@ -688,6 +713,9 @@ def compare(car, cor: dict, topo, cached: dict, lap_lat, corners: list, *, lap_t
         "cap_binding_share": None if not env else {
             "optimal": round(cap_binding_share(car, cor, topo, n_o), 4),
             "driven": round(cap_binding_share(car, cor, topo, n_d), 4)},
+        "yaw_binding_share": None if not ya else {
+            "optimal": round(float(np.mean(opt["binding"] == "yaw")), 4),
+            "driven": round(float(np.mean(you["binding"] == "yaw")), 4)},
         "converged": bool(cached.get("converged")),
         "t_est_s": None if t_est is None else round(t_est, 3), "public": pub, "public_check": check,
         "confidence": conf, "notes": notes,

@@ -41,34 +41,62 @@ ENV_CONTACT_PAD_S = 0.5
 STATE_HZ = 50.0                    # = ideal_state.GRID_HZ
 
 
-def lateral_envelope(reductions: list, bin_kmh: float = ENV_BIN_KMH, pct: float = ENV_PCT,
-                     min_samples: int = ENV_MIN_SAMPLES) -> dict | None:
-    """{v_kmh [], g [], n [], lo_kmh [], hi_kmh [], raw_g [], pct, laps, samples}
-    from the qualifying laps of `reductions` (ideal_state.FileReduction), or
-    None when there is not one bin of min_samples."""
+def _samples(reductions: list, key: str) -> tuple:
+    """(v km/h, |key|, laps, contact samples dropped) over the qualifying laps of
+    the reductions; collision samples (|G lat| > ENV_CONTACT_G, +-pad) out."""
     vs, gs, laps, contact = [], [], 0, 0
     pad = int(round(ENV_CONTACT_PAD_S * STATE_HZ))
     for r in reductions or []:
         for st in getattr(r, "laps", []) or []:
+            val = getattr(st, key, None)
+            if val is None:
+                continue
             v = np.asarray(st.v, float) * 3.6
-            g = np.abs(np.asarray(st.gy, float))
-            m = np.isfinite(v) & np.isfinite(g) & (v >= ENV_MIN_KMH)
-            hit = np.flatnonzero(np.nan_to_num(g) > ENV_CONTACT_G)
+            gl = np.abs(np.asarray(st.gy, float))
+            a = np.abs(np.asarray(val, float))
+            m = np.isfinite(v) & np.isfinite(a) & (v >= ENV_MIN_KMH)
+            hit = np.flatnonzero(np.nan_to_num(gl) > ENV_CONTACT_G)
             if len(hit):
-                bad = np.zeros(len(g), bool)
+                bad = np.zeros(len(gl), bool)
                 for i in hit:
                     bad[max(0, i - pad):i + pad + 1] = True
                 contact += int(np.count_nonzero(bad & m))
                 m &= ~bad
             if m.any():
                 vs.append(v[m])
-                gs.append(g[m])
+                gs.append(a[m])
                 laps += 1
     if not vs:
+        return None, None, 0, contact
+    return np.concatenate(vs), np.concatenate(gs), laps, contact
+
+
+def lateral_envelope(reductions: list, bin_kmh: float = ENV_BIN_KMH, pct: float = ENV_PCT,
+                     min_samples: int = ENV_MIN_SAMPLES) -> dict | None:
+    """{v_kmh [], g [], n [], lo_kmh [], hi_kmh [], raw_g [], pct, laps, samples}
+    from the qualifying laps of `reductions` (ideal_state.FileReduction), or
+    None when there is not one bin of min_samples."""
+    v, g, laps, contact = _samples(reductions, "gy")
+    if v is None:
         return None
-    env = envelope_from_samples(np.concatenate(vs), np.concatenate(gs), bin_kmh, pct, min_samples, laps=laps)
+    env = envelope_from_samples(v, g, bin_kmh, pct, min_samples, laps=laps)
     if env is not None:
         env["contact_samples_dropped"] = contact
+    return env
+
+
+def yaw_envelope(reductions: list, bin_kmh: float = ENV_BIN_KMH, pct: float = ENV_PCT,
+                 min_samples: int = ENV_MIN_SAMPLES) -> dict | None:
+    """Spec R12: the same envelope of |Yaw Accel| (rad/s^2, the reductions'
+    yawacc, smoothed 0.2 s): `g` holds rad/s^2 here. None when the channel is
+    missing or all zero (a file without it)."""
+    v, a, laps, contact = _samples(reductions, "yawacc")
+    if v is None or not np.any(a > 0):
+        return None
+    env = envelope_from_samples(v, a, bin_kmh, pct, min_samples, laps=laps)
+    if env is not None:
+        env["contact_samples_dropped"] = contact
+        env["unit"] = "rad/s^2"
     return env
 
 
@@ -127,18 +155,33 @@ class CappedCar:
     """A car whose axles' lateral capacity is min(A_j, env(v)); everything else
     is the wrapped car's. Picklable (worker processes)."""
 
-    def __init__(self, car, env: dict):
-        self.__dict__["_car"] = car
-        self.__dict__["env"] = env
-        self.__dict__["_ev"] = np.asarray(env["v_kmh"], float) / 3.6
-        self.__dict__["_eg"] = np.asarray(env["g"], float)
+    _OWN = ("_car", "env", "_ev", "_eg", "ya_env", "_yv", "_yg", "has_yaw_cap")
+
+    def __init__(self, car, env: dict | None, ya_env: dict | None = None):
+        d = self.__dict__
+        d["_car"] = car
+        d["env"] = env
+        d["_ev"] = None if env is None else np.asarray(env["v_kmh"], float) / 3.6
+        d["_eg"] = None if env is None else np.asarray(env["g"], float)
+        # R12: the yaw acceleration envelope (rad/s^2), read by
+        # ideal_solver.corner_limit through has_yaw_cap / yaw_cap
+        d["ya_env"] = ya_env
+        d["_yv"] = None if ya_env is None else np.asarray(ya_env["v_kmh"], float) / 3.6
+        d["_yg"] = None if ya_env is None else np.asarray(ya_env["g"], float)
+        d["has_yaw_cap"] = ya_env is not None
 
     def __getattr__(self, k):
         # WHY the guard: during unpickling __dict__ is empty and a plain
         # getattr(self._car, k) would recurse forever
-        if k.startswith("__") or k in ("_car", "env", "_ev", "_eg"):
+        if k.startswith("__") or k in self._OWN:
             raise AttributeError(k)
         return getattr(self.__dict__["_car"], k)
+
+    def yaw_cap(self, v) -> np.ndarray:
+        """ya_env(v) in rad/s^2 (inf without a yaw envelope)."""
+        if self._yv is None:
+            return np.full(np.shape(v), np.inf)
+        return np.interp(v, self._yv, self._yg)
 
     def __getstate__(self):
         return dict(self.__dict__)
@@ -149,7 +192,9 @@ class CappedCar:
     def lat_cap(self, v) -> np.ndarray:
         """The lateral limit env(v) in g; ideal_solver._lat_ok applies it as
         |gy| <= min(A_f, A_r, env(v)) (lateral only: the longitudinal room
-        sqrt(A_j^2 - gy^2) stays the tyres' own)."""
+        sqrt(A_j^2 - gy^2) stays the tyres' own). inf without an envelope."""
+        if self._ev is None:
+            return np.full(np.shape(v), np.inf)
         return np.interp(v, self._ev, self._eg)
 
     def lateral_capacity(self, v, gx, gy, gz):
@@ -159,7 +204,7 @@ class CappedCar:
         return np.minimum(Af, e), np.minimum(Ar, e)
 
     def scaled(self, level: float) -> "CappedCar":
-        return CappedCar(self._car.scaled(level), self.env)
+        return CappedCar(self._car.scaled(level), self.env, self.ya_env)
 
 
 def uncapped(car):

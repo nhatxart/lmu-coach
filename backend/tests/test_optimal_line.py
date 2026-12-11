@@ -338,7 +338,7 @@ def test_result_shape(narrow_run):
         assert k in res, k
     assert res["start"] == "B" or res["start"] in res["starts"]
     assert len(res["n"]) == cor["rows"]
-    assert OL.OPTIMAL_LINE_VERSION == 2              # 2: spec R11 grip cap (12/10/2026)
+    assert OL.OPTIMAL_LINE_VERSION == 3              # 2: R11 grip cap, 3: R12 yaw limit (12/10/2026)
 
 
 # ── fix round 4: sectors, windows, kinks, pool fallback ─────────────────────
@@ -553,6 +553,98 @@ def test_capped_gradient_matches_differences():
         e[j] = 1e-3
         fd = (obj.value(p + e)[0] - obj.value(p - e)[0]) / 2e-3
         assert g[j] == pytest.approx(fd, rel=0.15, abs=1e-3), (j, g[j], fd)
+
+
+# ── spec R12: the yaw-acceleration speed limit ────────────────────────────────
+
+def _yaw_test_line(ramp_m: float) -> dict:
+    """A flat closed line of 2000 m, ds 1 m: straight, then curvature 1/50
+    from s 500 to 1000 (reached over `ramp_m` with a raised cosine; 0 =
+    abrupt), straight again."""
+    from app.line_geometry import GY_SIGN
+    s = np.arange(2000.0)
+    k = np.zeros_like(s)
+    for a, b, up in ((500.0, 1000.0, True),):
+        if ramp_m <= 0:
+            k[(s >= a) & (s < b)] = 1 / 50
+        else:
+            w_in = np.clip((s - a) / ramp_m, 0, 1)
+            w_out = np.clip((b - s) / ramp_m, 0, 1)
+            k = (1 / 50) * np.minimum(0.5 - 0.5 * np.cos(np.pi * w_in), 0.5 - 0.5 * np.cos(np.pi * w_out))
+    z = np.zeros_like(s)
+    return dict(ks=GY_SIGN * k, kv=z, grade=z, gy0=z, gz0=z, ds=1.0, kappa_h=k, lap_dist=s)
+
+
+YAW_ENV = {"v_kmh": [50.0, 200.0], "g": [1.0, 1.0]}     # 1 rad/s^2 at every speed
+
+
+def test_yaw_limit_abrupt_vs_smooth():
+    """R12: an abrupt curvature change gets a yaw-limited speed (binding
+    `yaw`, slower than without the limit); a 150 m raised-cosine entry
+    (|kappa'| <= 2.1e-4 1/m^2, v^2 kappa' ~ 0.2 rad/s^2 at 30 m/s) does not."""
+    from app import grip_envelope as GE
+    from app import ideal_solver as SV
+    car = true_car()
+    yc = GE.CappedCar(car, None, YAW_ENV)
+    ab = _yaw_test_line(0.0)
+    s0, s1 = SV.solve(car, ab, OL.MODE, clamp=False), SV.solve(yc, ab, OL.MODE, clamp=False)
+    assert "yaw" in set(s1["binding"]) and s1["yaw_root"].any()
+    assert s1["time"] > s0["time"] + 0.1
+    i = int(np.argmin(s1["v"]))
+    assert 450 <= i <= 1050                              # at the curvature step
+    sm = _yaw_test_line(150.0)
+    t0, t1 = SV.solve(car, sm, OL.MODE, clamp=False), SV.solve(yc, sm, OL.MODE, clamp=False)
+    # (its corner limits may be yaw-limited far above the speeds driven, e.g.
+    # at the start of the ramp where the grip limit is 115 m/s: never binding)
+    # (the demand tables' nodes are spaced up to vc, which moved there:
+    # quadrature-level differences only)
+    assert "yaw" not in set(t1["binding"])
+    assert t1["time"] == pytest.approx(t0["time"], abs=1e-5)
+    assert np.allclose(t1["v"], t0["v"], atol=1e-4)
+    # the fast view and the chunked tables carry the limit
+    s2 = SV.solve(OL._FastCar(yc), ab, OL.MODE, clamp=False, tables=OL._ChunkedTables(yc))
+    assert np.allclose(s2["v"], s1["v"], atol=1e-6) and list(s2["binding"]) == list(s1["binding"])
+
+
+def _yaw_rect_car():
+    """true_car with a yaw envelope at 70 % of what the rectangle's minimum-
+    curvature line asks for at its solved speeds: the limit binds there."""
+    from app import grip_envelope as GE
+    from app import ideal_solver as SV
+    cor, _ = _rect(long=250.0, short=100.0)
+    cor = OL._arrays(cor)
+    car = true_car()
+    n = OL.min_curvature(cor)
+    ln = LG.line_from_offsets(cor, None, n)
+    sol = SV.solve(car, ln, OL.MODE, clamp=False)
+    ya = float(np.max(sol["v"] ** 2 * np.abs(SV.kappa_rate(ln, sol["v"]))))
+    env = {"v_kmh": [50.0, 250.0], "g": [0.7 * ya, 0.7 * ya]}
+    return cor, car, GE.CappedCar(car, None, env), n
+
+
+def test_yaw_limited_gradient_matches_differences():
+    """R12 in the adjoint: a yaw-limited root's speed depends on kappa_h of
+    its neighbours (kappa' over +-h); the objective's gradient matches central
+    differences where the limit binds (as the R11 / window tests)."""
+    from app import ideal_solver as SV
+    cor, _, yc, n = _yaw_rect_car()
+    B = OL._basis(cor, OL._knots(cor, n))
+    obj = OL._Objective(yc, cor, None, B, 400, 0.0, lambda *a: None)
+    p = np.asarray(OL.lsq_linear(B, n).x)
+    f, g = obj(p)
+    sol = obj.value(p)[3]
+    assert sol["yaw_root"].any(), "the yaw limit must bind on this line"
+    for j in np.argsort(-np.abs(g))[:3]:
+        e = np.zeros_like(p)
+        e[j] = 1e-3
+        fd = (obj.value(p + e)[0] - obj.value(p - e)[0]) / 2e-3
+        assert g[j] == pytest.approx(fd, rel=0.15, abs=1e-3), (j, g[j], fd)
+
+
+def test_yaw_limit_in_lap_time():
+    """lap_time (T_d of a driven line and the optimum alike) uses the limit."""
+    cor, car, yc, n = _yaw_rect_car()
+    assert OL.lap_time(yc, cor, None, n) > OL.lap_time(car, cor, None, n) + 1e-3
 
 
 def test_chunked_tables_without_load():

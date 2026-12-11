@@ -83,7 +83,8 @@ from .track_corridor import centre_at, world_at
 from .track_topography import _row_centres, cross_slope, lookup_height
 
 # 2 (12/10/2026, spec R11): grip capped at the car's shown lateral envelope
-OPTIMAL_LINE_VERSION = 2
+# 3 (12/10/2026, spec R12): the yaw-acceleration speed limit
+OPTIMAL_LINE_VERSION = 3
 MODE = "balanced"
 
 # control-point layout (design §5.3 [Opus]: ~8 m in corners, up to ~30 m on straights)
@@ -466,10 +467,14 @@ def _adjoint(car, ln: dict, sol: dict, debug: bool = False, ab=None, open_ends: 
     # minus the secant times dvc/dtheta; for a point exactly at its limit the
     # two terms sum to the along-limit derivative, which is finite.
     capped = vc >= SV.VG[-1] - 1e-9
-    near = ((vc - v) < NEAR_V) & ~capped
+    # R12: points whose corner limit is the yaw limit are not at a grip edge
+    # (their drive / brake demands are smooth there); their root's sensitivity
+    # goes to kappa_h of the neighbouring points below
+    yaw = np.asarray(sol.get("yaw_root", np.zeros(n, bool)), bool)
+    near = ((vc - v) < NEAR_V) & ~capped & ~yaw
     dvc_gy = np.zeros(n)
     dvc_gz = np.zeros(n)
-    r = np.flatnonzero(near | ((np.abs(vc - v) < TIE_V) & ~capped))
+    r = np.flatnonzero((near | ((np.abs(vc - v) < TIE_V) & ~capped)) & ~yaw)
     if len(r):
         m = len(r)
         K4 = lambda a: np.tile(a[r], 4)                      # noqa: E731
@@ -584,12 +589,48 @@ def _adjoint(car, ln: dict, sol: dict, debug: bool = False, ab=None, open_ends: 
     np.add.at(g_gz, ip, lb * b_gz)
     np.add.at(g_gr, ip, lb * b_gr)
     g_ds = float(np.sum(1.0 / v) + np.sum(lf * f_ds) + np.sum(lb * b_ds))
+    g_kh = _yaw_root_gradient(car, ln, vc, lam * w[0], yaw, periodic=not open_ends)
     v2g = v * v / G
     if debug:
         return dict(locals())
     return dict(ks=g_gy * v2g, gy0=g_gy, kv=np.where(unclipped, g_gz * v2g, 0.0),
-                gz0=np.where(unclipped, g_gz, 0.0), grade=g_gr, ds=g_ds,
+                gz0=np.where(unclipped, g_gz, 0.0), grade=g_gr, ds=g_ds, kappa_h=g_kh,
                 loose_share=loose, roots=int(np.sum(w[0] > 0.5)))
+
+
+def _yaw_root_gradient(car, ln: dict, vc: np.ndarray, lw: np.ndarray, yaw: np.ndarray,
+                       periodic: bool = True) -> np.ndarray:
+    """dT/d kappa_h per grid point through the yaw-limited roots (R12):
+    F(v, kappa) = v^2 |kappa'(v)| - ya_env(v) = 0 at v = vc_i, kappa' the
+    difference of kappa_h at i +- h(v) / ds (linear interpolation), so
+    dv/d kappa_j = -(v^2 sign(kappa') d kappa'/d kappa_j) / (dF/dv), dF/dv by a
+    central difference. `lw` = lam * the root weight per point."""
+    n = len(vc)
+    g = np.zeros(n)
+    q = np.flatnonzero(yaw & (np.abs(lw) > 0))
+    if not len(q):
+        return g
+    ds = float(ln["ds"])
+    v = vc[q]
+    eps = 1e-4
+
+    def F(vv):
+        return vv * vv * np.abs(SV.kappa_rate(ln, vv, q, periodic)) - car.yaw_cap(vv)
+
+    dFdv = (F(v + eps) - F(v - eps)) / (2 * eps)
+    kp = SV.kappa_rate(ln, v, q, periodic)
+    h = np.maximum(ds, 0.5 * SV.YAW_WIN_S * v)
+    kh = np.asarray(ln["kappa_h"], float)
+    _, a0, a1, wa = SV._interp_idx(kh, q + h / ds, periodic)
+    _, b0, b1, wb = SV._interp_idx(kh, q - h / ds, periodic)
+    ok = dFdv > 1e-12
+    coef = np.where(ok, -(v * v * np.sign(kp)) / (2.0 * h * np.where(ok, dFdv, 1.0)), 0.0) * lw[q]
+    # d kappa' / d kappa_j: +(1 - wa) at a0, +wa at a1, -(1 - wb) at b0, -wb at b1, / 2h
+    np.add.at(g, a0, coef * (1.0 - wa))
+    np.add.at(g, a1, coef * wa)
+    np.add.at(g, b0, -coef * (1.0 - wb))
+    np.add.at(g, b1, -coef * wb)
+    return g
 
 
 # ── Control points (periodic cubic B-spline) ─────────────────────────────────
@@ -950,6 +991,8 @@ class _Objective:
         step = float(self.cor["row_step_m"])
         grow = np.clip((np.asarray(ln["lap_dist"]) / step).astype(int), 0, N - 1)   # grid point -> row
         keys = ("ks", "kv", "gy0", "gz0", "grade")
+        if np.any(adj.get("kappa_h", 0.0)):                 # R12 yaw-limited roots
+            keys = keys + ("kappa_h",)
         grad = np.zeros(K)
 
         def group(gi):
@@ -1421,6 +1464,7 @@ class _WindowObjective(_Objective):
         grow = np.clip((np.asarray(ln["lap_dist"]) / step).astype(int), 0, N - 1)
         ds = ln["ds"]
         grad = np.zeros(K)
+        keys = self.KEYS + (("kappa_h",) if np.any(adj.get("kappa_h", 0.0)) else ())   # R12
         for g, own in zip(self.groups, self.owner):
             dn = np.zeros(N)
             for j in g:
@@ -1430,7 +1474,7 @@ class _WindowObjective(_Objective):
             lp = self.geometry(n + FD_N_M * dn)
             lm = self.geometry(n - FD_N_M * dn)
             per = np.zeros(self.cnt)
-            for k in self.KEYS:
+            for k in keys:
                 per += adj[k] * (lp[k] - lm[k])
             if self.lam:
                 kp, km = lp["kappa_h"], lm["kappa_h"]

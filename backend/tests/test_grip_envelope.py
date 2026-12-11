@@ -74,6 +74,36 @@ def test_no_invented_rise():
     assert sm[0] == pytest.approx(raw[0]) and sm[-1] == pytest.approx(raw[-1])
 
 
+def _red_yaw(v_kmh, g, ya):
+    st = SimpleNamespace(v=np.asarray(v_kmh, float) / 3.6, gy=np.asarray(g, float), yawacc=np.asarray(ya, float))
+    return SimpleNamespace(laps=[st])
+
+
+def test_yaw_envelope_like_the_lateral_one():
+    """R12: |Yaw Accel| p99.5 per bin, collision samples (by |G lat|) out,
+    a file without the channel (all zero) gives none."""
+    rng = np.random.default_rng(4)
+    v = rng.uniform(100, 120, 6000)
+    g = rng.uniform(0, 1.5, 6000)
+    ya = rng.uniform(-2.0, 2.0, 6000)
+    g[3000:3003], ya[3000:3003] = 9.0, 40.0             # a collision: huge yaw accel too
+    env = GE.yaw_envelope([_red_yaw(v, g, ya)])
+    assert env["unit"] == "rad/s^2" and max(env["g"]) < 2.0
+    assert env["contact_samples_dropped"] == 2 * 25 + 3
+    assert GE.yaw_envelope([_red_yaw(v, g, np.zeros_like(ya))]) is None
+
+
+def test_capped_car_yaw_cap():
+    car = true_car()
+    cc = GE.CappedCar(car, None, {"v_kmh": [50.0, 150.0], "g": [3.0, 1.0]})
+    assert cc.has_yaw_cap and cc.yaw_cap(100 / 3.6) == pytest.approx(2.0)
+    assert np.all(np.isinf(cc.lat_cap(np.array([20.0, 40.0]))))      # no lateral envelope: no lateral cap
+    back = pickle.loads(pickle.dumps(cc))
+    assert back.has_yaw_cap and back.yaw_cap(100 / 3.6) == pytest.approx(2.0)
+    assert not GE.CappedCar(car, {"v_kmh": [50.0], "g": [2.0]}).has_yaw_cap
+    assert not getattr(car, "has_yaw_cap", False)        # a fitted car: no limit, the ideal lap unchanged
+
+
 def test_capped_car_min_and_pickle():
     car = true_car()
     env = {"v_kmh": [50.0, 150.0], "g": [2.5, 1.2]}
