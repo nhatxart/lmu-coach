@@ -1040,7 +1040,10 @@ def build_corridor(files: list[Path], slug: str, display_name: str, survey: dict
     topography, for kerb paint) defaults to data/track_reference/<slug>.
     topography.json when present. None when no layout could be built.
     `reach_filter(file name) -> bool` (None: every file): only laps of those
-    files define reach_side (R10 experiments; the saved corridors use None)."""
+    files define reach_side. This is the hook for the PENDING class- / model-
+    scoped reach option (Road Atlanta V-T5, 12/10/2026: LMGT3-only reach
+    passed by 0.13 %); it is OFF (None) in every saved corridor and in
+    BUILD_TRACK_REFERENCE until the user decides (a change of spec R10)."""
     if topography is None:
         p = topography_path(slug)
         if p.exists():

@@ -301,6 +301,61 @@ def test_close_line_keeps_the_laps_shape():
         OL.check_kinks(cor, nc)
 
 
+def test_driven_line_edit_is_measured(ring):
+    """Review fix round 1: driven_line reports what it changed. A lap inside
+    the bounds is not pushed (push 0, dT_edit 0); an excursion past a bound is
+    pushed back with the smallest smooth correction: rows far from it keep
+    their n, and dT_edit is the time the push adds against the closure-only
+    line. The cache has the per-lap edits; compare reports the lap's."""
+    from app import line_geometry as LG
+    r = ring["res"]
+    assert set(r["laps_edit"]) == set(r["laps"])
+    for e in r["laps_edit"].values():
+        assert {"close_step_m", "close_blend_m", "push_max_m", "push_inside_max_m", "dT_edit_s"} <= set(e)
+    n1, lt = _lap_line(ring, 1)
+    c = OF.compare(ring["store"].car, ring["cor"], ring["topo"], r, n1, [], lap_time_s=lt[1],
+                   public_key=PUBLIC_KEY, sheet={})
+    assert c["edit"]["push_max_m"] == pytest.approx(r["laps_edit"]["1"]["push_max_m"], abs=1e-3)
+    # an excursion 1.5 m past the right bound over 60 m of a circle
+    th = np.linspace(0.0, 2 * np.pi, 4000, endpoint=False)
+    cor = LG.corridor_from_centreline(300 * np.cos(th), 300 * np.sin(th), 6.0, 6.0)
+    cs = OL._rows_s(cor)
+    n = 2.0 + 5.5 * np.exp(-0.5 * ((cs - 600.0) / 20.0) ** 2)        # peaks at 7.5 m, bound 6
+    e = OF.driven_line_edit(cor, n)
+    lo, hi = OL._row_bounds(cor)
+    assert np.all(e["n"] <= hi + 1e-9) and e["push_max_m"] == pytest.approx(1.5, abs=0.05)
+    # the push stays local (it decays over ~PUSH_LEN_M with a small fourth-
+    # order ring: 2 mm at 200 m)
+    far = np.abs(cs - 600.0) > 300.0
+    assert np.allclose(e["n"][far], e["closed"][far], atol=1e-3)
+    assert e["push_inside_max_m"] < e["push_max_m"]
+    car = ring["store"].car
+    dT = OF.edit_dT_s(car, cor, None, e)
+    assert dT is not None and abs(dT) < 0.5
+    inside = OF.driven_line_edit(cor, np.full(cor["rows"], 1.0))
+    assert inside["push_max_m"] == 0.0 and OF.edit_dT_s(car, cor, None, inside) == 0.0
+
+
+def test_survey_entries_are_part_of_the_cache_identity(ring, tmp_path):
+    """Review fix round 1: listing (or unlisting) a lap of the file as a survey
+    lap makes the cache stale; the run leaves that lap out."""
+    kw = dict(layouts=ring["layouts"], profiles_dir=ring["prof"])
+    name = ring["path"].name
+    assert OF.load_cached(ring["path"], ring["store"], survey={}, **kw) is not None
+    assert OF.load_cached(ring["path"], ring["store"], survey={name: {2}}, **kw) is None
+    assert OF.load_cached(ring["path"], ring["store"], survey={"other.duckdb": {2}}, **kw) is not None
+    r = OF.run_file(ring["path"], ring["store"], log=lambda *a: None, layouts=ring["layouts"],
+                    profiles_dir=tmp_path, survey={name: {2}}, **RUN_KW)
+    assert "2" not in r["laps"] and r["survey"] == OF.survey_token(ring["path"], {name: {2}}) != ""
+    kw2 = dict(layouts=ring["layouts"], profiles_dir=tmp_path)
+    assert OF.load_cached(ring["path"], ring["store"], survey={name: {2}}, **kw2) is not None
+    assert OF.load_cached(ring["path"], ring["store"], survey={}, **kw2) is None
+    # every lap a survey lap: no qualifying lap
+    with pytest.raises(OF.FileRefused):
+        OF.run_file(ring["path"], ring["store"], log=lambda *a: None, layouts=ring["layouts"],
+                    profiles_dir=tmp_path, survey={name: None}, **RUN_KW)
+
+
 def _sheet(tmp_path, ref_s):
     p = tmp_path / "public_laptimes.json"
     p.write_text(json.dumps({"sheet_updated": "test", "layouts": {"Synthetic": {

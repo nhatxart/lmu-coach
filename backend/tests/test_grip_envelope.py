@@ -93,6 +93,24 @@ def test_yaw_envelope_like_the_lateral_one():
     assert GE.yaw_envelope([_red_yaw(v, g, np.zeros_like(ya))]) is None
 
 
+def test_yaw_envelope_drops_impacts_on_every_axis():
+    """Review fix round 1: a longitudinal impact (|G long| 6 g, no lateral g)
+    spikes the yaw acceleration: left out of the yaw envelope; the lateral
+    envelope (|G lat| itself) is unaffected by it."""
+    rng = np.random.default_rng(5)
+    v = rng.uniform(100, 120, 6000)
+    gy = rng.uniform(0, 1.5, 6000)
+    gx = rng.uniform(-1.0, 1.0, 6000)
+    ya = rng.uniform(-2.0, 2.0, 6000)
+    gx[3000:3003], ya[3000:3003] = 6.0, 30.0
+    st = SimpleNamespace(v=v / 3.6, gy=gy, gx=gx, gz=np.zeros_like(v), yawacc=ya)
+    red = SimpleNamespace(laps=[st])
+    env = GE.yaw_envelope([red])
+    assert max(env["g"]) < 2.0 and env["contact_samples_dropped"] == 2 * 25 + 3
+    lat = GE.lateral_envelope([red])
+    assert lat["contact_samples_dropped"] == 0
+
+
 def test_capped_car_yaw_cap():
     car = true_car()
     cc = GE.CappedCar(car, None, {"v_kmh": [50.0, 150.0], "g": [3.0, 1.0]})

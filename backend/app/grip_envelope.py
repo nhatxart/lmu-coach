@@ -41,9 +41,10 @@ ENV_CONTACT_PAD_S = 0.5
 STATE_HZ = 50.0                    # = ideal_state.GRID_HZ
 
 
-def _samples(reductions: list, key: str) -> tuple:
+def _samples(reductions: list, key: str, axes: tuple = ("gy",)) -> tuple:
     """(v km/h, |key|, laps, contact samples dropped) over the qualifying laps of
-    the reductions; collision samples (|G lat| > ENV_CONTACT_G, +-pad) out."""
+    the reductions; collision samples (|G| > ENV_CONTACT_G on any of `axes`,
+    +-pad) out."""
     vs, gs, laps, contact = [], [], 0, 0
     pad = int(round(ENV_CONTACT_PAD_S * STATE_HZ))
     for r in reductions or []:
@@ -52,10 +53,14 @@ def _samples(reductions: list, key: str) -> tuple:
             if val is None:
                 continue
             v = np.asarray(st.v, float) * 3.6
-            gl = np.abs(np.asarray(st.gy, float))
+            gl = np.zeros(len(v))
+            for ax in axes:
+                g_ax = getattr(st, ax, None)
+                if g_ax is not None and len(g_ax) == len(v):
+                    gl = np.maximum(gl, np.abs(np.nan_to_num(np.asarray(g_ax, float))))
             a = np.abs(np.asarray(val, float))
             m = np.isfinite(v) & np.isfinite(a) & (v >= ENV_MIN_KMH)
-            hit = np.flatnonzero(np.nan_to_num(gl) > ENV_CONTACT_G)
+            hit = np.flatnonzero(gl > ENV_CONTACT_G)
             if len(hit):
                 bad = np.zeros(len(gl), bool)
                 for i in hit:
@@ -76,7 +81,10 @@ def lateral_envelope(reductions: list, bin_kmh: float = ENV_BIN_KMH, pct: float 
     """{v_kmh [], g [], n [], lo_kmh [], hi_kmh [], raw_g [], pct, laps, samples}
     from the qualifying laps of `reductions` (ideal_state.FileReduction), or
     None when there is not one bin of min_samples."""
-    v, g, laps, contact = _samples(reductions, "gy")
+    # lateral only: an impact along or vertical to the car that does not raise
+    # |G lat| above the grip level leaves |G lat| (the quantity binned here)
+    # as it is, so only lateral impacts can inflate this envelope
+    v, g, laps, contact = _samples(reductions, "gy", ("gy",))
     if v is None:
         return None
     env = envelope_from_samples(v, g, bin_kmh, pct, min_samples, laps=laps)
@@ -90,7 +98,11 @@ def yaw_envelope(reductions: list, bin_kmh: float = ENV_BIN_KMH, pct: float = EN
     """Spec R12: the same envelope of |Yaw Accel| (rad/s^2, the reductions'
     yawacc, smoothed 0.2 s): `g` holds rad/s^2 here. None when the channel is
     missing or all zero (a file without it)."""
-    v, a, laps, contact = _samples(reductions, "yawacc")
+    # every axis (review fix round 1): a longitudinal or vertical impact (a
+    # nose-on hit, a kerb launch) spins the car without lateral g above the
+    # grip level, but spikes the yaw acceleration binned here. gz is the
+    # kinematic vertical g (~0 on flat ground, R1), so > 4 g is an impact too.
+    v, a, laps, contact = _samples(reductions, "yawacc", ("gx", "gy", "gz"))
     if v is None or not np.any(a > 0):
         return None
     env = envelope_from_samples(v, a, bin_kmh, pct, min_samples, laps=laps)

@@ -290,6 +290,19 @@ def report(a) -> int:
               f"cap binds {'-' if not r.get('cap_binding_share') else '%.1f %% (yours %.1f %%)' % (100 * r['cap_binding_share']['optimal'], 100 * r['cap_binding_share']['driven'])}  "
               f"yaw binds {'-' if not r.get('yaw_binding_share') else '%.1f %% (yours %.1f %%)' % (100 * r['yaw_binding_share']['optimal'], 100 * r['yaw_binding_share']['driven'])}  clipped {100 * r['clipped_share']:.1f} %  confidence "
               f"{r['confidence']}  V-T1 {'ok' if c['v_t1']['ok'] else 'FAILED'}  run {c['elapsed_s']:.0f} s")
+        e = r["edit"]
+        dT = lambda x: "refused" if x is None else f"{x:+.4f} s"            # noqa: E731
+        print(f"  driven-line edits (L{bk}): close step {e['close_step_m']:+.3f} m over {e['close_blend_m']:.0f} m, "
+              f"push max {e['push_max_m']:.3f} m (on rows already inside {e['push_inside_max_m']:.3f} m), "
+              f"dT_edit {dT(e['dT_edit_s'])}")
+        le = c.get("laps_edit") or {}
+        if le:
+            known = [(k, v["dT_edit_s"]) for k, v in le.items() if v["dT_edit_s"] is not None]
+            worst = max(known, key=lambda kv: abs(kv[1])) if known else None
+            print(f"  all laps: max |dT_edit| {'-' if worst is None else '%.4f s (L%s)' % (abs(worst[1]), worst[0])}, "
+                  f"max close step {max(abs(v['close_step_m']) for v in le.values()):.3f} m, "
+                  f"max push {max(v['push_max_m'] for v in le.values()):.3f} m, "
+                  f"refused {sum(v['dT_edit_s'] is None for v in le.values())}")
         env = c.get("grip_envelope")
         if env:
             print("  grip envelope (R11, p99.5 |G lat|, km/h:g): " + " ".join(

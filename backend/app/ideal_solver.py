@@ -340,6 +340,16 @@ def yaw_limit(car, ln: dict, v_hi: np.ndarray, periodic: bool = True) -> tuple[n
     def F(v):
         return v * v * np.abs(kappa_rate(ln, v, idx, periodic)) - car.yaw_cap(v)
 
+    # APPROXIMATION: the bisection assumes one feasible -> infeasible change of
+    # F in [VG[0], v_hi]. F = v^2 |kappa'(v)| - ya_env(v) is not strictly
+    # monotone: kappa' is taken over a window that grows with v (h = 0.1 s x v)
+    # and ya_env is piecewise linear, so on a line whose curvature rate varies
+    # across the window F can cross zero more than once; the bisection then
+    # returns ONE crossing (the bracket it narrows to), not necessarily the
+    # highest feasible v. Its error is bounded by the window: between two
+    # crossings |kappa'| changes only by what the wider window averages out.
+    # The gate (every driven lap of the three files binds <= 0.22 %) and the
+    # abrupt / smooth tests check it is not a source of spurious limits.
     act = F(v_hi) > 0.0
     if not act.any():
         return v_hi.copy(), act

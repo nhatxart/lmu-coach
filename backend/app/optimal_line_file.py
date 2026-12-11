@@ -34,7 +34,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
-from scipy.ndimage import gaussian_filter1d
 
 from . import grip_envelope as GE
 from . import ideal_solver as SV
@@ -48,11 +47,12 @@ from . import track_topography as tt
 # built here; a change of them makes the cache stale without touching the
 # optimiser's OPTIMAL_LINE_VERSION. 2 (12/9/2026): close_line keeps the lap's shape.
 # 3 (12/10/2026): R11 envelope without contact spikes. 4: the cap is lateral only.
-# 5: R12 yaw envelope in the cache.
-FILE_VERSION = 5
+# 5: R12 yaw envelope in the cache. 6: survey entries + per-lap edit data.
+FILE_VERSION = 6
 PUBLIC_MARGIN = 0.995              # = ideal_lap.PUBLIC_MARGIN (spec R7)
 CLIPPED_SHARE_MAX = 0.02           # R3: above this the comparison is low confidence
 CAP_BIND_FRAC = 0.95               # R11 report: a point uses >= this share of the capped lateral capacity
+EDIT_DT_MATERIAL_S = 0.05          # review fix round 1: driven_line's edits changing T_d by more are material
 GAIN_UNCERTAIN_S = 0.3             # R8 D3: a lap gain below this is within the method's uncertainty
 R4_EXTRA_MAX = 3                   # R4: at most 3 extra starts
 R4_MIN_BUDGET_S = 120.0            # the R4 pass gets the rest of the budget, at least this
@@ -66,8 +66,10 @@ CLOSE_KAPPA_MAX = 2e-4             # close_line: added curvature at most (0.1 g 
 SMOOTHERSTEP_D2_MAX = 5.7735       # max |S''| of 6t^5 - 15t^4 + 10t^3
 CLOSE_GAP_M = 4.0                  # close_line: rows this close to the line are refilled (Hermite)
 CLOSE_FIT_M = 8.0                  # close_line: the end / start values from straight fits over this
-CLIP_SIGMA_M = 6.0                 # driven_line: the clip's correction spread over this (Gaussian sigma)
-CLIP_ITERS = 200
+# driven_line: the push inside the bounds decays over ~this. Measured on the
+# laps that leave the corridor (review fix round 1): 6 m -> |dT_edit| up to
+# 1.96 s, 10 m 0.97 s, 20 m 0.29 s, with kinks <= 7.6 deg
+PUSH_LEN_M = 20.0
 
 
 class FileRefused(Exception):
@@ -130,9 +132,10 @@ def _car(store, path):
     return got[0], got[1], None
 
 
-def load_cached(path, store, layouts=None, profiles_dir=None) -> dict | None:
+def load_cached(path, store, layouts=None, profiles_dir=None, survey: dict | None = None) -> dict | None:
     """The cache of this recording, or None when missing or stale (file mtime /
-    size, fit fingerprint, version, corridor or topography identity)."""
+    size, fit fingerprint, version, corridor or topography identity, the
+    survey-list entries of the file, the R11 / R12 envelopes)."""
     path = Path(path)
     car, info, why = _car(store, path)
     if car is None:
@@ -148,6 +151,11 @@ def load_cached(path, store, layouts=None, profiles_dir=None) -> dict | None:
                 or data.get("file_stamp") != _file_stamp(path)):
             return None
     except OSError:
+        return None
+    # PREVIOUSLY a lap listed as (or removed from) a survey lap after the run
+    # kept the cache: its qualifying laps, starts and V-T1 were those of the
+    # old list. Fix: the file's survey entries are part of the identity.
+    if data.get("survey") != survey_token(path, survey):
         return None
     # a rebuilt corridor / topography makes the line stale too
     cor, cor_id, topo, topo_id = (layouts or default_layouts)(data.get("track"), data.get("layout_len_m"))
@@ -187,8 +195,9 @@ def _smootherstep(t):
     return t * t * t * (t * (6.0 * t - 15.0) + 10.0)
 
 
-def close_line(cor: dict, n, blend_m: float = WRAP_BLEND_M) -> tuple[np.ndarray, float]:
-    """A lap's n made periodic, (closed n, blend length used).
+def close_line(cor: dict, n, blend_m: float = WRAP_BLEND_M, info: dict | None = None) -> tuple[np.ndarray, float]:
+    """A lap's n made periodic, (closed n, blend length used); `info` (a dict)
+    receives step_m (J) and blend_m.
     The step J = n(start) - n(end) across the start/finish line is shared out:
     + J/2 x S(.) on the last b metres, - J/2 x S(.) on the first b metres,
     S a smootherstep (zero slope and curvature at both ends), so the closed
@@ -218,11 +227,15 @@ def close_line(cor: dict, n, blend_m: float = WRAP_BLEND_M) -> tuple[np.ndarray,
     fb = (d <= -e) & (d >= -e - CLOSE_FIT_M)
     fa = (d >= e) & (d <= e + CLOSE_FIT_M)
     if fb.sum() < 2 or fa.sum() < 2:
+        if info is not None:
+            info.update(step_m=0.0, blend_m=0.0)
         return n, 0.0
     pb, pa = np.polyfit(d[fb], n[fb], 1), np.polyfit(d[fa], n[fa], 1)
     J = float(np.polyval(pa, 0.0) - np.polyval(pb, 0.0))
     b = max(blend_m, math.sqrt(abs(J) * SMOOTHERSTEP_D2_MAX / (2.0 * CLOSE_KAPPA_MAX)))
     b = min(b, max(blend_m, L / 4.0))
+    if info is not None:
+        info.update(step_m=J, blend_m=b)
     before, after = (d < 0) & (d > -b), (d >= 0) & (d < b)
     n[before] += 0.5 * J * _smootherstep((d[before] + b) / b)
     n[after] -= 0.5 * J * _smootherstep((b - d[after]) / b)
@@ -243,10 +256,15 @@ def driven_line(cor: dict, n) -> tuple[np.ndarray, float]:
     """(the drivable clipped line, clipped_share) of a lap's n (§11 R3).
     clipped_share is optimal_line.clip_to_bounds' (rows moved > 0.1 m by the
     plain clip). The line: closed (close_line), then pushed inside the bounds
-    by a SMOOTH correction: the plain clip's correction d spread with a
-    Gaussian of CLIP_SIGMA_M and added, repeated until every row is within
-    1 mm, then the plain clip. Rows the plain clip leaves alone stay as
-    driven, apart from the spread of a nearby correction.
+    by the smallest smooth correction (_push_qp: min (D2 d)^2 + eps d^2 with
+    the bounds as constraints, decay length PUSH_LEN_M). A lap inside the
+    bounds is left as driven.
+    PREVIOUSLY (12/8-12/10) the plain clip's correction was spread with a
+    Gaussian (sigma 6 m) and added until every row was inside: the repeated
+    spreading moved rows that were already inside by up to 5 m and changed
+    T_d by +1.4 s (Road Atlanta L2), +2.2 / +2.4 s (COTA L6 / L8) against the
+    closure-only line (review fix round 1, dT_edit). The QP push: -0.02,
+    -0.24, -0.03 s there; the best laps of the three files need no push.
     WHY not the plain clip: the corridor's bounds step where an edge stops
     being known (real COTA: the left bound 8.1 m before the line, 0 after it;
     Road Atlanta's short last row 5.95 -> 0 m); a lap 3 m left of centre
@@ -256,15 +274,70 @@ def driven_line(cor: dict, n) -> tuple[np.ndarray, float]:
     because real lines cross the corridor centre at up to 0.65 m per m and the
     envelope bent lines that were INSIDE the bounds. Fix: only the rows the
     plain clip moves are corrected."""
-    nc = close_line(cor, n)[0]
+    e = driven_line_edit(cor, n)
+    return e["n"], e["clipped_share"]
+
+
+def _push_qp(cor: dict, nc0: np.ndarray, length_m: float) -> np.ndarray:
+    """The smallest smooth correction that brings nc0 inside the bounds:
+    min sum (D2 d)^2 + eps sum d^2 subject to lo <= nc0 + d <= hi, D2 the
+    periodic second difference per row, eps = (row step / length_m)^4 (the
+    correction decays over ~length_m away from the rows it must move)."""
+    lo, hi = OL._row_bounds(cor)
+    if np.all(nc0 >= lo - 1e-9) and np.all(nc0 <= hi + 1e-9):
+        return nc0.copy()
+    from scipy import sparse
+    N = len(nc0)
+    r = np.arange(N)
+    D2 = sparse.csr_matrix((np.concatenate([np.ones(N), -2 * np.ones(N), np.ones(N)]),
+                            (np.concatenate([r, r, r]), np.concatenate([(r - 1) % N, r, (r + 1) % N]))),
+                           shape=(N, N))
+    eps = (float(cor["row_step_m"]) / length_m) ** 4
+    H = (D2.T @ D2 + eps * sparse.identity(N, format="csr")).tocsr()
+    d = OL._box_qp(H, np.zeros(N), lo - nc0, hi - nc0, OL.clip_to_bounds(cor, nc0)[0] - nc0, max_iter=400)
+    return nc0 + d
+
+
+def driven_line_edit(cor: dict, n) -> dict:
+    """driven_line with what it changed (review fix round 1, 12/10/2026):
+    {n (the final line), closed (close_line only), clipped_share,
+     close_step_m (J at the start/finish), close_blend_m, push_max_m (the
+     largest |final - closed| over all rows), push_inside_max_m (the same over
+     rows the closed line already had inside the bounds: the spread of a
+     nearby correction)}. The time effect is edit_dT_s."""
+    ci: dict = {}
+    nc0 = close_line(cor, n, info=ci)[0]
     share = OL.clip_to_bounds(cor, n)[1]
-    sig = CLIP_SIGMA_M / float(cor["row_step_m"])
-    for _ in range(CLIP_ITERS):
-        d = OL.clip_to_bounds(cor, nc)[0] - nc
-        if np.max(np.abs(d)) < 1e-3:
-            break
-        nc = nc + gaussian_filter1d(d, sig, mode="wrap")
-    return OL.clip_to_bounds(cor, nc)[0], share
+    lo, hi = OL._row_bounds(cor)
+    inside = (nc0 >= lo - 1e-9) & (nc0 <= hi + 1e-9)
+    nf = OL.clip_to_bounds(cor, _push_qp(cor, nc0, PUSH_LEN_M))[0]
+    mv = np.abs(nf - nc0)
+    return {"n": nf, "closed": nc0, "clipped_share": share,
+            "close_step_m": float(ci.get("step_m", 0.0)), "close_blend_m": float(ci.get("blend_m", 0.0)),
+            "push_max_m": float(mv.max()) if len(mv) else 0.0,
+            "push_inside_max_m": float(mv[inside].max()) if inside.any() else 0.0}
+
+
+def edit_dT_s(car, cor: dict, topo, edit: dict, T_final: float | None = None) -> float | None:
+    """T_d on the corrected line minus T_d on the closure-only line (same
+    model): the time the push inside the bounds adds or removes. 0 when the
+    push moved nothing; None when the closure-only line cannot be scored
+    (kinked at a bound step: the reason the push exists)."""
+    if edit["push_max_m"] < 1e-6:
+        return 0.0
+    try:
+        T_c = OL.lap_time(car, cor, topo, edit["closed"])
+    except ValueError:
+        return None
+    T_f = OL.lap_time(car, cor, topo, edit["n"]) if T_final is None else T_final
+    return float(T_f - T_c)
+
+
+def _edit_row(car, cor, topo, edit: dict, T_final: float | None) -> dict:
+    dT = edit_dT_s(car, cor, topo, edit, T_final)
+    return {"close_step_m": round(edit["close_step_m"], 3), "close_blend_m": round(edit["close_blend_m"], 1),
+            "push_max_m": round(edit["push_max_m"], 3), "push_inside_max_m": round(edit["push_inside_max_m"], 3),
+            "dT_edit_s": None if dT is None else round(dT, 4)}
 
 def _load_laps(path: Path):
     from .telemetry import load_telemetry_file
@@ -284,10 +357,24 @@ def _gps_time(path: Path) -> np.ndarray:
         return np.zeros(0)
 
 
-def file_laps(path) -> tuple[list, list]:
+def survey_token(path, survey: dict | None = None) -> str:
+    """The survey-list entries that apply to `path` (its own and, for a kept
+    lap, its original's; ideal_state._survey_entries), as a cache token ('' =
+    none). `survey` None reads the saved list."""
+    from .ideal_state import _survey_entries
+    if survey is None:
+        try:
+            survey = tcor.load_survey()
+        except Exception:
+            survey = {}
+    return _survey_entries(Path(path), survey)[1]
+
+
+def file_laps(path, survey: dict | None = None) -> tuple[list, list]:
     """(all laps, qualifying laps) of a recording on the corridor grid; pit and
-    survey laps are not qualifying. FileRefused for an unusable file."""
-    from .ideal_state import qualifying_laps
+    survey laps are not qualifying. FileRefused for an unusable file.
+    `survey` None reads the saved survey list."""
+    from .ideal_state import _survey_entries, qualifying_laps
     path = Path(path)
     try:
         laps = _load_laps(path)
@@ -300,13 +387,18 @@ def file_laps(path) -> tuple[list, list]:
     if lv.clock_quantised(_gps_time(path)):
         raise FileRefused("legacy 5 Hz clock (GPS Time mostly repeats): the line cannot be put together")
     skip = set(tt._read_pit_laps(path) or set())
-    try:
-        sv = tcor.load_survey().get(path.name, set())
-    except Exception:
-        sv = set()
-    if sv is None:                                   # every lap of the file is a survey lap
-        return laps, []
-    skip |= set(sv)
+    if survey is None:
+        try:
+            survey = tcor.load_survey()
+        except Exception:
+            survey = {}
+    # PREVIOUSLY only the file's own entry: a kept lap ignored its original's
+    # survey entry, which ideal_state's reduction (the car fit) applies.
+    # Fix: the same entries as the reduction (review fix round 1, 12/10/2026).
+    for _, sv in _survey_entries(path, survey)[0]:
+        if sv is None:                               # every lap of the file is a survey lap
+            return laps, []
+        skip |= set(sv)
     return laps, qualifying_laps(laps, skip)
 
 
@@ -316,16 +408,19 @@ def _lap_len(laps: list) -> float | None:
     return float(np.median(ls)) if ls else None
 
 
-def _lap_model_times(car, cor, topo, lines: dict) -> tuple[dict, dict, dict]:
-    """({lap: model time on its clipped line}, {lap: clipped share}, {lap: reason})."""
+def _lap_model_times(car, cor, topo, lines: dict, edits: dict | None = None) -> tuple[dict, dict, dict]:
+    """({lap: model time on its clipped line}, {lap: clipped share}, {lap: reason});
+    `edits` (a dict) receives {lap: _edit_row} (what driven_line changed)."""
     times, clipped, bad = {}, {}, {}
     for k, n in lines.items():
-        nc, sh = driven_line(cor, n)
-        clipped[k] = sh
+        ed = driven_line_edit(cor, n)
+        clipped[k] = ed["clipped_share"]
         try:
-            times[k] = OL.lap_time(car, cor, topo, nc)
+            times[k] = OL.lap_time(car, cor, topo, ed["n"])
         except ValueError as e:
             bad[k] = str(e)
+        if edits is not None:
+            edits[k] = _edit_row(car, cor, topo, ed, times.get(k))
     return times, clipped, bad
 
 
@@ -369,16 +464,18 @@ def cap_binding_share(car, cor: dict, topo, n) -> float:
     gy = np.asarray(ln["ks"], float) * v * v / SV.G + np.asarray(ln["gy0"], float)
     gz = np.clip(np.asarray(ln["kv"], float) * v * v / SV.G + np.asarray(ln["gz0"], float), SV.GZ_MIN, SV.GZ_MAX)
     # gx 0: the load transfer of the longitudinal demand moves A_j by a few %
-    Af, Ar = GE.uncapped(car).axles(v, np.zeros_like(v), gy, gz)
-    e = car.lat_cap(v)
-    bind = (e < np.minimum(Af, Ar)) & (np.abs(gy) >= CAP_BIND_FRAC * e)
+    z = np.zeros_like(v)
+    Af, Ar = car.axles(v, z, gy, gz)                         # the tyres' own (uncapped)
+    Lf, Lr = car.lateral_capacity(v, z, gy, gz)              # min(A_j, env(v))
+    lat = np.minimum(Lf, Lr)
+    bind = (lat < np.minimum(Af, Ar)) & (np.abs(gy) >= CAP_BIND_FRAC * lat)
     return float(np.mean(bind))
 
 
 def run_file(path, store, log=print, *, layouts=None, profiles_dir=None, budget_s: float | None = None,
              workers: int | None = None, max_iter: int | None = None, round_min_gain_s: float | None = None,
              apex_probes: bool = True, source: str = "sessions", envelope: dict | None = None,
-             yaw_env: dict | None = None) -> dict:
+             yaw_env: dict | None = None, survey: dict | None = None) -> dict:
     """The optimal line of one recording (spec R2, R4), written to the cache
     and returned as the cache dict:
     {version, file, file_stamp, fingerprint, track, slug, layout_len_m,
@@ -409,7 +506,7 @@ def run_file(path, store, log=print, *, layouts=None, profiles_dir=None, budget_
         log(f"[optimal-line] {path.name}: no lateral envelope (R11): grip NOT capped")
     if ya is None:
         log(f"[optimal-line] {path.name}: no yaw-acceleration envelope (R12): no yaw limit")
-    laps, qual = file_laps(path)
+    laps, qual = file_laps(path, survey)
     if not qual:
         raise FileRefused("no qualifying lap")
     track = qual[0].track_name
@@ -437,7 +534,8 @@ def run_file(path, store, log=print, *, layouts=None, profiles_dir=None, budget_
                 via=res["via"], stopped=dict(res["stopped"]), starts=dict(res["starts"]))
 
     # R4: every qualifying lap on its own clipped line; faster ones are extra starts
-    times, clipped, bad = _lap_model_times(car, cor_a, topo_a, lines)
+    edits: dict = {}
+    times, clipped, bad = _lap_model_times(car, cor_a, topo_a, lines, edits)
     faster = sorted((T, k) for k, T in times.items() if T < T_opt and k != bk)
     extra = [k for _, k in faster[:R4_EXTRA_MAX]]
     if extra:
@@ -488,7 +586,10 @@ def run_file(path, store, log=print, *, layouts=None, profiles_dir=None, budget_
         **meta, "extra_starts": extra,
         "laps": {str(k): v for k, v in times.items()},
         "laps_clipped_share": {str(k): v for k, v in clipped.items()},
+        # review fix round 1: what driven_line changed per lap and its time effect
+        "laps_edit": {str(k): v for k, v in edits.items()},
         "laps_refused": {str(k): v for k, v in bad.items()},
+        "survey": survey_token(path, survey),
         "lap_times_s": {str(int(l.lap_number)): float(l.lap_time_s) for l in qual},
         "best_lap": bk,
         "v_t1": {"ok": not viol and not bad, "violations": {str(k): v for k, v in viol.items()},
@@ -621,9 +722,16 @@ def compare(car, cor: dict, topo, cached: dict, lap_lat, corners: list, *, lap_t
         notes.append("grip not capped at the car's shown lateral envelope (no envelope)")
     if not ya:
         notes.append("no yaw-acceleration limit (no envelope)")
-    n_d, clipped = driven_line(cor, lap_lat)
+    ed = driven_line_edit(cor, lap_lat)
+    n_d, clipped = ed["n"], ed["clipped_share"]
     n_o = OL.clip_to_bounds(cor, cached["n"])[0]
     you = _solved(car, cor, topo, n_d)
+    # review fix round 1: what driven_line changed on this lap, and its time effect
+    edit = _edit_row(car, cor, topo, ed, you["time"])
+    if edit["dT_edit_s"] is not None and abs(edit["dT_edit_s"]) > EDIT_DT_MATERIAL_S:
+        notes.append(f"the corrections to your line (closing the lap, pushing it inside the corridor) "
+                     f"change its model time by {edit['dT_edit_s']:+.3f} s")
+        conf = _cap(conf, "medium")
     opt = _solved(car, cor, topo, n_o)
     conv = {k: _solved(car, cor, topo, OL.clip_to_bounds(cor, v)[0])
             for k, v in (cached.get("converged_lines") or {}).items()}
@@ -710,6 +818,7 @@ def compare(car, cor: dict, topo, cached: dict, lap_lat, corners: list, *, lap_t
                     "within_uncertainty": within},
         "corners": out_c, "clipped_share": round(clipped, 4), "edge_limited_share": round(edge_share, 4),
         "driven_limited_share": round(lim_share, 4),
+        "edit": edit,
         "cap_binding_share": None if not env else {
             "optimal": round(cap_binding_share(car, cor, topo, n_o), 4),
             "driven": round(cap_binding_share(car, cor, topo, n_d), 4)},
