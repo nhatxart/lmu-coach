@@ -465,25 +465,47 @@ CAP_ENV = {"v_kmh": [60.0, 100.0, 110.0, 200.0], "g": [2.0, 2.0, 1.4, 1.4]}
 
 
 def test_capped_car_fast_view_and_tables():
-    """The cap survives the fast paths: _FastCar(CappedCar).axles equals the
-    wrapper's, and _ChunkedTables (fast) equals demand_tables on the wrapper."""
+    """The cap survives the fast paths: the lateral feasibility through
+    _FastCar(CappedCar) equals the wrapper's (lat_cap is forwarded), and
+    _ChunkedTables (fast) equals demand_tables on the wrapper."""
     from app import grip_envelope as GE
     from app import ideal_solver as SV
     cor, _ = _rect(long=250.0, short=100.0)
     capped = GE.CappedCar(true_car(), CAP_ENV)
     ln = LG.line_from_offsets(cor, None, OL.min_curvature(cor))
     v = np.linspace(15.0, 55.0, 41)
-    gy, gz = np.full_like(v, 1.0), np.zeros_like(v)
-    for gx in (-1.0, 0.0, 0.5):
-        a = capped.axles(v, np.full_like(v, gx), gy, gz)
-        b = OL._FastCar(capped).axles(v, np.full_like(v, gx), gy, gz)
-        assert np.allclose(a[0], b[0], atol=1e-12) and np.allclose(a[1], b[1], atol=1e-12)
-    assert np.all(capped.axles(v, 0 * v, gy, gz)[0] <= GE.env_at(CAP_ENV, v) + 1e-12)
+    gz = np.zeros_like(v)
+    fast = OL._FastCar(capped)
+    for gy in (0.5, 1.5, 1.8):
+        for gx in (-1.0, 0.0, 0.5):
+            a = SV._feasible(capped, OL.MODE, v, gx, np.full_like(v, gy), gz)
+            b = SV._feasible(fast, OL.MODE, v, gx, np.full_like(v, gy), gz)
+            assert np.array_equal(a, b), (gy, gx)
+    # lateral: above env(v) never feasible
+    gy = GE.env_at(CAP_ENV, v) + 0.01
+    assert not SV._any_feasible(capped, OL.MODE, v, gy * 9.81 / v ** 2, np.zeros_like(v)).any()
     vc, _ = SV.corner_limit(capped, ln, OL.MODE)
     ref = SV.demand_tables(capped, ln, OL.MODE, vc)
     got = OL._ChunkedTables(capped)(capped, ln, OL.MODE, vc)
     for k in ("V", "up", "dn", "ok"):
         assert np.allclose(np.asarray(ref[k], float), np.asarray(got[k], float), atol=1e-9), k
+
+
+def test_grip_cap_is_lateral_only():
+    """R11 caps the LATERAL capacity: with an envelope of 0.2 g (only straights
+    recorded at that speed) the drive and braking edges at small gy are the
+    uncapped car's. PREVIOUSLY the whole friction circle shrank: the capped
+    car topped out at 240 km/h on Fuji's straight (recorded 263)."""
+    from app import grip_envelope as GE
+    car = true_car()
+    capped = GE.CappedCar(car, {"v_kmh": [100.0, 200.0], "g": [2.0, 0.2]})
+    v = np.full(5, 70.0)
+    gy = np.array([0.0, 0.05, 0.1, 0.15, 0.19])
+    gz = np.zeros_like(v)
+    for up in (True, False):
+        assert np.allclose(OL._edge_demand(capped, v, gy, gz, up), OL._edge_demand(car, v, gy, gz, up), atol=1e-9)
+    assert np.allclose(capped.axles(v, 0 * v, gy, gz)[0], car.axles(v, 0 * v, gy, gz)[0])
+    assert np.all(capped.lateral_capacity(v, 0 * v, gy, gz)[0] <= 0.2 + 1e-12)
 
 
 def test_grip_cap_slows_the_optimum_and_binds(tmp_path):
@@ -504,7 +526,9 @@ def test_grip_cap_slows_the_optimum_and_binds(tmp_path):
     cap = OL.optimise(capped, cor, None, starts, **kw)
     assert cap["time_s"] > free["time_s"] + 0.05, (cap["time_s"], free["time_s"])
     n_d = _driven_like(cor)
-    assert OL.lap_time(capped, cor, None, n_d) > OL.lap_time(car, cor, None, n_d) + 0.05
+    # (this wider-radius line corners mostly below the envelope's 100-110 km/h
+    # knee: a small but real loss)
+    assert OL.lap_time(capped, cor, None, n_d) > OL.lap_time(car, cor, None, n_d) + 1e-3
     share = OF.cap_binding_share(capped, cor, None, cap["n"])
     assert 0.0 < share < 1.0, share
     assert OF.cap_binding_share(car, cor, None, cap["n"]) == 0.0

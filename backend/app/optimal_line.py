@@ -677,10 +677,8 @@ class _FastCar:
         self._car = car
         self._coef = np.asarray(car.load.coef, float)
         self._memo = None
-        # R11 (12/10/2026): a grip_envelope.CappedCar caps each axle at env(v).
-        # WHY here too: this class recomputes A_j from mu1 / load and would
-        # otherwise bypass the wrapper's axles()
-        self._cap = getattr(car, "lat_cap", None)
+        # (R11: a grip_envelope.CappedCar's lat_cap reaches ideal_solver._lat_ok
+        # through __getattr__; axles() stays the tyres' own)
 
     def __getattr__(self, k):
         return getattr(self._car, k)
@@ -706,9 +704,6 @@ class _FastCar:
                 lam = np.maximum(base[i] + self._coef[i, 1] * gx, LAM_FLOOR)
                 a = a + 0.5 * mu1[j] * np.maximum(1 - k[j] * (lam - 1) - c[j] * vt, 0.3) * lam
             out.append(a)
-        if self._cap is not None:
-            e = self._cap(v)
-            return np.minimum(out[0], e), np.minimum(out[1], e)
         return out[0], out[1]
 
 

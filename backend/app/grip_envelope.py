@@ -14,10 +14,11 @@ drove, and V-T5 failed (T_est 98.95 % of the public car best).
   one of the measured values: smooth where the data agrees, never a rise the
   data does not have); no monotone forcing. Between bins linear, outside the
   populated range the end value is held.
-- CappedCar(car, env): the car with each axle's lateral capacity
-  min(A_j(v, ...), env(v)). Used by the optimiser for the optimal line AND
-  the driven line's T_d (the comparison stays fair); the ideal lap does not
-  use it. optimal_line._FastCar applies the same cap (it recomputes A_j).
+- CappedCar(car, env): the car with each axle's LATERAL capacity
+  min(A_j(v, ...), env(v)) (ideal_solver._lat_ok reads lat_cap; axles() and
+  so the longitudinal room are the car's own). Used by the optimiser for the
+  optimal line AND the driven line's T_d (the comparison stays fair); the
+  ideal lap does not use it. optimal_line._FastCar forwards lat_cap.
 """
 from __future__ import annotations
 
@@ -146,9 +147,13 @@ class CappedCar:
         self.__dict__.update(d)
 
     def lat_cap(self, v) -> np.ndarray:
+        """The lateral limit env(v) in g; ideal_solver._lat_ok applies it as
+        |gy| <= min(A_f, A_r, env(v)) (lateral only: the longitudinal room
+        sqrt(A_j^2 - gy^2) stays the tyres' own)."""
         return np.interp(v, self._ev, self._eg)
 
-    def axles(self, v, gx, gy, gz):
+    def lateral_capacity(self, v, gx, gy, gz):
+        """(min(A_f, env), min(A_r, env)): each axle's lateral capacity under the cap."""
         Af, Ar = self._car.axles(v, gx, gy, gz)
         e = self.lat_cap(v)
         return np.minimum(Af, e), np.minimum(Ar, e)

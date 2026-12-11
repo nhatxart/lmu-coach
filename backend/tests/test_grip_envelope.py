@@ -81,10 +81,13 @@ def test_capped_car_min_and_pickle():
     v = np.linspace(10, 60, 11)
     z = np.zeros_like(v)
     Af, Ar = car.axles(v, z, z + 1.0, z)
-    Cf, Cr = cc.axles(v, z, z + 1.0, z)
+    Cf, Cr = cc.lateral_capacity(v, z, z + 1.0, z)
     e = GE.env_at(env, v)
     assert np.allclose(Cf, np.minimum(Af, e)) and np.allclose(Cr, np.minimum(Ar, e))
+    # axles() (the friction circle, longitudinal room) is the car's own
+    assert np.allclose(cc.axles(v, z, z + 1.0, z)[0], Af)
+    assert np.allclose(cc.lat_cap(v), e)
     assert cc.kt == car.kt and cc.drag(30.0) == car.drag(30.0)
     back = pickle.loads(pickle.dumps(cc))
-    assert np.allclose(back.axles(v, z, z + 1.0, z)[0], Cf)
+    assert np.allclose(back.lateral_capacity(v, z, z + 1.0, z)[0], Cf)
     assert GE.uncapped(cc) is car and GE.uncapped(car) is car

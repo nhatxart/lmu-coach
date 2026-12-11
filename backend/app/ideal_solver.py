@@ -193,11 +193,22 @@ def _lat_ok(car, mode, v, gxt, gy, gz, sc=1.0):
     ay = np.abs(gy)
     rf = np.sqrt(np.maximum(Af ** 2 - gy * gy, 0))
     rr = np.sqrt(np.maximum(Ar ** 2 - gy * gy, 0))
+    # Optimal line spec R11 (12/10/2026): a grip_envelope.CappedCar limits the
+    # LATERAL capacity to env(v), the lateral g the car has shown at that
+    # speed; the longitudinal room stays the tyres' own. A fitted CarModel
+    # has no lat_cap: the ideal lap is unchanged.
+    # PREVIOUSLY (first R11 draft) the wrapper returned min(A_j, env) from
+    # axles(), shrinking the whole friction circle: at 245-256 km/h (env
+    # 0.21 g, only straights there) the drive room fell below the drag and the
+    # capped car topped out at 240 km/h on Fuji's straight (recorded 263),
+    # T_d 1.98 s slower than the recorded lap on the same line.
+    cap = getattr(car, "lat_cap", None)
+    lat_cap = np.inf if cap is None else cap(v)
     if mode == "ceiling":
         tot = car.sf * Af + car.sr * Ar
         share = np.sqrt(np.maximum(1.0 - (ay / np.maximum(tot, 1e-9)) ** 2, 0.0))
-        return ay <= tot, np.maximum(Af * share, rf), np.maximum(Ar * share, rr)
-    return (ay <= Af) & (ay <= Ar), rf, rr
+        return (ay <= tot) & (ay <= lat_cap), np.maximum(Af * share, rf), np.maximum(Ar * share, rr)
+    return (ay <= Af) & (ay <= Ar) & (ay <= lat_cap), rf, rr
 
 
 def _feasible(car, mode, v, gxt, gy, gz, sc=1.0):
