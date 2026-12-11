@@ -30,6 +30,19 @@ def test_p995_per_bin_and_ends_held():
     assert env2["g"] == env["g"]
 
 
+def test_contact_spikes_are_not_grip():
+    """A collision (|G lat| 13 g for a few samples, Road Atlanta 10/27 lap 7)
+    with its +-0.5 s ramp is left out: the envelope stays at the grip level."""
+    rng = np.random.default_rng(3)
+    v = rng.uniform(70, 90, 3000)
+    g = rng.uniform(0, 1.5, 3000)
+    g[1500:1505] = [3.0, 9.0, 13.0, 9.0, 3.0]
+    g[1490:1500] = np.linspace(1.5, 2.9, 10)          # the smoothed ramp into the spike
+    env = GE.lateral_envelope([_red(v, g)])
+    assert max(env["g"]) < 1.6, env["g"]
+    assert env["contact_samples_dropped"] == 2 * 25 + 3
+
+
 def test_sparse_bins_are_merged():
     """A bin with < 200 samples is merged into its neighbour (the one with
     fewer samples; an end bin into its only neighbour)."""

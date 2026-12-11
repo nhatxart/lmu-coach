@@ -47,7 +47,8 @@ from . import track_topography as tt
 # WHY its own version: the driven lines (start B, R4, V-T1's lap times) are
 # built here; a change of them makes the cache stale without touching the
 # optimiser's OPTIMAL_LINE_VERSION. 2 (12/9/2026): close_line keeps the lap's shape.
-FILE_VERSION = 2
+# 3 (12/10/2026): R11 envelope without contact spikes.
+FILE_VERSION = 3
 PUBLIC_MARGIN = 0.995              # = ideal_lap.PUBLIC_MARGIN (spec R7)
 CLIPPED_SHARE_MAX = 0.02           # R3: above this the comparison is low confidence
 CAP_BIND_FRAC = 0.95               # R11 report: a point uses >= this share of the capped lateral capacity
@@ -151,6 +152,11 @@ def load_cached(path, store, layouts=None, profiles_dir=None) -> dict | None:
     cor, cor_id, topo, topo_id = (layouts or default_layouts)(data.get("track"), data.get("layout_len_m"))
     if cor is None or cor_id != data.get("corridor") or topo_id != data.get("topography"):
         return None
+    # R11: the group's laps changed -> another envelope -> stale (a store
+    # without group reductions, as the tests' fake, is not checked)
+    if getattr(store, "group_reductions", None) is not None:
+        if file_envelope(store, path) != data.get("grip_envelope"):
+            return None
     return data
 
 

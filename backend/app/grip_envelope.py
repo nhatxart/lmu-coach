@@ -8,7 +8,8 @@ drove, and V-T5 failed (T_est 98.95 % of the public car best).
 - lateral_envelope(reductions): env(v) = the p99.5 of |G Force Lat| (the
   kinematic, smoothed state the car was fitted on, R1) per 10 km/h bin over
   the qualifying laps of the fit group's reductions (pit and survey laps are
-  already left out of a reduction). Bins with < ENV_MIN_SAMPLES samples are
+  already left out of a reduction); contact spikes (> 4 g, +-0.5 s) are not
+  grip and are left out. Bins with < ENV_MIN_SAMPLES samples are
   merged into a neighbour; the values get a 3-point median (each output is
   one of the measured values: smooth where the data agrees, never a rise the
   data does not have); no monotone forcing. Between bins linear, outside the
@@ -26,6 +27,17 @@ ENV_BIN_KMH = 10.0
 ENV_PCT = 99.5
 ENV_MIN_SAMPLES = 200
 ENV_MIN_KMH = 20.0                 # below this the lateral g says nothing about grip
+# Contact, not grip: no LMU car's tyres give 4 g lateral (the recorded
+# envelopes peak at ~2.1 g on GT3). PREVIOUSLY every qualifying-lap sample
+# counted: Road Atlanta Manthey 10/27 lap 7 hit something at 35-60 km/h
+# (|G lat| up to 13.6 g, 7 samples); the few samples below 60 km/h were
+# merged into the 60-80 km/h bins, 0.5 % of those is 3 samples, and the
+# envelope read 12.65 g at 77 km/h: no cap at all at the 84 km/h hairpin.
+# Fix: samples above ENV_CONTACT_G and ENV_CONTACT_PAD_S either side (the
+# spike's smoothed ramp) are left out.
+ENV_CONTACT_G = 4.0
+ENV_CONTACT_PAD_S = 0.5
+STATE_HZ = 50.0                    # = ideal_state.GRID_HZ
 
 
 def lateral_envelope(reductions: list, bin_kmh: float = ENV_BIN_KMH, pct: float = ENV_PCT,
@@ -33,20 +45,30 @@ def lateral_envelope(reductions: list, bin_kmh: float = ENV_BIN_KMH, pct: float 
     """{v_kmh [], g [], n [], lo_kmh [], hi_kmh [], raw_g [], pct, laps, samples}
     from the qualifying laps of `reductions` (ideal_state.FileReduction), or
     None when there is not one bin of min_samples."""
-    vs, gs, laps = [], [], 0
+    vs, gs, laps, contact = [], [], 0, 0
+    pad = int(round(ENV_CONTACT_PAD_S * STATE_HZ))
     for r in reductions or []:
         for st in getattr(r, "laps", []) or []:
             v = np.asarray(st.v, float) * 3.6
             g = np.abs(np.asarray(st.gy, float))
             m = np.isfinite(v) & np.isfinite(g) & (v >= ENV_MIN_KMH)
+            hit = np.flatnonzero(np.nan_to_num(g) > ENV_CONTACT_G)
+            if len(hit):
+                bad = np.zeros(len(g), bool)
+                for i in hit:
+                    bad[max(0, i - pad):i + pad + 1] = True
+                contact += int(np.count_nonzero(bad & m))
+                m &= ~bad
             if m.any():
                 vs.append(v[m])
                 gs.append(g[m])
                 laps += 1
     if not vs:
         return None
-    return envelope_from_samples(np.concatenate(vs), np.concatenate(gs), bin_kmh, pct, min_samples,
-                                 laps=laps)
+    env = envelope_from_samples(np.concatenate(vs), np.concatenate(gs), bin_kmh, pct, min_samples, laps=laps)
+    if env is not None:
+        env["contact_samples_dropped"] = contact
+    return env
 
 
 def envelope_from_samples(v_kmh, g, bin_kmh: float = ENV_BIN_KMH, pct: float = ENV_PCT,
