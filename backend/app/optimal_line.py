@@ -2247,3 +2247,189 @@ def optimise(car, cor: dict, topo: dict | None, starts: dict, budget_s: float | 
                 adjoint_loose_share=loose, skipped=skipped,
                 convergence_criterion_s=crit, converged_round_gain_s=last_gain, workers=workers,
                 elapsed_s=round(_time.time() - t0, 2))
+
+
+# ── Inputs on the optimal line (design §7, §11 R1; plan Task 8) ──────────────
+#
+# WHY here and not in ideal_inputs.py: the maps and their rules are the ideal
+# lap's (ideal_inputs.inputs_on_line, untouched, so every /ideal-lap result
+# stays as it was); what is new is only how the optimal line is fed to them.
+# No I/O, like the rest of this module (ideal_inputs is imported lazily: the
+# optimiser's worker processes never need it).
+
+OPT_RESID_NOTE = "the steering residual is learned on your line and is off on the optimal line"
+OPT_INPUTS_NOTE = ("Inputs on the optimal line: the brake and throttle that would drive the optimal line's speed, "
+                   "and a steering reference from its path curvature, from the maps fitted on your laps of this "
+                   "recording; " + OPT_RESID_NOTE + ".")
+OPT_UNCHECKED_NOTE = " The maps were not checked against your lap here (no reproduce result was given)."
+
+
+def _window_mask_mod(ld, s0, s1, L):
+    """corner_events' window mask on a [0, L) grid; s0 / s1 taken mod L (a
+    window across the line has s1 < s0)."""
+    ld = np.asarray(ld, float)
+    s0, s1 = float(s0) % L, float(s1) % L
+    return (ld >= s0) & (ld <= s1) if s1 >= s0 else (ld >= s0) | (ld <= s1)
+
+
+def _periodic_on(x, xp, fp, L):
+    """fp(xp) at x, xp / x taken mod L (closed lap); xp need not be sorted,
+    repeated places keep their first sample."""
+    xp = np.mod(np.asarray(xp, float), L)
+    fp = np.asarray(fp, float)
+    o = np.argsort(xp, kind="stable")
+    xp, fp = xp[o], fp[o]
+    keep = np.concatenate([[True], np.diff(xp) > 0])
+    ok = keep & np.isfinite(fp)
+    return np.interp(np.mod(np.asarray(x, float), L), xp[ok], fp[ok], period=L)
+
+
+def _nearest_on(p, ld, L):
+    """Grid index nearest to each place p on the closed lap (ld increasing in [0, L))."""
+    p = np.mod(np.asarray(p, float), L)
+    ld = np.asarray(ld, float)
+    n = len(ld)
+    k = np.clip(np.searchsorted(ld, p), 0, n)
+    lo, hi = (k - 1) % n, k % n
+    d_lo = np.abs((p - ld[lo] + L / 2) % L - L / 2)
+    d_hi = np.abs((ld[hi] - p + L / 2) % L - L / 2)
+    return np.where(d_hi < d_lo, hi, lo).astype(int)
+
+
+def _corner_rows_in(corners: list, L: float) -> list:
+    """corner_events' rows from (n, name, s0, s1) tuples (corner_windows) or
+    dicts (kind / n / name / s0 / s1 / where / gain_s); s0 / s1 mod L."""
+    out = []
+    for c in corners or []:
+        if isinstance(c, dict):
+            if c.get("kind", "corner") != "corner":
+                continue
+            d = dict(c, kind="corner")
+        else:
+            k, name, s0, s1 = c
+            d = {"kind": "corner", "n": int(k), "name": str(name), "s0": float(s0), "s1": float(s1),
+                 "where": None, "gain_s": None}
+        d["s0"], d["s1"] = float(d["s0"]) % L, float(d["s1"]) % L
+        d.setdefault("where", None)
+        d.setdefault("gain_s", None)
+        out.append(d)
+    return out
+
+
+def inputs_on_optimal(car, ln_opt: dict, sol: dict, maps, corners: list, L: float, car_class: str, *,
+                      you: dict | None = None, refused: dict | None = None, points_ld=None) -> dict:
+    """The ideal inputs on the optimal line (design §7): the /ideal-lap
+    `inputs` block's shape where it applies. Never raises: a failure is the
+    block's own insufficient_data.
+
+    car: the file's car (its drag / power: the pedal maps were fitted with
+    them). ln_opt: line_geometry.line_from_offsets of the optimal line (s, ds,
+    ks, grade, lap_dist = corridor s per grid point). sol: the solve of that
+    line with the same model as its time ({v, binding}; optimal_line_file.
+    _solved). maps: ideal_inputs.InputMaps of the file (fit_input_maps, as the
+    ideal lap fits them). corners: (n, name, s0, s1) in corridor s
+    (optimal_line_file.corner_windows) or corner dicts. L: the corridor
+    length (lap_dist's period). car_class: kept for the block's shape (the
+    steering limit belongs to the reproduce check, which is your lap's).
+    you: your lap on the corridor, raw samples {lap_dist (corridor s), brk,
+    thr (% pedal, 0.2 s smoothed), v (m/s)}: the corner rows' "you" side and
+    trace brk_ref / thr_ref (None: the rows have the optimal side only).
+    refused: {input: reason} of inputs the ideal lap's reproduce check refused
+    on your lap (its block's reproduce.refused); those are not served here
+    either (None: not checked, said in the note).
+    points_ld: corridor s of the points to put the trace on (None: the
+    optimal line's own grid).
+
+    Fed as the maps were fitted (§11 R1): ks for steering and the KINEMATIC
+    gy = ks v^2 / g for the understeer and throttle maps (inputs_on_line
+    forms it from ks; the bank's gy0 / gz0 are never passed), gxt the
+    profile's kinematic one (ideal_lap._kinematic_gxt), ref = None (no delta
+    form: there is no driven lap on this line) and no steering residual:
+    r(Lap Dist) is learned on your line (OPT_RESID_NOTE). Binding code `yaw`
+    (R12) is a cornering-limited point like front / rear: the mode follows
+    the state's gxt, only power / traction set the throttle flat.
+    The corner rows' "ideal" side is the optimal line's; places are corridor s."""
+    from . import ideal_inputs as II
+    try:
+        return II._clean(_inputs_on_optimal(II, car, ln_opt, sol, maps, corners, L, car_class, you, refused,
+                                            points_ld))
+    except Exception as exc:               # never fails the comparison
+        out = II._empty_block(f"inputs on the optimal line failed: {type(exc).__name__}: {exc}")
+        out["note"] = OPT_INPUTS_NOTE
+        return out
+
+
+def _inputs_on_optimal(II, car, ln_opt, sol, maps, corners, L, car_class, you, refused, points_ld) -> dict:
+    L = float(L)
+    v = np.asarray(sol["v"], float)
+    ds = float(ln_opt["ds"])
+    grade = np.asarray(ln_opt["grade"], float)
+    gxt = (np.roll(v, -1) ** 2 - v ** 2) / (2 * G * ds) + grade + car.drag(v)
+    code = sol.get("binding")
+    # WHY only these keys: inputs_on_line takes gy from ks (kinematic, R1)
+    # whatever else the line holds, and without lap_dist it applies no
+    # residual. p_off (A1's measured power) belongs to a driven lap: none here.
+    ln = {"s": np.asarray(ln_opt["s"], float), "ds": ds, "ks": np.asarray(ln_opt["ks"], float), "grade": grade}
+    got = II.inputs_on_line(car, ln, v, gxt, code, maps, None)
+    resid = None
+    if got["steer_residual"] is not None:
+        resid = {"applied": False, "applied_share": 0.0, "note": OPT_RESID_NOTE}
+        got["steer_residual"] = resid
+
+    out_key = {"brake": "brk", "throttle": "thr", "steer": "steer"}
+    why, keep = {}, {}
+    for k in II.INPUT_KEYS:
+        if getattr(maps, k) is None or got[out_key[k]] is None:
+            why[k] = maps.refused.get(k) or f"no {k} map"
+        elif refused and refused.get(k):
+            why[k] = refused[k]                # the map does not reproduce your lap (ideal lap's check)
+        else:
+            keep[k] = np.asarray(got[out_key[k]], float)
+    brk_i, thr_i, steer_i = keep.get("brake"), keep.get("throttle"), keep.get("steer")
+
+    ld = np.asarray(ln_opt["lap_dist"], float)
+    yb = yt = yv = None
+    if you is not None:
+        yld = you["lap_dist"]
+        put = lambda key: None if you.get(key) is None else _periodic_on(ld, yld, you[key], L)   # noqa: E731
+        yb, yt, yv = put("brk"), put("thr"), put("v")
+
+    if points_ld is None:
+        p, near = ld, np.arange(len(ld))
+        at = lambda a: np.asarray(a, float)                       # noqa: E731
+    else:
+        p = np.mod(np.asarray(points_ld, float), L)
+        near = _nearest_on(p, ld, L)
+        at = lambda a: _periodic_on(p, ld, a, L)                  # noqa: E731
+    pts = lambda a, nd: None if a is None else np.round(at(a), nd)   # noqa: E731
+    trace = {"lap_dist": np.round(p, 2), "v_kmh": pts(3.6 * v, 2),
+             "brk_ref": pts(yb, 2), "brk_ideal": pts(brk_i, 2),
+             "thr_ref": pts(yt, 2), "thr_ideal": pts(thr_i, 2),
+             "steer_ref": None, "steer_ideal": pts(steer_i, 4),
+             "mode_ideal": II._trace_mode(got["mode"], near, brk_i is not None, thr_i is not None),
+             "abs_ideal": np.asarray(got["abs"], bool)[near] if brk_i is not None else None,
+             "tc_ideal": np.asarray(got["tc"], bool)[near] if thr_i is not None else None}
+
+    # corner events (brake point, throttle on, full throttle, ...) of the
+    # optimal line next to yours, both on the optimal grid's corridor s.
+    # WHY your speed for your side: your events after YOUR minimum; without
+    # your lap the optimal speed stands in (no "you" events then anyway).
+    crn = _corner_rows_in(corners, L)
+    rows = II.corner_events(ld, L, crn, {"brk_ref": yb, "thr_ref": yt},
+                            {"brk": brk_i, "thr": thr_i,
+                             "mode": II._corner_mode(got["mode"], brk_i is not None, thr_i is not None)},
+                            v if yv is None else yv, v, {}, _window_mask_mod)
+
+    if brk_i is None and thr_i is None:
+        status = "insufficient_data"
+    elif len(keep) == len(II.INPUT_KEYS):
+        status = "ok"
+    else:
+        status = "partial"
+    reason = None if not why else "; ".join(f"{k}: {why[k]}" for k in II.INPUT_KEYS if k in why)
+    note = OPT_INPUTS_NOTE + ("" if refused is not None else OPT_UNCHECKED_NOTE)
+    return {"status": status, "reason": reason,
+            "maps": {k: (None if getattr(maps, k) is None else getattr(maps, k).to_dict()) for k in II.INPUT_KEYS},
+            "reproduce": {"checked": refused is not None, "refused": why, "steer_residual": resid},
+            "steer_residual": resid, "trace": trace, "corners": rows, "car_class": car_class,
+            "lap_dist_frame": "corridor", "note": note}
