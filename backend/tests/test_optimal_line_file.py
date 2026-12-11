@@ -126,6 +126,31 @@ def test_r4_faster_laps_become_extra_starts(ring, tmp_path, monkeypatch):
     assert r["v_t1"]["ok"] and all(T >= r["time_s"] - 1e-6 for T in r["laps"].values())
 
 
+def test_grip_cap_in_run_file_and_compare(ring, tmp_path):
+    """Spec R11: with an envelope below the car's grip every lap's T_d and the
+    optimal line are slower than uncapped (both use the capped car), the cache
+    keeps the envelope and the cap-binding share, compare caps from the cache."""
+    env = {"v_kmh": [50.0, 150.0], "g": [1.0, 1.0]}
+    r = OF.run_file(ring["path"], ring["store"], log=lambda *a: None, layouts=ring["layouts"],
+                    profiles_dir=tmp_path, envelope=env, **RUN_KW)
+    assert r["grip_envelope"] == env and r["cap_binding_share"] > 0.0
+    for k, T in r["laps"].items():
+        assert T > ring["res"]["laps"][k] + 0.05, k
+    assert r["time_s"] > ring["res"]["time_s"] + 0.05
+    assert r["v_t1"]["ok"]
+    back = OF.load_cached(ring["path"], ring["store"], layouts=ring["layouts"], profiles_dir=tmp_path)
+    assert back["grip_envelope"] == env
+    n1, lt = _lap_line(ring, 1)
+    c = OF.compare(ring["store"].car, ring["cor"], ring["topo"], back, n1, [], lap_time_s=lt[1],
+                   public_key=PUBLIC_KEY, sheet={})
+    assert c["driven"]["time_model_s"] == pytest.approx(r["laps"]["1"], abs=1e-3)
+    assert c["cap_binding_share"]["optimal"] > 0.0 and c["cap_binding_share"]["driven"] > 0.0
+    # no envelope (the store has no group reductions): not capped, said so
+    c0 = OF.compare(ring["store"].car, ring["cor"], ring["topo"], ring["res"], n1, [], lap_time_s=lt[1],
+                    public_key=PUBLIC_KEY, sheet={})
+    assert c0["cap_binding_share"] is None and any("not capped" in s for s in c0["notes"])
+
+
 def _lap_line(ring, lap):
     laps, qual = OF.file_laps(ring["path"])
     lines = OF.lap_lines(ring["path"], qual, ring["cor"])

@@ -1,0 +1,77 @@
+"""Spec R11 (12/10/2026): the lateral envelope builder and the capped car."""
+import pickle
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from app import grip_envelope as GE
+from synthetic_ideal import true_car
+
+
+def _red(v_kmh, g):
+    st = SimpleNamespace(v=np.asarray(v_kmh, float) / 3.6, gy=np.asarray(g, float))
+    return SimpleNamespace(laps=[st])
+
+
+def test_p995_per_bin_and_ends_held():
+    rng = np.random.default_rng(1)
+    v = np.concatenate([rng.uniform(100, 110, 5000), rng.uniform(150, 160, 5000)])
+    g = np.concatenate([rng.uniform(0, 1.5, 5000), rng.uniform(0, 2.0, 5000)])
+    env = GE.lateral_envelope([_red(v, g)])
+    assert len(env["v_kmh"]) == 2
+    assert env["g"][0] == pytest.approx(np.percentile(g[:5000], 99.5), abs=1e-3)
+    assert env["g"][1] == pytest.approx(np.percentile(g[5000:], 99.5), abs=1e-3)
+    # ends held: below the lowest / above the highest populated bin
+    assert GE.env_at(env, 50 / 3.6) == pytest.approx(env["g"][0])
+    assert GE.env_at(env, 300 / 3.6) == pytest.approx(env["g"][1])
+    # signed g: |G lat|
+    env2 = GE.lateral_envelope([_red(v, -g)])
+    assert env2["g"] == env["g"]
+
+
+def test_sparse_bins_are_merged():
+    """A bin with < 200 samples is merged into its neighbour (the one with
+    fewer samples; an end bin into its only neighbour)."""
+    v = np.concatenate([np.full(1000, 105.0), np.full(50, 115.0), np.full(1000, 125.0), np.full(30, 135.0)])
+    g = np.concatenate([np.full(1000, 1.0), np.full(50, 3.0), np.full(1000, 1.5), np.full(30, 4.0)])
+    env = GE.envelope_from_samples(v, g)
+    assert all(n >= 200 for n in env["n"])
+    assert sum(env["n"]) == len(v)
+    assert len(env["n"]) == 2
+    assert env["lo_kmh"][0] == 100.0 and env["hi_kmh"][-1] == 140.0
+    # too few samples overall: no envelope
+    assert GE.envelope_from_samples(v[:100], g[:100]) is None
+
+
+def test_no_invented_rise():
+    """The 3-point median smoothing only ever returns measured bin values:
+    no point of the envelope exceeds the largest raw value around it, and an
+    outlier bin is pulled to its neighbours."""
+    rng = np.random.default_rng(2)
+    centres = [85, 95, 105, 115, 125]
+    level = [1.5, 1.6, 2.6, 1.7, 1.8]               # bin 105 an outlier
+    v = np.concatenate([rng.uniform(c - 5, c + 5, 2000) for c in centres])
+    g = np.concatenate([np.full(2000, lv) for lv in level])
+    env = GE.envelope_from_samples(v, g)
+    raw, sm = np.asarray(env["raw_g"]), np.asarray(env["g"])
+    for i in range(len(sm)):
+        assert sm[i] in raw[max(0, i - 1):i + 2]
+    assert sm[2] == pytest.approx(1.7)
+    assert sm[0] == pytest.approx(raw[0]) and sm[-1] == pytest.approx(raw[-1])
+
+
+def test_capped_car_min_and_pickle():
+    car = true_car()
+    env = {"v_kmh": [50.0, 150.0], "g": [2.5, 1.2]}
+    cc = GE.CappedCar(car, env)
+    v = np.linspace(10, 60, 11)
+    z = np.zeros_like(v)
+    Af, Ar = car.axles(v, z, z + 1.0, z)
+    Cf, Cr = cc.axles(v, z, z + 1.0, z)
+    e = GE.env_at(env, v)
+    assert np.allclose(Cf, np.minimum(Af, e)) and np.allclose(Cr, np.minimum(Ar, e))
+    assert cc.kt == car.kt and cc.drag(30.0) == car.drag(30.0)
+    back = pickle.loads(pickle.dumps(cc))
+    assert np.allclose(back.axles(v, z, z + 1.0, z)[0], Cf)
+    assert GE.uncapped(cc) is car and GE.uncapped(car) is car

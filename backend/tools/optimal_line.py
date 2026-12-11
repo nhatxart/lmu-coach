@@ -286,8 +286,13 @@ def report(a) -> int:
               f"T_opt {o['time_model_s']:.3f}  gain {o['line_gain_s']:.3f} s "
               f"[{'-' if rg is None else '%.3f..%.3f' % tuple(rg)}]{' (within uncertainty)' if o['within_uncertainty'] else ''}  "
               f"T_est {r['t_est_s']:.3f}  {ref}\n  converged {c['converged']}  edge-limited "
-              f"{100 * r['edge_limited_share']:.1f} %  driven-width-limited {100 * r['driven_limited_share']:.1f} %  clipped {100 * r['clipped_share']:.1f} %  confidence "
+              f"{100 * r['edge_limited_share']:.1f} %  driven-width-limited {100 * r['driven_limited_share']:.1f} %  "
+              f"cap binds {'-' if not r.get('cap_binding_share') else '%.1f %% (yours %.1f %%)' % (100 * r['cap_binding_share']['optimal'], 100 * r['cap_binding_share']['driven'])}  clipped {100 * r['clipped_share']:.1f} %  confidence "
               f"{r['confidence']}  V-T1 {'ok' if c['v_t1']['ok'] else 'FAILED'}  run {c['elapsed_s']:.0f} s")
+        env = c.get("grip_envelope")
+        if env:
+            print("  grip envelope (R11, p99.5 |G lat|, km/h:g): " + " ".join(
+                f"{v:.0f}:{g:.2f}" for v, g in zip(env["v_kmh"], env["g"])))
         top = sorted(r["corners"], key=lambda x: -x["gain_s"])[:3]
         print("  largest corner gains: " + ", ".join(
             f"{x['name']} {x['gain_s']:+.3f} s{' (within spread)' if x['within_uncertainty'] else ''}" for x in top))

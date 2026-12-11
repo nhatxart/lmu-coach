@@ -36,6 +36,7 @@ from pathlib import Path
 import numpy as np
 from scipy.ndimage import gaussian_filter1d
 
+from . import grip_envelope as GE
 from . import ideal_solver as SV
 from . import line_geometry as LG
 from . import line_validate as lv
@@ -49,6 +50,7 @@ from . import track_topography as tt
 FILE_VERSION = 2
 PUBLIC_MARGIN = 0.995              # = ideal_lap.PUBLIC_MARGIN (spec R7)
 CLIPPED_SHARE_MAX = 0.02           # R3: above this the comparison is low confidence
+CAP_BIND_FRAC = 0.95               # R11 report: a point uses >= this share of the capped lateral capacity
 GAIN_UNCERTAIN_S = 0.3             # R8 D3: a lap gain below this is within the method's uncertainty
 R4_EXTRA_MAX = 3                   # R4: at most 3 extra starts
 R4_MIN_BUDGET_S = 120.0            # the R4 pass gets the rest of the budget, at least this
@@ -324,9 +326,38 @@ def _lst(a, nd=6) -> list:
     return [round(float(v), nd) for v in np.asarray(a, float)]
 
 
+def file_envelope(store, path) -> dict | None:
+    """Spec R11: the lateral envelope of `path`'s fit group (the reductions
+    ideal_store fits the car from), or None when the store cannot give them."""
+    fn = getattr(store, "group_reductions", None)
+    if fn is None:
+        return None
+    try:
+        return GE.lateral_envelope(fn(path))
+    except Exception:
+        return None
+
+
+def cap_binding_share(car, cor: dict, topo, n) -> float:
+    """Share of the line's grid points where the R11 cap binds: the envelope
+    is below the uncapped capacity of an axle AND the point uses at least
+    CAP_BIND_FRAC of the capped lateral capacity (grip-limited there)."""
+    if not isinstance(car, GE.CappedCar):
+        return 0.0
+    sl = _solved(car, cor, topo, n)
+    ln, v = sl["ln"], sl["v"]
+    gy = np.asarray(ln["ks"], float) * v * v / SV.G + np.asarray(ln["gy0"], float)
+    gz = np.clip(np.asarray(ln["kv"], float) * v * v / SV.G + np.asarray(ln["gz0"], float), SV.GZ_MIN, SV.GZ_MAX)
+    # gx 0: the load transfer of the longitudinal demand moves A_j by a few %
+    Af, Ar = GE.uncapped(car).axles(v, np.zeros_like(v), gy, gz)
+    e = car.lat_cap(v)
+    bind = (e < np.minimum(Af, Ar)) & (np.abs(gy) >= CAP_BIND_FRAC * e)
+    return float(np.mean(bind))
+
+
 def run_file(path, store, log=print, *, layouts=None, profiles_dir=None, budget_s: float | None = None,
              workers: int | None = None, max_iter: int | None = None, round_min_gain_s: float | None = None,
-             apex_probes: bool = True, source: str = "sessions") -> dict:
+             apex_probes: bool = True, source: str = "sessions", envelope: dict | None = None) -> dict:
     """The optimal line of one recording (spec R2, R4), written to the cache
     and returned as the cache dict:
     {version, file, file_stamp, fingerprint, track, slug, layout_len_m,
@@ -344,6 +375,13 @@ def run_file(path, store, log=print, *, layouts=None, profiles_dir=None, budget_
     car, info, why = _car(store, path)
     if car is None:
         raise FileRefused(f"no car fit: {why}")
+    # R11: grip capped at what the car has shown, for the optimal line AND
+    # every driven line (T_d, V-T1, R4 starts)
+    env = envelope if envelope is not None else file_envelope(store, path)
+    if env is not None:
+        car = GE.CappedCar(car, env)
+    else:
+        log(f"[optimal-line] {path.name}: no lateral envelope (R11): grip NOT capped")
     laps, qual = file_laps(path)
     if not qual:
         raise FileRefused("no qualifying lap")
@@ -402,6 +440,7 @@ def run_file(path, store, log=print, *, layouts=None, profiles_dir=None, budget_
     if bad:
         log(f"[optimal-line] V-T1 unchecked on laps {sorted(bad)}: {bad}")
     rng = [min(conv_t.values()), max(conv_t.values())] if conv_t else None
+    cap_share = cap_binding_share(car, cor_a, topo_a, n_opt) if env is not None else None
     ident = identify_car(dict(qual[0].meta), qual[0].car_name)
     try:
         from .session_index import file_entry
@@ -426,6 +465,7 @@ def run_file(path, store, log=print, *, layouts=None, profiles_dir=None, budget_
         "best_lap": bk,
         "v_t1": {"ok": not viol and not bad, "violations": {str(k): v for k, v in viol.items()},
                  "unchecked": sorted(int(k) for k in bad)},
+        "grip_envelope": env, "cap_binding_share": None if cap_share is None else round(cap_share, 4),
         "budget_s": budget, "elapsed_s": round(_time.time() - t0, 1),
         "built": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
@@ -544,6 +584,12 @@ def compare(car, cor: dict, topo, cached: dict, lap_lat, corners: list, *, lap_t
     L = float(cor["length_m"])
     notes = []
     conf = "high" if fit_confidence is None else _cap("high", fit_confidence)
+    # R11: the same capped car as the cached run, for both lines
+    env = cached.get("grip_envelope")
+    if env and not isinstance(car, GE.CappedCar):
+        car = GE.CappedCar(car, env)
+    if not env:
+        notes.append("grip not capped at the car's shown lateral envelope (no envelope)")
     n_d, clipped = driven_line(cor, lap_lat)
     n_o = OL.clip_to_bounds(cor, cached["n"])[0]
     you = _solved(car, cor, topo, n_d)
@@ -633,6 +679,9 @@ def compare(car, cor: dict, topo, cached: dict, lap_lat, corners: list, *, lap_t
                     "within_uncertainty": within},
         "corners": out_c, "clipped_share": round(clipped, 4), "edge_limited_share": round(edge_share, 4),
         "driven_limited_share": round(lim_share, 4),
+        "cap_binding_share": None if not env else {
+            "optimal": round(cap_binding_share(car, cor, topo, n_o), 4),
+            "driven": round(cap_binding_share(car, cor, topo, n_d), 4)},
         "converged": bool(cached.get("converged")),
         "t_est_s": None if t_est is None else round(t_est, 3), "public": pub, "public_check": check,
         "confidence": conf, "notes": notes,

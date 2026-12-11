@@ -82,7 +82,8 @@ from .line_geometry import (GY_SIGN, KAPPA_H_SIGMA_M, VERT_SMOOTH_M, _menger, _t
 from .track_corridor import centre_at, world_at
 from .track_topography import _row_centres, cross_slope, lookup_height
 
-OPTIMAL_LINE_VERSION = 1
+# 2 (12/10/2026, spec R11): grip capped at the car's shown lateral envelope
+OPTIMAL_LINE_VERSION = 2
 MODE = "balanced"
 
 # control-point layout (design §5.3 [Opus]: ~8 m in corners, up to ~30 m on straights)
@@ -676,6 +677,10 @@ class _FastCar:
         self._car = car
         self._coef = np.asarray(car.load.coef, float)
         self._memo = None
+        # R11 (12/10/2026): a grip_envelope.CappedCar caps each axle at env(v).
+        # WHY here too: this class recomputes A_j from mu1 / load and would
+        # otherwise bypass the wrapper's axles()
+        self._cap = getattr(car, "lat_cap", None)
 
     def __getattr__(self, k):
         return getattr(self._car, k)
@@ -701,6 +706,9 @@ class _FastCar:
                 lam = np.maximum(base[i] + self._coef[i, 1] * gx, LAM_FLOOR)
                 a = a + 0.5 * mu1[j] * np.maximum(1 - k[j] * (lam - 1) - c[j] * vt, 0.3) * lam
             out.append(a)
+        if self._cap is not None:
+            e = self._cap(v)
+            return np.minimum(out[0], e), np.minimum(out[1], e)
         return out[0], out[1]
 
 

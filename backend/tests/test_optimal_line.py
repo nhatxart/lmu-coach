@@ -338,7 +338,7 @@ def test_result_shape(narrow_run):
         assert k in res, k
     assert res["start"] == "B" or res["start"] in res["starts"]
     assert len(res["n"]) == cor["rows"]
-    assert OL.OPTIMAL_LINE_VERSION == 1
+    assert OL.OPTIMAL_LINE_VERSION == 2              # 2: spec R11 grip cap (12/10/2026)
 
 
 # ── fix round 4: sectors, windows, kinks, pool fallback ─────────────────────
@@ -455,6 +455,80 @@ def test_kink_penalty_gradient():
     e[k] = 1e-4
     fd = (obj.kink(p2 + e)[0] - obj.kink(p2 - e)[0]) / 2e-4
     assert g[k] == pytest.approx(fd, rel=0.02)
+
+
+# ── spec R11: grip capped at the car's shown lateral envelope ────────────────
+
+# true_car corners the 250 / 100 rectangle at ~117-122 km/h on ~1.62 g: an
+# envelope of 2.0 g up to 100 km/h falling to 1.4 g from 110 km/h binds there
+CAP_ENV = {"v_kmh": [60.0, 100.0, 110.0, 200.0], "g": [2.0, 2.0, 1.4, 1.4]}
+
+
+def test_capped_car_fast_view_and_tables():
+    """The cap survives the fast paths: _FastCar(CappedCar).axles equals the
+    wrapper's, and _ChunkedTables (fast) equals demand_tables on the wrapper."""
+    from app import grip_envelope as GE
+    from app import ideal_solver as SV
+    cor, _ = _rect(long=250.0, short=100.0)
+    capped = GE.CappedCar(true_car(), CAP_ENV)
+    ln = LG.line_from_offsets(cor, None, OL.min_curvature(cor))
+    v = np.linspace(15.0, 55.0, 41)
+    gy, gz = np.full_like(v, 1.0), np.zeros_like(v)
+    for gx in (-1.0, 0.0, 0.5):
+        a = capped.axles(v, np.full_like(v, gx), gy, gz)
+        b = OL._FastCar(capped).axles(v, np.full_like(v, gx), gy, gz)
+        assert np.allclose(a[0], b[0], atol=1e-12) and np.allclose(a[1], b[1], atol=1e-12)
+    assert np.all(capped.axles(v, 0 * v, gy, gz)[0] <= GE.env_at(CAP_ENV, v) + 1e-12)
+    vc, _ = SV.corner_limit(capped, ln, OL.MODE)
+    ref = SV.demand_tables(capped, ln, OL.MODE, vc)
+    got = OL._ChunkedTables(capped)(capped, ln, OL.MODE, vc)
+    for k in ("V", "up", "dn", "ok"):
+        assert np.allclose(np.asarray(ref[k], float), np.asarray(got[k], float), atol=1e-9), k
+
+
+def test_grip_cap_slows_the_optimum_and_binds(tmp_path):
+    """A car whose fitted grip exceeds the envelope at corner speed: the
+    capped optimum is slower than the uncapped one, the cap binds on part of
+    the capped line, and the same line's time under the cap is slower too
+    (T_d of a driven line uses the cap: optimal_line_file passes the wrapper
+    to lap_time as well)."""
+    from app import grip_envelope as GE
+    from app import optimal_line_file as OF
+    cor, _ = _rect(long=250.0, short=100.0)
+    cor = OL._arrays(cor)
+    car = true_car()
+    capped = GE.CappedCar(car, CAP_ENV)
+    starts = {"A": OL.min_curvature(cor)}
+    kw = dict(max_iter=15, log=lambda *a: None, apex_probes=False, workers=1)
+    free = OL.optimise(car, cor, None, starts, **kw)
+    cap = OL.optimise(capped, cor, None, starts, **kw)
+    assert cap["time_s"] > free["time_s"] + 0.05, (cap["time_s"], free["time_s"])
+    n_d = _driven_like(cor)
+    assert OL.lap_time(capped, cor, None, n_d) > OL.lap_time(car, cor, None, n_d) + 0.05
+    share = OF.cap_binding_share(capped, cor, None, cap["n"])
+    assert 0.0 < share < 1.0, share
+    assert OF.cap_binding_share(car, cor, None, cap["n"]) == 0.0
+
+
+def test_capped_gradient_matches_differences():
+    """The cap is a min(): where it binds A_j stops depending on the load
+    terms and starts depending on v through env(v). The adjoint's finite
+    differences of the point functions see that switch like the others: the
+    objective's gradient matches central differences (as the window test)."""
+    from app import grip_envelope as GE
+    cor, _ = _rect(long=250.0, short=100.0)
+    cor = OL._arrays(cor)
+    capped = GE.CappedCar(true_car(), CAP_ENV)
+    n = OL.min_curvature(cor)
+    B = OL._basis(cor, OL._knots(cor, n))
+    obj = OL._Objective(capped, cor, None, B, 400, 0.0, lambda *a: None)
+    p = np.asarray(OL.lsq_linear(B, n).x)
+    f, g = obj(p)
+    for j in np.argsort(-np.abs(g))[:3]:
+        e = np.zeros_like(p)
+        e[j] = 1e-3
+        fd = (obj.value(p + e)[0] - obj.value(p - e)[0]) / 2e-3
+        assert g[j] == pytest.approx(fd, rel=0.15, abs=1e-3), (j, g[j], fd)
 
 
 def test_chunked_tables_without_load():
