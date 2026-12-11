@@ -352,6 +352,21 @@ The usable bound becomes DRIVEN WIDTH + MARGIN until a survey confirms the edge:
   New per-side source code 4 = "limited to driven width" where the cap binds; the corridor JSON
   keeps `b_edge_left/right` (the old bound) for the write-up and the UI.
 
+R11 User decision after the Road Atlanta investigation (12/10/2026): CAP GRIP AT WHAT THE CAR HAS
+SHOWN. At T5 the optimum asked 2.43 g at 186 km/h while the car's recordings reached 1.85-2.29 g
+at 160-200 km/h: the fitted grip is extrapolated on lines nobody drove. Rule [Opus details]:
+- Envelope `env(v)` = the p99.5 of |G Force Lat| (kinematic, the quantity the car was fitted on,
+  R1) per 10 km/h speed bin over the qualifying laps of the car's fit group (the same reductions
+  `ideal_store` fits the car from; survey laps excluded), bins with < 200 samples merged into
+  their neighbour, then made non-decreasing-then-smooth only where the data supports it (no
+  invented rise); below the lowest / above the highest populated bin the end value is held.
+- In the optimiser's model (optimal line AND the driven line T_d, so the comparison stays fair)
+  each axle's lateral capacity is `min(A_j(v, ...), env(v))` (a wrapper car; the ideal lap is
+  unchanged).
+- Report per file: the envelope, the share of the optimal line where the cap binds, and the
+  gain / T_est / V-T5 before and after. The cap is not a tolerance: V-T5 and every other limit
+  are unchanged.
+
 ## 12. Left to the builder
 Exact smoothing constants within the stated intents, the control-point layout, the gradient
 method, data structures, test fixtures. Any change to a limit in §4 / §10 goes back to the user.
