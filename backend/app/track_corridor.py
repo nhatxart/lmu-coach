@@ -615,7 +615,8 @@ def _kerb_lookup(paint_layout: dict | None):
 # ── Layout build ─────────────────────────────────────────────────────────────
 
 def build_layout_corridor(samples: list[dict], qualifying: list[bool], survey: list[bool],
-                          length_m: float, paint_layout: dict | None) -> dict:
+                          length_m: float, paint_layout: dict | None,
+                          reach_laps: list[bool] | None = None) -> dict:
     """One layout's corridor (spec §3.4 keys) from per-lap samples
     (corridor_samples, optionally with "file"), each lap's qualifying and
     survey flag, and the topography paint of the layout (None: no kerbs).
@@ -679,6 +680,10 @@ def build_layout_corridor(samples: list[dict], qualifying: list[bool], survey: l
     out = {side: {k: np.zeros(N) for k in ("w", "b", "driven", "reach", "b_edge")}
            for side in ("left", "right")}
     reach_ok = driven | rep([bool(v) for v in survey]).astype(bool)
+    if reach_laps is not None:
+        # an experiment / scoped corridor: only these laps define reach_side
+        # (e.g. one car class); everything else is unchanged
+        reach_ok &= rep([bool(v) for v in reach_laps]).astype(bool)
     for side in out:
         out[side]["w"][:] = np.nan
         out[side]["src"] = np.zeros(N, dtype=int)
@@ -964,7 +969,8 @@ def _retime_and_rebuild(g: dict, lay: dict, paint: dict | None) -> dict:
         else:
             samples.append(old)
     g["samples"] = samples
-    lay = build_layout_corridor(samples, g["qualifying"], g["survey"], g["length_m"], paint)
+    lay = build_layout_corridor(samples, g["qualifying"], g["survey"], g["length_m"], paint,
+                                reach_laps=g.get("reach_laps"))
     n_cross = sum(x is not None for x in cross)
     lay["timing"] = {"retimed": True, "anchor_s": round(anchor, 4),
                      "anchor_from": "crossings" if n_cross else "window_median",
@@ -1029,10 +1035,12 @@ def retime_laps_to_corridor(path, laps: list, layout: dict) -> dict:
 
 
 def build_corridor(files: list[Path], slug: str, display_name: str, survey: dict,
-                   topography: dict | None = None) -> dict | None:
+                   topography: dict | None = None, reach_filter=None) -> dict | None:
     """Every layout's corridor of one track. `topography` (the track's built
     topography, for kerb paint) defaults to data/track_reference/<slug>.
-    topography.json when present. None when no layout could be built."""
+    topography.json when present. None when no layout could be built.
+    `reach_filter(file name) -> bool` (None: every file): only laps of those
+    files define reach_side (R10 experiments; the saved corridors use None)."""
     if topography is None:
         p = topography_path(slug)
         if p.exists():
@@ -1043,9 +1051,11 @@ def build_corridor(files: list[Path], slug: str, display_name: str, survey: dict
     layouts = []
     for g in _collect(files, survey):
         paint = pick_layout(topography, g["length_m"]) if topography else None
+        if reach_filter is not None:
+            g["reach_laps"] = [bool(reach_filter(str(sm.get("file", "")))) for sm in g["samples"]]
         try:
             lay = build_layout_corridor(g["samples"], g["qualifying"], g["survey"],
-                                        g["length_m"], paint)
+                                        g["length_m"], paint, reach_laps=g.get("reach_laps"))
             lay = _retime_and_rebuild(g, lay, paint)
         except CorridorRefused as e:
             print(f"  layout {g['length_m']:.0f} m: refused ({e})")

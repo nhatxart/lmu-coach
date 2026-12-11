@@ -25,9 +25,10 @@ def _row_s(lay):
     return tt._row_centres(lay["length_m"], lay["rows"], lay["row_step_m"])
 
 
-def _assert_r10(lay):
+def _assert_r10(lay, scoped=False):
     """Spec R10 on every row and side: b = min(b_edge, reach + 0.5), src 4
-    exactly where the cap binds; reach >= driven (survey laps only add)."""
+    exactly where the cap binds; reach >= driven (survey laps only add),
+    except in a reach_filter-scoped corridor (scoped=True)."""
     for side in ("left", "right"):
         b = np.asarray(lay[f"b_{side}"], float)
         be = np.asarray(lay[f"b_edge_{side}"], float)
@@ -38,7 +39,8 @@ def _assert_r10(lay):
         cap = rc + tc.DRIVEN_MARGIN_M < be - 2e-3
         assert np.all(src[cap] == 4), side
         assert not np.any(src[~(rc + tc.DRIVEN_MARGIN_M < be + 2e-3)] == 4), side
-        assert np.all(rc >= dv - 1e-9), side
+        if not scoped:
+            assert np.all(rc >= dv - 1e-9), side
 
 
 @pytest.fixture(scope="module", params=[False, True], ids=["plain", "scoring_hold"])
@@ -329,6 +331,26 @@ def test_r10_unknown_edge_not_widened_by_a_survey_lap(plain_group):
     assert np.allclose(np.asarray(lay["b_right"], float)[zone], 1.5, atol=0.05)
     assert np.all(np.asarray(lay["src_right"])[zone] == 1)
     _assert_r10(lay)
+
+
+def test_reach_filter_scopes_reach_only(three):
+    """build_corridor(reach_filter=...): only the accepted files define
+    reach_side; centre, edges and driven_side are unchanged (R10 scope
+    experiment, 12/10/2026; the saved corridors use no filter)."""
+    path, lay = three
+    lay_none = tc.build_corridor([path], "synthetic-corridor-test", "Synthetic", {},
+                                 reach_filter=lambda name: False)["layouts"][0]
+    for k in ("x", "z", "w_left", "w_right", "driven_left", "driven_right", "b_edge_left", "b_edge_right"):
+        assert lay_none[k] == lay[k], k
+    assert np.allclose(lay_none["reach_left"], 0.0) and np.allclose(lay_none["reach_right"], 0.0)
+    _assert_r10(lay_none, scoped=True)
+    # no lap defines reach: every known-edge row is capped at the margin
+    for side in ("left", "right"):
+        src = np.asarray(lay_none[f"src_{side}"])
+        assert np.allclose(np.asarray(lay_none[f"b_{side}"], float)[src == 4], tc.DRIVEN_MARGIN_M)
+    lay_all = tc.build_corridor([path], "synthetic-corridor-test", "Synthetic", {},
+                                reach_filter=lambda name: True)["layouts"][0]
+    assert lay_all["b_left"] == lay["b_left"] and lay_all["b_right"] == lay["b_right"]
 
 
 def test_kerb_left_side(three):
