@@ -755,3 +755,24 @@ def test_default_budget_scales_with_track_length():
     assert OL.default_budget_s(cor) == 900.0
     import inspect
     assert inspect.signature(OL.optimise).parameters["budget_s"].default is None
+
+
+def test_a_tie_goes_to_the_converged_run():
+    """Regression 12/12/2026 (COTA 11/9): the raw sector splice (run None,
+    appended first) and its converged re-run end on the same time; the result
+    is the converged run's, so converged / range come from it."""
+    n = np.zeros(3)
+    cands = [(126.66, 0, "A", n, "converge", 1.0, "A"),
+             (124.9088, 1, "B", n, "splice-raw", 1.0, None),
+             (124.9088, 1, "B", n, "splice", 1.0, "splice"),
+             (125.10, 1, "B", n, "probe0", 1.0, None)]
+    conv = {"A": 126.66, "splice": 124.9088}
+    best = OL._pick_result(cands, conv)
+    assert best[4] == "splice" and best[6] == "splice"
+    assert OL._from_converged_run((best[0], best[6]), conv)
+    # an unconverged re-run does not win the tie: the start order and list order decide, as before
+    best2 = OL._pick_result(cands, {"A": 126.66})
+    assert best2[4] == "splice-raw" and not OL._from_converged_run((best2[0], best2[6]), {"A": 126.66})
+    # a faster raw line still wins over a slower converged one
+    cands.append((124.90, 1, "B", n, "probes-merged", 1.0, None))
+    assert OL._pick_result(cands, conv)[4] == "probes-merged"

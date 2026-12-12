@@ -2012,6 +2012,24 @@ def default_budget_s(cor: dict) -> float:
     return max(BUDGET_MIN_S, BUDGET_S_PER_KM * float(cor["length_m"]) / 1000.0)
 
 
+def _from_converged_run(cands_row, conv_times: dict) -> bool:
+    """True when (T, run) is the final line of a run that converged."""
+    T, run = cands_row
+    return run is not None and run in conv_times and T == conv_times[run]
+
+
+def _pick_result(cands: list, conv_times: dict) -> tuple:
+    """optimise's result among its candidates (T, start order, start, n, via,
+    lambda, run): the fastest; on an equal time, one that is the final line
+    of a converged run, then the start order, then the list order.
+    PREVIOUSLY the key was (T, start order) only: on COTA 11/9 the raw sector
+    splice and its converged re-run ended on the same 124.9088 s, the raw
+    candidate (appended first, run None) won, and the result read "not
+    converged" with no range although a converged run gave that line
+    (12/12/2026)."""
+    return min(cands, key=lambda x: (x[0], 0 if _from_converged_run((x[0], x[6]), conv_times) else 1, x[1]))
+
+
 def optimise(car, cor: dict, topo: dict | None, starts: dict, budget_s: float | None = None,
              log=print, max_iter: int | None = None, round_min_gain_s: float | None = None,
              workers: int | None = None, apex_probes: bool = True) -> dict:
@@ -2221,13 +2239,13 @@ def optimise(car, cor: dict, topo: dict | None, starts: dict, budget_s: float | 
     finally:
         pool.close()
 
-    T_best, _, name_best, n_best, via, lam_res, run = min(cands, key=lambda x: (x[0], x[1]))
+    T_best, _, name_best, n_best, via, lam_res, run = _pick_result(cands, conv_times)
     # converged: the result IS the final line of a run that converged under
     # the 2 ms rule; crit / last_gain only from such a run.
     # PREVIOUSLY they were copied from the splice re-convergence even when the
     # budget had stopped it (COTA 120.676 s, outside time_range_s; review round
     # 5 item 1). Fix: an unconverged best says so (converged False, via).
-    converged = run is not None and run in conv_times and T_best == conv_times[run]
+    converged = _from_converged_run((T_best, run), conv_times)
     crit, last_gain = conv_crit[run] if converged else (None, None)
     n_best, _ = clip_to_bounds(cor, n_best)
     pen_best = lam_res * _smooth_term(_line_fixed(cor, topo, c, n_best, M))
