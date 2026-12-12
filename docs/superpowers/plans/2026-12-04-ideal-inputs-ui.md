@@ -18,7 +18,7 @@
 - The ideal's traces are dashed in `--ghost-ideal`; yours stay solid in `ME_COL`.
 - `INPUTS_VERSION` bumps when the backend output changes (Task 1).
 - Never write repo files with Windows PowerShell Set-Content/Out-File/Add-Content (they re-encode); edit tools or Python `encoding='utf-8', newline='\n'`. No literal user paths in repo files.
-- Commits: `git -c user.name=hoang -c user.email=hoangnhatvn2002@gmail.com commit -m "<subject>" -m "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"`.
+- Commits: `git -c user.name=hoang -c user.email=<author email from git log> commit -m "<subject>" -m "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"`.
 - Tests from the worktree root: `uv run --no-project --with pytest --with fastapi --with duckdb --with numpy --with scipy --with httpx --with pydantic python -m pytest <files> -q -p no:cacheprovider`; UI tests additionally `--with playwright --with uvicorn` (if Playwright's Chromium for that version is missing, install it with `uv run --no-project --with playwright python -m playwright install chromium`; UI tests must RUN, not skip).
 
 ## Review Focus

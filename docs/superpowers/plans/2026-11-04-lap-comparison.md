@@ -21,7 +21,7 @@
 - Scale-aware canvases: draw in panel units and size the bitmap with `panelScale()` exactly as `redrawTraceWithDot` does (it follows the Size setting).
 - Panel Ctrl+scroll (Size) keeps working over the Compare traces: the traces handle only wheel events WITHOUT `ctrlKey`.
 - Comment the why in the file's style (`PREVIOUSLY … Fix:` for changed behaviour). Any module the code reaches through `window.X` is assigned to `window` explicitly.
-- Commit: `git -c user.name=hoang -c user.email=hoangnhatvn2002@gmail.com commit -F <msgfile>` (write the message file UTF-8 without BOM), message ending with `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`.
+- Commit: `git -c user.name=hoang -c user.email=<author email from git log> commit -F <msgfile>` (write the message file UTF-8 without BOM), message ending with `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`.
 - Tests (repo root): backend `uv run --no-project --with pytest --with fastapi --with duckdb --with numpy --with scipy --with httpx --with pydantic python -m pytest backend/tests -q --ignore=backend/tests/ui`; UI `uv run --no-project --with pytest --with fastapi --with duckdb --with numpy --with scipy --with httpx --with pydantic --with "uvicorn[standard]" --with playwright python -m pytest backend/tests/ui -q`.
 
 ## Review Focus

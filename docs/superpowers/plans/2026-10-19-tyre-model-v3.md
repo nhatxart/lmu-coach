@@ -20,7 +20,7 @@
   Recorder tests: `cd recorder; uv run python -m unittest test_recorder_hf`
 - Every v2 key in `build_axle_tire_model()` output and `compute_grip_utilization_for_lap()` output keeps its name and meaning.
 - Comment style: explain WHY for non-obvious choices ("PREVIOUSLY ... Fix:" blocks), as in the existing files.
-- Commits: `git -c user.name=hoang -c user.email=hoangnhatvn2002@gmail.com commit ...` with trailers `Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>` and `Claude-Session: https://claude.ai/code/session_019PwkBbwnBPirt9qzDWznVm`.
+- Commits: `git -c user.name=hoang -c user.email=<author email from git log> commit ...` with trailers `Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>` and `Claude-Session: https://claude.ai/code/session_019PwkBbwnBPirt9qzDWznVm`.
 - Log findings in `DevNotes.md` under `### 10/19/2026` (append bullets; heading already exists).
 
 ## Review Focus

@@ -264,7 +264,7 @@ Root
 - `DESIGN.md` — design tokens/layout/accessibility reference for the redesign.
 - `DevNotes.md` — user's own dev log (not ours; contains the 9/18–9/19 notes on zeroed tables and the viewer error).
 - `data/grip_profiles/*.json` — accumulated profiles (Akkodis ASP #78, Proton #88).
-- `data/track_reference/*.topography.json` (10/25/2026) — per-track topography for the chase view, built by `backend/tools/BUILD_TRACK_REFERENCE.ps1`; read-only at run time. The ones committed so far are paint-only (no recording with `Pos Y` existed yet).
+- `data/track_reference/*.topography.json` (10/25/2026) — per-track topography for the chase view, built by `backend/tools/BUILD_TRACK_REFERENCE.ps1`; read-only at run time. As of the 12/12/2026 rebuild, Barcelona, COTA, Daytona, Road Atlanta and Sarthe have real heights (from recordings with `Pos Y`) and all files carry `camber2`; Fuji, Imola and Sebring are still paint-only (no recording with `Pos Y` yet). The rebuild moved Barcelona and Sarthe from paint-only to heights and shifted COTA / Road Atlanta heights by up to 0.35 / 0.62 m, so ideal-lap grade for recordings without `Pos Y` and the `/trackmap` 3D surface changed on those tracks.
 - `data/track_reference/*.corridor.json` and `survey_laps.json` (12/2026) - per-track corridor and the survey-lap list for the optimal line; read-only at run time (`survey_laps.json` is `{"entries": []}` until a survey lap is listed). `data/track_reference/public_laptimes.json` (the imported public lap-time sheet) is third-party data and is not committed.
 - `.gitattributes` (10/25/2026) — `backend/app/static/vendor/** -text`.
 - `docs/HANDOFF.md` — this file.

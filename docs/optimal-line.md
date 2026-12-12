@@ -178,8 +178,10 @@ gz = kv v^2 / g + gz0,   kv = -kappa_h sin(phi) + kappa_v cos(phi),   gz0 = cos(
 Here gz is the deviation from 1 g, so gz0 <= 0. The total normal term kv v^2/g + gz0 rises with
 speed on a banked turn (Ruling 1). The only solver change (`ideal_solver.py`) is that wherever it
 forms gy from ks and gz from kv, it adds `gy0` / `gz0` from the line, with a default of 0. A driven
-line from `line_of` has neither, so every existing ideal-lap result is unchanged and its tests pass
-untouched. `corner_limit`'s bisection stays valid with constant per-point offsets while |gy0| is
+line from `line_of` has neither, so the solver is unchanged for existing ideal laps and its tests
+pass untouched; the rebuilt topography changes grade on tracks without Pos Y (12/12/2026: Barcelona
+and Sarthe now have real heights instead of paint only, COTA and Road Atlanta heights moved and
+gained camber2), so ideal-lap results for recordings without Pos Y on those tracks shift. `corner_limit`'s bisection stays valid with constant per-point offsets while |gy0| is
 below the grip (R5), and an assertion checks it. The sign of ks was pinned against the recorded
 `G Force Lat` on a synthetic ring (`GY_SIGN = 1`).
 
@@ -425,6 +427,9 @@ were the builder's, open to overturn.
 
 `<grip_profiles>` is `data/grip_profiles` in the repo on the host (the tool's `--profiles-dir`
 default) and `/data/grip_profiles` in the container through the `GRIP_PROFILES_PATH` mount.
+The tool defaults to the repo's `data/sessions` and `data/grip_profiles`. If your `.env` sets
+`LMU_TELEMETRY_PATH` / `GRIP_PROFILES_PATH` to other folders, pass `--sessions` / `--profiles-dir`
+to match, or the container never sees the cache.
 
 ### 4.3 Offline tool vs read-only endpoint
 
@@ -438,7 +443,9 @@ request cannot do that, so the work is split:
 - **Endpoint** (Docker): only reads the cache. A missing or stale cache returns
   `status: not_computed` with the exact tool command to run (`command`, or null when the file name
   cannot be quoted safely in PowerShell). The corridor is returned even without a fit or a cache,
-  so the UI can draw the track edges and show where a survey lap is needed.
+  so the UI can draw the track edges and show where a survey lap is needed. Reading the cache is
+  not free: an uncached `/optimal-line` request loads the recording and runs several full-lap
+  solves (the driven-lap comparison and inputs), a few seconds on first view; responses are cached.
 
 The Docker mounts that matter: `data/track_reference` is mounted **read-only** (`:ro`), because the
 app only reads corridors, topography, the survey list and the public sheet. `data/grip_profiles`
@@ -974,11 +981,12 @@ and T6-7 and is equal at T10. The slip envelopes bind in the free optimum (T5 al
 - **The yaw failure is a model limit, not a data limit and not the soft band** (revised in review
   round 1; it was called a "model / data limit" before the diagnostics above). The recording is
   self-consistent: Yaw Rate = v·kappa(measured line) − beta' to 0.005-0.010 rad/s at 100 Hz and
-  0.009-0.023 on the corridor nodes, well inside 0.03, so the gate is not blocked by the data. The
+  0.009-0.023 on the corridor nodes, below 0.03 (COTA's nodes reach 0.023 rad/s, a margin of
+  ~0.007), so the gate is not blocked by the data. The
   line's v·kappa alone misses the recorded yaw by 0.023-0.049 rad/s: that gap is the body-slip rate
   beta', and the model's yaw sits on that floor (it does not reproduce LMU's beta'). The soft band
-  moves the path's yaw rate by only 0.004-0.013 rad/s (smoothed 0.004-0.011, COTA's two unsolved laps
-  up to 0.014), the floor on the model's own path is within 0.000-0.004 of the floor on the measured
+  moves the path's yaw rate by only raw 0.0055-0.0133 rad/s on solved laps (0.2 s smoothed
+  0.0036-0.0113; COTA's two unsolved laps L6 / L10 up to 0.0184 / 0.0142), the floor on the model's own path is within 0.000-0.004 of the floor on the measured
   line, and a 1 cm band does not lower the yaw error. Izz ±50 % (0.0396-0.0399 on Road Atlanta L11)
   and MF peak slip × 0.7 / × 1.4 (0.0437 / 0.0412) do not move it either. Body-slip RMS model vs
   recorded: 0.5-0.8°. What is left is the model's body-slip dynamics (tyre transient / relaxation,

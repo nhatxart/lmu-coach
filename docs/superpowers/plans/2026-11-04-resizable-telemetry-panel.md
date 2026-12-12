@@ -21,7 +21,7 @@
 - At the `max-width:820px` breakpoint (stacked layout, panel `width:auto`) the splitter is hidden and no inline width is applied.
 - Any module the existing code reaches through `window.X` must be assigned to `window` explicitly (a top-level `const` is not a window property; the mockup shipped a dead A-/A+ because of this).
 - Comment the why, in the file's existing style (`PREVIOUSLY … Fix:` for changed behaviour).
-- Commit: `git -c user.name=hoang -c user.email=hoangnhatvn2002@gmail.com commit -F <msgfile>`, message ending with `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`.
+- Commit: `git -c user.name=hoang -c user.email=<author email from git log> commit -F <msgfile>`, message ending with `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`.
 - UI tests (repo root): `uv run --no-project --with pytest --with fastapi --with duckdb --with numpy --with scipy --with httpx --with pydantic --with "uvicorn[standard]" --with playwright python -m pytest backend/tests/ui -v` (first run: `uv run --no-project --with playwright python -m playwright install chromium`). Backend suite unchanged: same command without the last two `--with` on `backend/tests`.
 
 ## Review Focus

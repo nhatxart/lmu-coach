@@ -17,7 +17,7 @@
 - UI code stays in `backend/app/static/index.html` except `static/car_models.js` and `static/car_models.json` (shared with the exporter, per spec).
 - Chase-view frame: Three `(X, Y, Z) = (map x, height, map z)`; car model nose +X, up +Y, right +Z; `rotation.set(roll, -(course + bodyOff), pitch, 'YZX')`; wheel order FL, FR, RL, RR. Slip angle sign: positive = tyre travelling right of where it points (`/trackmap` `slip_angle`). Lateral offsets right-positive.
 - Canvas/WebGL colours as JS literals synced with `:root` (DESIGN.md); WCAG AA; keyboard operable; sentence case; `prefers-reduced-motion` respected.
-- Comment the why. Commit with `git -c user.name=hoang -c user.email=hoangnhatvn2002@gmail.com commit -F <msgfile>`, message ending in ONE paragraph with both trailers:
+- Comment the why. Commit with `git -c user.name=hoang -c user.email=<author email from git log> commit -F <msgfile>`, message ending in ONE paragraph with both trailers:
   `Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>` / `Claude-Session: https://claude.ai/code/session_019PwkBbwnBPirt9qzDWznVm`.
 - Tests: backend `uv run --no-project --with pytest --with fastapi --with duckdb --with numpy --with scipy --with httpx --with pydantic python -m pytest backend/tests -v`; UI same plus `--with "uvicorn[standard]" --with playwright` on `backend/tests/ui`; recorder untouched.
 
