@@ -173,7 +173,7 @@ def test_cache_matches_a_copy_with_its_mtime_and_stale_is_not_computed(app_env, 
     _run(app_env)
     mount = tmp_path / "mount"
     mount.mkdir()
-    cp = Path_copy = mount / NAME
+    cp = mount / NAME
     shutil.copy2(app_env["path"], cp)
     monkeypatch.setattr(main, "OWN_SESSIONS_DIR", mount)
     assert _get(NAME)["status"] == "ok"
@@ -181,7 +181,7 @@ def test_cache_matches_a_copy_with_its_mtime_and_stale_is_not_computed(app_env, 
     # a coarser clock on the mount: whole seconds
     os.utime(cp, ns=(st.st_atime_ns, (st.st_mtime_ns // 10 ** 9) * 10 ** 9))
     OA._CACHE.clear()
-    assert OF.stamp_matches({"mtime_ns": st.st_mtime_ns, "size": st.st_size}, OF._file_stamp(Path_copy))
+    assert OF.stamp_matches({"mtime_ns": st.st_mtime_ns, "size": st.st_size}, OF._file_stamp(cp))
     assert _get(NAME)["status"] == "ok"
     # touched: stale
     os.utime(cp, ns=(st.st_atime_ns, st.st_mtime_ns + 2 * 10 ** 9))
