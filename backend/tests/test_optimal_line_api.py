@@ -99,7 +99,9 @@ def test_not_computed_before_the_tool_with_the_corridor(app_env, tmp_path, monke
     monkeypatch.setattr(grip_profile, "PROFILES_DIR", tmp_path / "empty")
     j = _get(NAME)
     assert j["status"] == "not_computed", j["reason"]
-    assert j["command"] == f'backend\\tools\\OPTIMAL_LINE.ps1 --file "{NAME}"'
+    # the name on disk: duckdb 1.1.3 on a Windows host writes it lower-cased
+    on_disk = next(app_env["sess"].glob("*.duckdb")).name
+    assert j["command"] == f'backend\\tools\\OPTIMAL_LINE.ps1 --file "{on_disk}"'
     assert j["line"] is None and j["optimal"] is None
     cor = j["corridor"]
     N = app_env["cor"]["rows"]
