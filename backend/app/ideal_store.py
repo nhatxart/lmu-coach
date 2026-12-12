@@ -277,11 +277,22 @@ def group_median(fps: list) -> dict:
     return out
 
 
-def _default_v3_peaks(car_model: str) -> dict | None:
-    """Tyre v3's fitted peak slip per axle, for the knee cross-check only."""
+def _default_v3_peaks(car_model: str, profiles_dir: str | Path | None = None) -> dict | None:
+    """Tyre v3's fitted peak slip per axle, for the knee cross-check only, from
+    the grip profile JSON in `profiles_dir` (None = grip_profile.PROFILES_DIR,
+    read at call time).
+    PREVIOUSLY always grip_profile.load_profile (PROFILES_DIR, the container's
+    /data/grip_profiles): the host tool OPTIMAL_LINE.ps1 passes the repo's
+    data/grip_profiles for the store but found no profile under C:\\data, got
+    no peaks, and so a different fingerprint than the app for the same
+    recording; its caches were never served (12/12/2026)."""
     try:
-        from .grip_profile import load_profile
-        cache = load_profile(car_model).tire_fit_cache or {}
+        from . import grip_profile
+        p = Path(profiles_dir or grip_profile.PROFILES_DIR) / f"{safe_name(car_model)}.json"
+        if not p.exists():
+            return None
+        prof = grip_profile.GripProfile.from_dict(json.loads(p.read_text(encoding="utf-8")))
+        cache = prof.tire_fit_cache or {}
         out = {}
         for ax in ("front", "rear"):
             fit = (cache.get(ax) or {}).get("fit")
@@ -613,8 +624,25 @@ class IdealStore:
         return out
 
 
-def default_store(sessions_dirs: list, profiles_dir: str | Path | None = None) -> IdealStore:
-    """The app's store: <profiles>/ideal_lap (grip_profile.PROFILES_DIR)."""
+def store_for(sessions_dir: str | Path, reference_dir: str | Path | None = None,
+              profiles_dir: str | Path | None = None) -> IdealStore:
+    """THE store, as the app builds it (main._ideal_store) and the host tools
+    must too: the recordings folder, then the kept-laps folder (when given),
+    fits under <profiles>/ideal_lap and tyre-v3 peaks from the grip profile
+    JSON in the SAME <profiles> (None = grip_profile.PROFILES_DIR). One
+    function so the car-fit fingerprint, and with it every cache key, is the
+    same wherever the store is built."""
     from . import grip_profile
-    root = Path(profiles_dir or grip_profile.PROFILES_DIR) / "ideal_lap"
-    return IdealStore(root, sessions_dirs)
+    prof = Path(profiles_dir) if profiles_dir is not None else Path(grip_profile.PROFILES_DIR)
+    dirs = [Path(sessions_dir)] + ([Path(reference_dir)] if reference_dir else [])
+    return IdealStore(prof / "ideal_lap", dirs, v3_peaks=lambda car: _default_v3_peaks(car, prof))
+
+
+def default_store(sessions_dirs: list, profiles_dir: str | Path | None = None) -> IdealStore:
+    """store_for over a list of folders (the first: recordings, a second: kept laps)."""
+    dirs = [Path(p) for p in sessions_dirs]
+    if len(dirs) > 2:
+        from . import grip_profile
+        prof = Path(profiles_dir) if profiles_dir is not None else Path(grip_profile.PROFILES_DIR)
+        return IdealStore(prof / "ideal_lap", dirs, v3_peaks=lambda car: _default_v3_peaks(car, prof))
+    return store_for(dirs[0], dirs[1] if len(dirs) > 1 else None, profiles_dir)

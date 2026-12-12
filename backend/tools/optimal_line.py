@@ -215,9 +215,12 @@ def validate_track(slug: str, files: list[Path], survey: dict) -> dict:
 
 
 def _store(a):
-    from app.ideal_store import default_store
-    dirs = [Path(a.sessions)] + ([Path(a.reference)] if a.reference else [])
-    return default_store(dirs, profiles_dir=a.profiles_dir)
+    # ideal_store.store_for, as the app (main._ideal_store): PREVIOUSLY
+    # default_store, whose tyre-v3 peaks came from grip_profile.PROFILES_DIR
+    # (C:\data\... on the host) instead of --profiles-dir, so the car-fit
+    # fingerprint, and the cache name, differed from the app's (12/12/2026)
+    from app.ideal_store import store_for
+    return store_for(a.sessions, a.reference or None, a.profiles_dir)
 
 
 def _files(a) -> list[Path]:

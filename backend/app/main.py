@@ -1494,11 +1494,12 @@ _IDEAL_STORES = _LRU(4)
 
 def _ideal_store():
     from . import grip_profile
-    from .ideal_store import IdealStore
+    from .ideal_store import store_for
     key = (str(OWN_SESSIONS_DIR), str(REFERENCE_LAPS_DIR), str(grip_profile.PROFILES_DIR))
     if key not in _IDEAL_STORES:
-        _IDEAL_STORES[key] = IdealStore(Path(grip_profile.PROFILES_DIR) / "ideal_lap",
-                                        [OWN_SESSIONS_DIR, REFERENCE_LAPS_DIR])
+        # ideal_store.store_for: the same construction as the host tools
+        # (OPTIMAL_LINE.ps1), so their caches carry this store's fingerprint
+        _IDEAL_STORES[key] = store_for(OWN_SESSIONS_DIR, REFERENCE_LAPS_DIR, grip_profile.PROFILES_DIR)
     return _IDEAL_STORES[key]
 
 
