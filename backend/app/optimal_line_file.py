@@ -698,18 +698,22 @@ def public_check(public_key: dict | None, lap_time_s: float | None, t_est_s: flo
 
 def compare(car, cor: dict, topo, cached: dict, lap_lat, corners: list, *, lap_time_s: float | None = None,
             public_key: dict | None = None, sheet: dict | None = None,
-            fit_confidence: str | None = None) -> dict:
+            fit_confidence: str | None = None, inputs: dict | None = None) -> dict:
     """The analysed lap's line (lap_lat: n per corridor row, unclipped, from
     lap_lines) against the cached optimal line, under the same plain model
     (§6). `corners`: [(n, name, s0, s1)] in corridor s (corner_windows).
     `lap_time_s`: the lap's recorded time (R7's T_est); `public_key` (default
     cached['public_key']) and `sheet` (the public sheet's data; None = the
     imported file) for the public grounding.
+    `inputs` (Task 8, design §7): {maps (ideal_inputs.InputMaps of the file,
+    file_input_maps), car_class, you (you_inputs of the analysed lap, or
+    None), refused (reproduce_refusals of the lap's /ideal-lap block, or
+    None), reason (why there are no maps)}; None: no `inputs` in the result.
 
     Returns {driven {time_model_s}, optimal {time_model_s, line_gain_s,
     line_gain_range_s, within_uncertainty}, corners [...], clipped_share,
     edge_limited_share, converged, t_est_s, public, public_check, confidence,
-    notes}."""
+    notes, inputs}."""
     cor, topo = OL._arrays(cor), OL._arrays(topo)
     L = float(cor["length_m"])
     notes = []
@@ -802,6 +806,23 @@ def compare(car, cor: dict, topo, cached: dict, lap_lat, corners: list, *, lap_t
             "extrapolated": bool(extrap_rows[rmask].any()),
         })
 
+    # Task 8 (design §7): the file's input maps on the optimal line, from the
+    # same solve as its time (opt), corner events next to yours. Every corner
+    # window gets a row (the inputs' own rule), gain_s from the rows above.
+    inp = None
+    if inputs is not None:
+        if inputs.get("maps") is None:
+            from . import ideal_inputs as II
+            inp = II._empty_block(inputs.get("reason") or "no input maps for this recording")
+            inp["note"] = OL.OPT_INPUTS_NOTE
+        else:
+            gains = {r["n"]: r["gain_s"] for r in out_c}
+            crn = [{"kind": "corner", "n": k, "name": name, "s0": s0, "s1": s1, "where": None,
+                    "gain_s": gains.get(k)} for (k, name, s0, s1) in corners]
+            inp = OL.inputs_on_optimal(car, opt["ln"], {"v": opt["v"], "binding": opt["binding"]},
+                                       inputs["maps"], crn, L, inputs.get("car_class") or "",
+                                       you=inputs.get("you"), refused=inputs.get("refused"))
+
     t_est = None if lap_time_s is None else float(lap_time_s) - gain
     pk = public_key if public_key is not None else cached.get("public_key")
     pub, check = public_check(pk, lap_time_s, t_est, sheet)
@@ -827,5 +848,91 @@ def compare(car, cor: dict, topo, cached: dict, lap_lat, corners: list, *, lap_t
             "driven": round(float(np.mean(you["binding"] == "yaw")), 4)},
         "converged": bool(cached.get("converged")),
         "t_est_s": None if t_est is None else round(t_est, 3), "public": pub, "public_check": check,
-        "confidence": conf, "notes": notes,
+        "confidence": conf, "notes": notes, "inputs": inp,
     }
+
+
+# ── inputs on the optimal line: what compare's `inputs` needs (Task 8) ───────
+
+def file_input_maps(path, store) -> dict:
+    """compare's `inputs` without `you` / `refused`: {maps, car_class, reason}.
+    The maps as the ideal lap fits them (ideal_lap.build_ideal_lap: the file's
+    reduction, pooled over the group below ideal_inputs.MIN_FILE_LAPS
+    qualifying laps, the same car key), so ideal_inputs' map cache is shared
+    with /ideal-lap. Never raises: a failure is maps None with its reason."""
+    from . import ideal_inputs as II
+    path = Path(path)
+    car, info, why = _car(store, path)
+    if car is None:
+        return {"maps": None, "car_class": "", "reason": why}
+    try:
+        red = store._reduction(path)
+        group = []
+        if len(list(getattr(red, "laps", None) or [])) < II.MIN_FILE_LAPS:
+            group = getattr(store, "group_reductions", lambda p: [])(path)
+        maps = II.fit_input_maps(red, group, car, car_key=(str(path), info.get("fingerprint")))
+    except Exception as exc:
+        return {"maps": None, "car_class": "", "reason": f"ideal inputs failed: {type(exc).__name__}: {exc}"}
+    return {"maps": maps, "car_class": getattr(red, "car_class", "") or "", "reason": None}
+
+
+def you_inputs(lap, cor: dict) -> dict | None:
+    """Your lap's pedals and speed per sample on the corridor: {lap_dist
+    (corridor s, from the 100 Hz positions as lap_lines places them), brk, thr
+    (% pedal, 0.2 s smoothed like ideal_inputs.driven_on_line), v (m/s)}.
+    `lap` from file_laps (retimed by lap_lines). None without positions."""
+    from .ideal_state import smooth
+    ch = lap.channels
+    if "Pos X" not in ch or "Pos Z" not in ch or getattr(lap, "lap_dist_raw", None) is None:
+        return None
+    s, _ = tcor.project_on_corridor(cor, lap.lap_dist_raw, ch["Pos X"], ch["Pos Z"])
+    t = np.asarray(lap.time_s, float)
+    hz = 1.0 / float(np.median(np.diff(t))) if len(t) > 1 else tcor.CORRIDOR_GRID_HZ
+    k = max(1, int(round(0.2 * hz)))                     # 0.2 s, as SMOOTH_N at 50 Hz
+
+    def pedal(name):
+        if name not in ch:
+            return None
+        a = np.nan_to_num(np.asarray(ch[name], float))
+        if len(a) and np.nanmax(a) <= 1.5:              # 0-1 -> % (ideal_state.lap_raw)
+            a = a * 100
+        return smooth(a, k)
+
+    v = np.nan_to_num(np.asarray(ch["Ground Speed"], float)) / 3.6 if "Ground Speed" in ch else None
+    return {"lap_dist": np.asarray(s, float), "brk": pedal("Brake Pos"), "thr": pedal("Throttle Pos"),
+            "v": None if v is None else smooth(v, k)}
+
+
+def compare_inputs(path, store, lap, cor: dict, *, ideal_inputs_block=None) -> dict:
+    """compare's whole `inputs` argument for one lap: the file's maps
+    (file_input_maps), your lap on the corridor (you_inputs) and the refusals
+    of your lap's /ideal-lap inputs block (reproduce_refusals).
+    `ideal_inputs_block`: that block when the caller has it; None: built here
+    (ideal_lap.build_ideal_lap, cached there, its maps the same cache entry).
+    WHY the ideal lap's check: whether a map reproduces your lap is decided
+    once, on your line; an input it refuses there is not served on the
+    optimal line either (the /ideal-lap block's own rule). Never raises."""
+    got = file_input_maps(path, store)
+    try:
+        got["you"] = you_inputs(lap, cor)
+    except Exception:                       # no "you" side; the optimal side stands alone
+        got["you"] = None
+    blk = ideal_inputs_block
+    if blk is None and got["maps"] is not None:
+        try:
+            from .ideal_lap import build_ideal_lap
+            blk = build_ideal_lap(Path(path), int(lap.lap_number), store).get("inputs")
+        except Exception:
+            blk = None
+    got["refused"] = reproduce_refusals(blk)
+    return got
+
+
+def reproduce_refusals(ideal_inputs_block: dict | None) -> dict | None:
+    """{input: reason} of the inputs your lap's /ideal-lap block serves no
+    ideal trace for (its reproduce.refused: no map, refused, or the map does
+    not reproduce your lap); None when there is no such block to read."""
+    rep = (ideal_inputs_block or {}).get("reproduce") if isinstance(ideal_inputs_block, dict) else None
+    if not isinstance(rep, dict) or not isinstance(rep.get("refused"), dict):
+        return None
+    return dict(rep["refused"])

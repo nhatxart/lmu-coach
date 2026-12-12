@@ -377,3 +377,91 @@ def test_public_grounding_flags_a_t_est_below_the_reference(ring, tmp_path):
     c = OF.compare(ring["store"].car, ring["cor"], ring["topo"], ring["res"], n1, [], lap_time_s=lt[1],
                    public_key=PUBLIC_KEY, sheet=_sheet(tmp_path, lt[1] * 0.8))
     assert c["public_check"] == "ok" and c["t_est_s"] == pytest.approx(lt[1] - c["optimal"]["line_gain_s"], abs=1e-3)
+
+
+def test_compare_carries_inputs_on_the_optimal_line(ring):
+    """Task 8 wiring: compare's `inputs` block from the same solve as the
+    optimal time; one corner row per window, yours next to the optimal's;
+    no maps -> the block's own insufficient_data with the reason."""
+    from test_ideal_inputs_line import fitted_maps
+    laps, qual = OF.file_laps(ring["path"])
+    lines = OF.lap_lines(ring["path"], qual, ring["cor"])
+    lap = next(l for l in qual if int(l.lap_number) == 1)
+    you = OF.you_inputs(lap, ring["cor"])
+    assert you is not None and len(you["lap_dist"]) == len(lap.time_s) and you["thr"] is not None
+    corners = OF.corner_windows("Synthetic Hill Ring", "", ring["res"]["layout_len_m"], ring["cor"], ring["topo"],
+                                lines[1])
+    kw = dict(lap_time_s=lap.lap_time_s, public_key=PUBLIC_KEY, sheet={})
+    c = OF.compare(ring["store"].car, ring["cor"], ring["topo"], ring["res"], lines[1], corners,
+                   inputs={"maps": fitted_maps(), "car_class": "LMGT3", "you": you, "refused": {}}, **kw)
+    b = c["inputs"]
+    assert b["status"] in ("ok", "partial"), b["reason"]
+    assert b["steer_residual"]["applied"] is False
+    assert [r["n"] for r in b["corners"]] == [k for k, *_ in corners]
+    gains = {r["n"]: r["gain_s"] for r in c["corners"]}
+    assert all(r["gain_s"] == gains.get(r["n"]) for r in b["corners"])
+    assert b["trace"]["thr_ref"] is not None and len(b["trace"]["lap_dist"]) == len(b["trace"]["v_kmh"])
+    # the trace's speed is the optimal line's (the same solve as its time)
+    opt = OF._solved(ring["store"].car, ring["cor"], ring["topo"], OL.clip_to_bounds(ring["cor"], ring["res"]["n"])[0])
+    assert np.allclose(b["trace"]["v_kmh"], np.round(3.6 * opt["v"], 2), atol=1e-9)
+    assert b["trace"]["lap_dist"] == [round(float(x), 2) for x in opt["ln"]["lap_dist"]]
+    # without inputs: none; without maps: the reason
+    assert OF.compare(ring["store"].car, ring["cor"], ring["topo"], ring["res"], lines[1], [], **kw)["inputs"] is None
+    c0 = OF.compare(ring["store"].car, ring["cor"], ring["topo"], ring["res"], lines[1], [],
+                    inputs={"maps": None, "reason": "no qualifying laps in this recording"}, **kw)
+    assert c0["inputs"]["status"] == "insufficient_data"
+    assert c0["inputs"]["reason"] == "no qualifying laps in this recording"
+    # a store without reductions (the fake): maps None with a reason, never raises
+    got = OF.file_input_maps(ring["path"], ring["store"])
+    assert got["maps"] is None and got["reason"]
+
+
+def test_compare_inputs_assembles_maps_you_and_refusals(ring, monkeypatch):
+    """compare_inputs: the maps as the ideal lap fits them (own reduction, the
+    group only below MIN_FILE_LAPS), your lap, and the refusals of your lap's
+    /ideal-lap block, which are not served on the optimal line either."""
+    from types import SimpleNamespace
+    from app import ideal_inputs as II
+    from test_ideal_inputs_line import fitted_maps
+    seen = {}
+
+    class RedStore(FakeStore):
+        def _reduction(self, path):
+            return SimpleNamespace(laps=[1, 2], car_class="LMGT3", car_model="Synthetic GT3")
+
+        def group_reductions(self, path):
+            seen["group"] = True
+            return ["g"]
+
+    def fake_fit(own, group, car, car_key=None):
+        seen["fit"] = (len(own.laps), list(group), car_key)
+        return fitted_maps()
+    monkeypatch.setattr(II, "fit_input_maps", fake_fit)
+    st = RedStore(ring["store"].car)
+    laps, qual = OF.file_laps(ring["path"])
+    lines = OF.lap_lines(ring["path"], qual, ring["cor"])
+    lap = next(l for l in qual if int(l.lap_number) == 1)
+    blk = {"reproduce": {"refused": {"throttle": "map does not reproduce your lap"}}}
+    got = OF.compare_inputs(ring["path"], st, lap, ring["cor"], ideal_inputs_block=blk)
+    assert seen["fit"] == (2, ["g"], (str(ring["path"]), "f0")) and seen.get("group")
+    assert got["car_class"] == "LMGT3" and got["you"] is not None
+    assert got["refused"] == {"throttle": "map does not reproduce your lap"}
+    corners = OF.corner_windows("Synthetic Hill Ring", "", ring["res"]["layout_len_m"], ring["cor"], ring["topo"],
+                                lines[1])
+    b = OF.compare(st.car, ring["cor"], ring["topo"], ring["res"], lines[1], corners, lap_time_s=lap.lap_time_s,
+                   public_key=PUBLIC_KEY, sheet={}, inputs=got)["inputs"]
+    assert b["status"] == "partial" and b["trace"]["thr_ideal"] is None and b["trace"]["brk_ideal"] is not None
+    assert "throttle" in b["reason"] and b["reproduce"]["checked"] is True
+    # no block to read (the ideal lap refused as a whole): not checked, said in the note
+    got2 = OF.compare_inputs(ring["path"], st, lap, ring["cor"], ideal_inputs_block={"reproduce": None})
+    assert got2["refused"] is None
+    b2 = OF.compare(st.car, ring["cor"], ring["topo"], ring["res"], lines[1], corners, lap_time_s=lap.lap_time_s,
+                    public_key=PUBLIC_KEY, sheet={}, inputs=got2)["inputs"]
+    assert b2["reproduce"]["checked"] is False and OL.OPT_UNCHECKED_NOTE.strip() in b2["note"]
+
+
+def test_reproduce_refusals():
+    assert OF.reproduce_refusals(None) is None
+    assert OF.reproduce_refusals({"reproduce": None}) is None
+    blk = {"reproduce": {"refused": {"throttle": "map does not reproduce your lap: throttle RMS 20.0"}}}
+    assert OF.reproduce_refusals(blk) == {"throttle": "map does not reproduce your lap: throttle RMS 20.0"}

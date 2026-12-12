@@ -270,8 +270,9 @@ def report(a) -> int:
             lap = next(l for l in qual if int(l.lap_number) == bk)
             lines = OF.lap_lines(f, qual, cor)
             corners = OF.corner_windows(c["track"], IL._layout_name(f), c["layout_len_m"], cor, topo, lines[bk])
+            inp = OF.compare_inputs(f, store, lap, cor) if getattr(a, "inputs", False) else None
             r = OF.compare(car, cor, topo, c, lines[bk], corners, lap_time_s=float(lap.lap_time_s),
-                           fit_confidence=info.get("confidence"))
+                           fit_confidence=info.get("confidence"), inputs=inp)
         except Exception as e:                  # one file must not stop the report
             print(f"{f.name}: compare failed ({type(e).__name__}: {e})")
             continue
@@ -316,6 +317,17 @@ def report(a) -> int:
             f"{x['name']} {x['gain_s']:+.3f} s{' (within spread)' if x['within_uncertainty'] else ''}" for x in top))
         for n_ in r["notes"]:
             print(f"  note: {n_}")
+        b = r.get("inputs")
+        if b is not None:
+            print(f"  inputs on the optimal line: {b['status']}{'' if not b['reason'] else ' (' + b['reason'] + ')'}, "
+                  f"checked on your lap {bool((b.get('reproduce') or {}).get('checked'))}")
+            fm = lambda d, k, nd=0: "-" if not d or d.get(k) is None else f"{d[k]:.{nd}f}"   # noqa: E731
+            for cr in b.get("corners") or []:
+                bp, ton, ft = cr.get("brake_point_m"), cr.get("throttle_on"), cr.get("full_throttle")
+                print(f"    {cr['name']:<22} brake pt opt {fm(bp, 'ideal')} you {fm(bp, 'you')} m  "
+                      f"thr on opt {fm(ton, 'ideal_m')} you {fm(ton, 'you_m')} m  "
+                      f"full thr opt {fm(ft, 'ideal_m')} you {fm(ft, 'you_m')} m  "
+                      f"gain {'-' if cr.get('gain_s') is None else '%+.3f s' % cr['gain_s']}")
         rows.append(r)
     ok = all(v for _, v in v_t5)
     print(f"\nV-T5 (no T_est below the public reference x 0.995): {'PASS' if ok else 'FAIL'} "
@@ -333,6 +345,8 @@ def main() -> int:
     ap.add_argument("--all", action="store_true", help="every recording with a car fit and a corridor "
                     "(fresh caches skipped). Expect hours: ~15 min per file up to 5.5 km, ~37 min on Le Mans")
     ap.add_argument("--report", action="store_true", help="best lap vs the optimal line per cached file, V-T5")
+    ap.add_argument("--inputs", action="store_true", help="with --report: the inputs on the optimal line "
+                    "(Task 8), corner events next to yours")
     ap.add_argument("--force", action="store_true", help="rerun even when the cache is fresh")
     ap.add_argument("--budget", type=float, help="seconds per file (default max(900, 162 per km), spec R9)")
     ap.add_argument("--workers", type=int, help="processes (default all cores but two, <= 14)")
