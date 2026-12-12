@@ -43,6 +43,8 @@
   --ghost-1:#F472B6; --ghost-2:#A3E635; --ghost-3:#FB923C; --ghost-4:#A78BFA; --you:#E8ECF6;
 /* the ideal lap's ghost (CMP IDEAL_COL in JS) */
 --ghost-ideal:#67E8F9;
+/* the optimal line and its ghost (CMP OPT_COL in JS) */
+--ghost-optimal:#E879F9;
   /* type */
   --font-ui:'Fira Sans',system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;
   --font-data:'Fira Code',ui-monospace,'Cascadia Mono',Consolas,monospace;
@@ -167,6 +169,12 @@ input[type=range]::-moz-range-thumb{width:14px;height:14px;border-radius:50%;bac
   background:var(--surface-1);border-bottom:1px solid var(--line);}
 .map-toolbar label{font:600 12px var(--font-ui);letter-spacing:.12em;text-transform:uppercase;color:var(--text-3);}
 .map-toolbar select{min-width:210px;}
+/* "Track edges" (CMP.setEdges): the optimal-line corridor on the map, also without a fit */
+.map-toolbar label.map-chk{display:inline-flex;align-items:center;gap:6px;min-height:36px;cursor:pointer;}
+.map-chk input{width:18px;height:18px;accent-color:var(--ghost-optimal);margin:0;}
+.map-edges-msg{font-size:var(--fs-2xs);color:var(--text-2);max-width:360px;line-height:1.3;}
+.map-edges-msg:empty{display:none;}
+.map-edges-msg.refused{color:var(--warn);}
 .legend{margin-left:auto;display:flex;align-items:center;gap:12px;font-size:13px;color:var(--text-2);}
 .legend-bar{width:170px;height:10px;border-radius:6px;border:1px solid var(--line-strong);}
 .map-body{flex:1;min-height:0;position:relative;overflow:hidden;background:var(--map-bg);}
@@ -457,6 +465,23 @@ canvas.cmp-tr.grabbing{cursor:grabbing;}
 .cmp-legend .dash{display:inline-block;width:18px;height:0;border-top:2px dashed var(--ghost-ideal);vertical-align:middle;margin-right:4px;}
 .cmp-legend[hidden]{display:none;}
 .ideal-legend{margin:8px 0 0;font-size:12px;line-height:1.45;color:var(--text-3);}
+/* Optimal line card (CMP.addOptimal; design 2026-12-04-optimal-line §9): reuses
+   the ideal card's classes (head, lines, notes, table); its own accent is
+   --ghost-optimal. Hidden until the button is pressed. */
+#cmp-opt-btn{border-color:var(--ghost-optimal);}
+#cmp-opt-btn[aria-busy="true"]{opacity:.8;}
+#cmp-optimal{min-width:0;}
+#cmp-optimal[hidden]{display:none;}
+.opt-head b{color:var(--ghost-optimal);}
+.opt-cmd{display:block;margin-top:6px;padding:6px 8px;border-radius:var(--r-sm);background:var(--surface-3);
+  font:500 12px/1.4 var(--font-data);color:var(--text);overflow-wrap:anywhere;user-select:all;}
+.opt-flag{display:inline-block;margin:2px 4px 0 0;padding:0 6px;border-radius:999px;border:1px solid var(--line-strong);
+  font:600 11px/1.6 var(--font-ui);color:var(--text-2);white-space:nowrap;cursor:help;}
+.opt-flag.warn{color:var(--warn);border-color:rgba(251,191,36,.5);}
+.opt-tbl col.c-name{width:30%;} .opt-tbl col.c-time{width:24%;} .opt-tbl col.c-lim{width:46%;}
+.opt-tbl td.lines{font-family:var(--font-ui);}
+.opt-inp{list-style:none;margin:3px 0 0;padding:0;font-family:var(--font-ui);font-size:var(--fs-xs);color:var(--text);}
+.opt-inp li{padding:1px 4px 1px 10px;border-left:2px solid var(--ghost-optimal);margin-top:2px;overflow-wrap:anywhere;}
 .ideal-legend b{color:var(--text-2);font-weight:600;}
 /* narrow docked panel: tighter cells; wide: the name column needs less */
 .ideal-tbl thead th{overflow-wrap:normal;}   /* headers break between words, never inside one */
@@ -666,6 +691,11 @@ canvas.trace{display:block;width:100%;background:var(--surface-1);border:1px sol
         <button type="button" id="view-top" role="radio" aria-checked="true" tabindex="0" aria-keyshortcuts="V" onclick="setView('top')">Top-down</button>
         <button type="button" id="view-chase" role="radio" aria-checked="false" tabindex="-1" aria-keyshortcuts="V" onclick="setView('chase')">Chase</button>
       </div>
+      <!-- The optimal line's corridor (CMP.setEdges): measured edges solid,
+           driven-only / unknown dashed (a survey lap there would help), the
+           driven-width limit of R10 dotted. Works without a car fit. -->
+      <label class="map-chk" title="The track edges the optimal line uses: solid where measured, dashed where only driven or unknown (drive a survey lap there), dotted where limited to the width driven"><input type="checkbox" id="map-edges" onchange="CMP.setEdges(this.checked)" aria-describedby="map-edges-msg">Track edges</label>
+      <span class="map-edges-msg" id="map-edges-msg" role="status" aria-live="polite"></span>
       <div class="legend" aria-label="Overlay legend"><span id="leg-lo">Brake</span><span class="legend-bar" id="leg-bar"></span><span id="leg-hi">Throttle</span></div>
     </div>
 
@@ -919,9 +949,19 @@ canvas.trace{display:block;width:100%;background:var(--surface-1);border:1px sol
           <div class="ideal-actions">
             <button type="button" id="cmp-ideal-btn" onclick="CMP.addIdeal()" aria-describedby="ideal-msg"><svg class="i sm" aria-hidden="true"><use href="#i-sparkles"/></svg>Ideal lap (this car, this line)</button>
             <button type="button" id="ideal-cancel" class="ghost" onclick="CMP.cancelIdeal()" hidden>Cancel</button>
+            <button type="button" id="cmp-opt-btn" onclick="CMP.addOptimal()" aria-controls="cmp-optimal" title="The fastest line through the track edges for this car under the same model, as a ghost with a corner table">Optimal line</button>
           </div>
           <div class="ideal-msg" id="ideal-msg" role="status" aria-live="polite"></div>
           <div id="ideal-body"></div>
+        </section>
+        <!-- Optimal line (CMP.addOptimal; design 2026-12-04-optimal-line-design.md
+             §9, R7, R8 D3, R10): the corridor and the optimal line on the map,
+             its ghost and speed trace, the headline range, the public
+             reference and a per-corner table. Filled by CMP.renderOptimal. -->
+        <section class="card" id="cmp-optimal" aria-labelledby="h-cmp-optimal" hidden>
+          <h3 class="sec" id="h-cmp-optimal">Optimal line<span class="sec-unit" id="opt-lapref"></span></h3>
+          <div class="ideal-msg" id="opt-msg" role="status" aria-live="polite"></div>
+          <div id="opt-body"></div>
         </section>
         <!-- Traces over YOUR lap distance, one shared zoom window (CMP.view).
              Each canvas is focusable: the hint below says how to drive it. -->
@@ -3149,6 +3189,10 @@ const MAX_GHOSTS=PALETTE.length;
 // now cyan #67E8F9, none of the ghost slots, you, warn, throttle or brake;
 // 11.8:1 on --surface-2. Keep in sync with :root --ghost-ideal and DESIGN.md.
 const IDEAL_COL='#67E8F9';
+// The optimal line and its ghost (:root --ghost-optimal; design 2026-12-04
+// §9). Fuchsia: none of the ghost slots, the ideal's cyan, you, warn,
+// throttle or brake. Keep in sync with :root --ghost-optimal and DESIGN.md.
+const OPT_COL='#E879F9';
 const GREY='rgba(120,132,156,0.32)';
 const EST='Estimate from 10 Hz position and game lap distance';
 const ANCHOR_S=1;      // seconds before your closing line over which the delta joins the official lap-time difference (attach)
@@ -3164,10 +3208,17 @@ const st={
   ideal:null,       // the ideal lap of your lap: {state:'ok'|'refused'|'error', lap, res?, g?, msg?}
   idealReq:null,    // the request in flight: {gen, lap, ctrl (AbortController), t0, timer}
   inpHover:null,    // a hovered / focused corner input line: {brk: [{s, who}] | null, thr: ... } (inputHover)
+  // the optimal line (addOptimal / setEdges): the /optimal-line response of
+  // your lap {gen, lap, state: 'loading'|'ok'|'not_computed'|'insufficient_data'|'error', res, msg, ctrl, promise}
+  opt:null,
+  optOn:false,      // the button was pressed for this lap: card, corridor and (when ok) the ghost
+  optBusy:false,
+  edges:false,      // the map's "Track edges" toggle (kept across laps)
 };
-const plainGhosts=()=>st.ghosts.filter(g=>!g.ideal);
-// "Ideal", else G1..G4 over the ordinary ghosts (the ideal does not shift their numbers)
-const gLabel=g=>g.ideal?'Ideal':`G${plainGhosts().indexOf(g)+1}`;
+// the four ghost slots: neither the ideal lap nor the optimal line takes one
+const plainGhosts=()=>st.ghosts.filter(g=>!g.ideal&&!g.optimal);
+// "Ideal" / "Optimal", else G1..G4 over the ordinary ghosts (those do not shift their numbers)
+const gLabel=g=>g.ideal?'Ideal':g.optimal?'Optimal':`G${plainGhosts().indexOf(g)+1}`;
 
 // ── small helpers ──
 // Fractional index of value v in a non-decreasing array (clamped to the ends;
@@ -3380,12 +3431,70 @@ const meAtDist=s=>st.me?fAt(st.me.sPrim,s):0;
 const live=()=>st.me&&S.mapData===st.me.d;
 
 // ── 2D map ──
+// The optimal line's corridor (design §9, R10): per side and point the edge's
+// source code (track_corridor src: 0 unknown, 1 driven only, 2 measured, 3
+// measured with a kerb, 4 measured but the usable bound limited to the width
+// driven). Styles: 'solid' (2, 3: measured), 'dashed' (0, 1: only driven or
+// unknown: a survey lap there would firm it up), 'limited' (4: the measured
+// edge faint, the bound the optimiser may use dotted). Older payloads
+// without *_src fall back to *_known (true = measured).
+const EDGE_STYLE={solid:{col:'rgba(232,236,246,0.62)',w:1.3,dash:[]},
+                  dashed:{col:'rgba(251,191,36,0.85)',w:1.4,dash:[6,5]},
+                  limited:{col:'rgba(251,191,36,0.85)',w:1.6,dash:[1.5,3.5]}};
+function edgeStyleAt(cor,side,i){
+  const src=cor[side+'_src'];
+  if(Array.isArray(src)&&src.length===cor[side].length){const v=+src[i];return v===4?'limited':v>=2?'solid':'dashed';}
+  const kn=cor[side+'_known'];return kn&&kn[i]?'solid':'dashed';
+}
+// Runs of one style per side: [{style, i0, i1}] over segments i -> i + 1 (the style of point i).
+function edgeRuns(cor,side){
+  const pts=cor[side]||[],out=[];
+  for(let i=0;i<pts.length-1;i++){
+    const s=edgeStyleAt(cor,side,i),last=out[out.length-1];
+    if(last&&last.style===s&&last.i1===i)last.i1=i+1;else out.push({style:s,i0:i,i1:i+1});
+  }
+  return out;
+}
+function edgeCounts(cor){
+  const c={};
+  ['left','right'].forEach(side=>{c[side]={solid:0,dashed:0,limited:0};edgeRuns(cor,side).forEach(r=>{c[side][r.style]+=r.i1-r.i0;});});
+  return c;
+}
+// The corridor is drawn for the lap on screen when the button was pressed or
+// the map's toggle is on, and the response has one (also without a fit).
+const optCur=()=>st.opt&&st.opt.gen===st.gen?st.opt:null;
+function corridorShown(){const o=optCur();return!!(live()&&(st.edges||st.optOn)&&o&&o.res&&o.res.corridor&&Array.isArray(o.res.corridor.left));}
+function drawCorridor2D(ctx){
+  if(!corridorShown())return;
+  const cor=optCur().res.corridor;
+  const path=(pts,i0,i1)=>{ctx.beginPath();for(let i=i0;i<=i1;i++){const p=pts[i];if(!p)continue;const[sx,sz]=toScreen(p[0],p[1]);i===i0?ctx.moveTo(sx,sz):ctx.lineTo(sx,sz);}ctx.stroke();};
+  ctx.save();ctx.lineCap='butt';
+  ['left','right'].forEach(side=>{
+    const pts=cor[side],bound=cor[side+'_bound'];
+    edgeRuns(cor,side).forEach(r=>{
+      const st_=EDGE_STYLE[r.style];
+      if(r.style==='limited'){
+        // the measured edge, faint; the usable bound (driven width + margin) dotted
+        ctx.strokeStyle='rgba(232,236,246,0.28)';ctx.lineWidth=1;ctx.setLineDash([]);path(pts,r.i0,r.i1);
+        if(Array.isArray(bound)&&bound.length===pts.length){ctx.strokeStyle=st_.col;ctx.lineWidth=st_.w;ctx.setLineDash(st_.dash);path(bound,r.i0,r.i1);}
+        return;
+      }
+      ctx.strokeStyle=st_.col;ctx.lineWidth=st_.w;ctx.setLineDash(st_.dash);path(pts,r.i0,r.i1);
+    });
+  });
+  ctx.restore();
+}
 function drawLines2D(ctx){
   if(!live())return;
+  drawCorridor2D(ctx);                 // the optimal line's track edges, under every line
   st.ghosts.forEach(g=>{
     if(g.ideal)return;                 // the ideal runs on your own line: nothing to draw
     const G=g.L;
-    ctx.save();ctx.strokeStyle=g.col;ctx.globalAlpha=.75;ctx.lineWidth=1.6;ctx.setLineDash([5,4]);ctx.beginPath();
+    ctx.save();ctx.strokeStyle=g.col;
+    // the optimal line: solid, a little wider (it is a line to follow, not a lap)
+    if(g.optimal){ctx.globalAlpha=.9;ctx.lineWidth=2.2;ctx.setLineDash([]);}
+    else{ctx.globalAlpha=.75;ctx.lineWidth=1.6;ctx.setLineDash([5,4]);}
+    ctx.beginPath();
     for(let i=0;i<G.n;i++){const[sx,sz]=toScreen(G.x[i]+g.dx,G.z[i]+g.dz);i?ctx.lineTo(sx,sz):ctx.moveTo(sx,sz);}
     ctx.stroke();ctx.restore();
   });
@@ -3653,12 +3762,16 @@ function renderList(){
         `<div class="cmp-sub">${p?escHtml([(myEntry()||{}).car_model||p.car,p.when].filter(Boolean).join(' · ')):'select a lap'}</div></div><span class="cmp-d">ref</span><span></span></div>`;
   st.ghosts.forEach(g=>{
     const d=live()?deltaAt(g):0;
-    const conf=g.ideal&&st.ideal&&st.ideal.res?st.ideal.res.fit.confidence:null;
-    const sub=g.ideal?`your line · ${escHtml(conf==='low'?'low confidence':(conf||'')+' confidence')}`:rowSub(g);
-    h+=`<div class="cmp-row" data-ghost="${g.id}"${g.ideal?' data-ideal="1"':''}><i class="cmp-sw" style="background:${g.col}"></i><div style="min-width:0"><div class="cmp-t">${rowTitle(g)}</div>`+
-       `<div class="cmp-sub" title="${escHtml(g.ideal?'This car on this lap\'s line, each axle at its grip limit where you were not (expected level)':g.file)}">${sub}</div></div>`+
+    const conf=g.ideal&&st.ideal&&st.ideal.res?st.ideal.res.fit.confidence:
+               g.optimal&&g.res?g.res.confidence:null;
+    const confTxt=escHtml(conf==='low'?'low confidence':(conf||'')+' confidence');
+    const sub=g.ideal?`your line · ${confTxt}`:g.optimal?`model line · ${confTxt}`:rowSub(g);
+    const tip=g.ideal?'This car on this lap\'s line, each axle at its grip limit where you were not (expected level)':
+              g.optimal?'This car on the optimal line, timed by the model (not a recorded lap)':g.file;
+    h+=`<div class="cmp-row" data-ghost="${g.id}"${g.ideal?' data-ideal="1"':''}${g.optimal?' data-optimal="1"':''}><i class="cmp-sw" style="background:${g.col}"></i><div style="min-width:0"><div class="cmp-t">${rowTitle(g)}</div>`+
+       `<div class="cmp-sub" title="${escHtml(tip)}">${sub}</div></div>`+
        `<span class="cmp-d ${dCls(d)}" data-g="${g.id}" title="${escHtml(deltaTitle(g))}">${fmtD(d)}</span>`+
-       `<button type="button" class="cmp-x ghost" onclick="CMP.remove(${g.id})" aria-label="${g.ideal?'Remove the ideal lap':'Remove ghost '+gLabel(g).slice(1)}"><svg class="i sm" aria-hidden="true"><use href="#i-x"/></svg></button></div>`;
+       `<button type="button" class="cmp-x ghost" onclick="CMP.remove(${g.id})" aria-label="${g.ideal?'Remove the ideal lap':g.optimal?'Remove the optimal line':'Remove ghost '+gLabel(g).slice(1)}"><svg class="i sm" aria-hidden="true"><use href="#i-x"/></svg></button></div>`;
   });
   [...st.held,...st.pending].forEach(g=>{
     h+=`<div class="cmp-row pending"><i class="cmp-sw" style="background:${g.col}"></i><div style="min-width:0"><div class="cmp-t">L${g.lap} · ${fmtTime(g.lapTime)}</div>`+
@@ -3823,6 +3936,8 @@ async function add(src,file,lap){
 function remove(id){
   // removing the ideal ghost takes its card content (range, table) with it
   if(st.ghosts.some(g=>g.id===id&&g.ideal)){st.ideal=null;renderIdeal();}
+  // the optimal line's ghost takes its card and its corridor (unless the map toggle is on)
+  if(st.ghosts.some(g=>g.id===id&&g.optimal)){st.optOn=false;renderOptimal();}
   const cnt=()=>st.ghosts.length+st.pending.length+st.held.length,n=cnt();
   st.ghosts=st.ghosts.filter(g=>g.id!==id);st.pending=st.pending.filter(g=>g.id!==id);st.held=st.held.filter(g=>g.id!==id);
   if(cnt()!==n)changed();
@@ -3864,8 +3979,12 @@ function onMainLap(){
   // The ideal lap belongs to the lap it was built on (its line, its corners):
   // a request in flight is cancelled and the ideal ghost and table go.
   endIdealReq(true);st.ideal=null;
+  // so does the optimal line (its corridor is per lap too: refetched below
+  // when the map's toggle is on)
+  if(st.opt&&st.opt.ctrl)try{st.opt.ctrl.abort();}catch(e){}
+  st.opt=null;st.optOn=false;st.optBusy=false;
   st.ghosts=plainGhosts();
-  renderIdeal();
+  renderIdeal();renderOptimal();
   const keep=st.ghosts.concat(st.held);st.held=[];st.ghosts=[];
   if(!S.mapData){st.me=null;st.ghosts=keep;updateRange();changed(false);return;}
   st.me=prepLap(S.mapData,S.lapDur);
@@ -3884,6 +4003,8 @@ function onMainLap(){
     });
   }
   if(st.index||!document.getElementById('body-compare').classList.contains('hidden'))fillFiles();
+  edgesMsg();
+  if(st.edges)loadEdges();
 }
 // Keep the ghosts that fit your lap (class, track, not your lap itself,
 // attach) in front of any added meanwhile. Without an index entry for your
@@ -4201,7 +4322,232 @@ function renderIdeal(keepMsg){
 }
 // A corner window on every trace (the table's corner buttons), 30 m either side.
 function zoomTo(s0,s1){if(!live())return;setView(+s0-30,+s1+30);}
-function onTab(){fillFiles(true);renderList();drawTraces();renderIdeal(true);}
+
+// ── the optimal line (design 2026-12-04-optimal-line-design.md §9, R7, R8 D3, R10) ──
+// GET /sessions/{src}/{file}/optimal-line?lap_number=N only READS the cache of
+// the offline tool (backend/tools/OPTIMAL_LINE.ps1), so it answers in about a
+// second: ok (the line, the comparison), not_computed (the command to run) or
+// insufficient_data (the reason). The corridor comes whenever the track and
+// the frame are known, also without a car fit, so the map's "Track edges"
+// toggle can show where survey laps are needed. One response per lap
+// (st.opt, keyed by st.gen) serves both the button and the toggle.
+// force (the button): a new request unless one is in flight, so pressing it
+// again after running the tool picks up the new cache; the toggle reuses one.
+function fetchOpt(force){
+  const cur=optCur();
+  if(cur&&(cur.state==='loading'||(!force&&cur.state!=='error')))return cur.promise;
+  const o={gen:st.gen,lap:S.lap,state:'loading',res:null,msg:null,ctrl:new AbortController(),promise:null};
+  const src=S.source,file=S.file,lap=S.lap;
+  st.opt=o;
+  o.promise=(async()=>{
+    try{
+      const r=await fetch(`/sessions/${src}/${encodeURIComponent(file)}/optimal-line?lap_number=${lap}`,{signal:o.ctrl.signal});
+      // FastAPI's detail text when there is one, never raw JSON (as addIdeal)
+      if(!r.ok){const t=await r.text();let m=t;try{m=JSON.parse(t).detail||t;}catch(e){}
+        throw new Error(typeof m==='string'?m:JSON.stringify(m));}
+      const res=await r.json();
+      o.res=res;
+      o.state=res.status==='ok'&&res.line&&res.optimal?'ok':res.status==='not_computed'?'not_computed':'insufficient_data';
+      o.msg=res.reason||(res.status==='ok'?'the response has no line':null);
+    }catch(x){o.state='error';o.msg=String(x.message||x).slice(0,200);}
+    return o;
+  })();
+  return o.promise;
+}
+// The ghost: the optimal line's own points and model clock (t from 0 at the
+// line), its speed, and its game lap distance (line.lap_dist: corridor s
+// scaled to the game's lap length), so attach lines it up on YOUR lap
+// distance like any ghost: delta, line offset, speed trace and map marker.
+function optGhost(res,me){
+  const ln=res.line,n=ln.x.length;
+  // heading as /trackmap's (atan2(dz, dx), canvas angle), for the marker and the offset sign
+  const heading=Array.from({length:n},(_,i)=>{const j=Math.min(n-1,i+1),k=j-1;return Math.atan2(ln.z[j]-ln.z[k],ln.x[j]-ln.x[k]);});
+  const d={...me.d,driven_line:{x:ln.x,z:ln.z,heading,lap_dist:ln.lap_dist,t:ln.t,speed:ln.v_kmh}};
+  const T=+res.optimal.time_model_s||((ln.t&&ln.t.length)?ln.t[n-1]:0);
+  return{id:++st.seq,optimal:true,src:S.source,file:S.file,lap:S.lap,lapTime:T,col:OPT_COL,
+         cls:myClass(),model:'',trackKey:myTrack(),d,L:prepLap(d,T),res};
+}
+async function addOptimal(){
+  if(!S.file||!st.me||!live())return refuse('Load a lap first');
+  if(st.ghosts.some(g=>g.optimal))return refuse('The optimal line of this lap is already on screen');
+  if(st.optBusy)return refuse('The optimal line is being loaded');
+  const me=st.me,gen=st.gen;
+  st.optOn=true;st.optBusy=true;setStatus('');
+  renderOptimal();
+  const o=await fetchOpt(true);
+  if(gen!==st.gen||st.me!==me||!live())return{ok:false,reason:'Your lap changed'};   // onMainLap reset it all
+  st.optBusy=false;
+  if(st.opt!==o)return{ok:false,reason:'superseded'};
+  if(o.state==='ok'){
+    const g=optGhost(o.res,me),why=attach(g,me);
+    if(why){o.state='error';o.msg=why;}
+    else st.ghosts.push(g);
+  }
+  changed();renderOptimal();edgesMsg();
+  return o.state==='ok'?{ok:true}:{ok:false,reason:o.msg||o.state};
+}
+// The map's "Track edges" toggle: fetch this lap's response once, draw its corridor.
+function setEdges(on){
+  st.edges=!!on;
+  const cb=document.getElementById('map-edges');if(cb&&cb.checked!==st.edges)cb.checked=st.edges;
+  if(st.edges)loadEdges();
+  edgesMsg();if(S.mapData)drawMap();
+}
+async function loadEdges(){
+  if(!S.file||!live())return;
+  const gen=st.gen,cur=optCur();
+  if(!cur||cur.state==='error'){fetchOpt();edgesMsg();}
+  await optCur().promise;
+  if(gen!==st.gen)return;
+  edgesMsg();if(S.mapData)drawMap();
+}
+const pct=v=>v==null||!isFinite(+v)?'?':`${Math.round(100*v)}`;
+function edgesMsg(){
+  const m=document.getElementById('map-edges-msg');if(!m)return;
+  const o=optCur();let txt='',cls='map-edges-msg';
+  if(st.edges&&live()){
+    if(!o||o.state==='loading')txt='Loading the track edges…';
+    else if(o.res&&o.res.corridor){
+      const cv=o.res.corridor.coverage||{};
+      txt=`Both edges measured on ${pct(cv.both)} % of the lap · dashed: not measured (drive a survey lap there) · dotted: limited to the width driven`;
+    }else{cls+=' refused';txt=o.state==='error'?`Track edges unavailable: ${o.msg}`:`No track edges: ${o.msg||'no corridor for this lap'}`;}
+  }
+  m.className=cls;m.textContent=txt;
+}
+// metres, one decimal, without a trailing ".0"
+const fmtM=v=>String(Math.round(Math.abs(v)*10)/10);
+// Lateral move of the optimal line against yours at one point of a corner,
+// in words: n is + = right of travel; in a left turn the outside is the right.
+function sideWords(turn,you,opt){
+  if(!you||!opt||you.n==null||opt.n==null)return'—';
+  const d=+opt.n-+you.n,wider=turn==='right'?-d:d;
+  if(Math.abs(d)<0.1)return'same line';
+  return`${fmtM(wider)} m ${wider>0?'wider':'tighter'}`;
+}
+// A distance along the lap moved: later / earlier (the optimal's place minus yours).
+const alongWords=(d,later='later',earlier='earlier')=>d==null||!isFinite(+d)?'':Math.abs(d)<0.5?'same place':`${fmtM(d)} m ${d>0?later:earlier}`;
+// The inputs on the optimal line next to yours, one corner (places in corridor s / k = your lap distance).
+function optInputLines(row,k){
+  if(!row)return[];
+  const m=v=>v==null||!isFinite(+v)?null:+v/k;
+  const out=[],put=(name,you,opt)=>{
+    const a=m(you),b=m(opt);if(a==null&&b==null)return;
+    const parts=[];if(a!=null)parts.push(`you ${Math.round(a)} m`);if(b!=null)parts.push(`optimal ${Math.round(b)} m`);
+    const w=a!=null&&b!=null?` (${alongWords(b-a)})`:'';
+    out.push(`${name}: ${parts.join(' · ')}${w}`);
+  };
+  const bp=row.brake_point_m||{},to=row.throttle_on||{},ft=row.full_throttle||{};
+  put('Brake point',bp.you,bp.ideal);
+  put('Throttle on',to.you_m,to.ideal_m);
+  put('Full throttle',ft.you_m,ft.ideal_m);
+  return out;
+}
+const OPT_WARN=/public best|not grounded|leaves the corridor|faster than the optimal|unknown or unstable|did not converge|failed|unavailable/;
+// The card: the button state, the message, and for ok the headline (the
+// range, or "did not converge; no range"), the estimate against the public
+// reference, the model, confidence and notes, and the corner table.
+function renderOptimal(){
+  const card=document.getElementById('cmp-optimal'),btn=document.getElementById('cmp-opt-btn'),
+        body=document.getElementById('opt-body'),ref=document.getElementById('opt-lapref'),msg=document.getElementById('opt-msg');
+  if(!card||!body)return;
+  if(btn){btn.setAttribute('aria-busy',st.optBusy?'true':'false');btn.disabled=!S.file;}
+  card.hidden=!st.optOn;
+  ref.textContent=S.file&&S.lap!=null?`your line: L${S.lap}`:'';
+  const o=optCur();
+  msg.className='ideal-msg';
+  if(!st.optOn){msg.textContent='';body.innerHTML='';return;}
+  if(!o||o.state==='loading'){
+    msg.innerHTML=`<span class="spinner" aria-hidden="true"></span> Loading the optimal line for L${S.lap}…`;body.innerHTML='';return;
+  }
+  const r=o.res||{},hasCor=!!(r.corridor&&Array.isArray(r.corridor.left));
+  const corNote=hasCor?'<div class="ideal-note">The track edges are on the map: solid where measured, dashed where not (a survey lap there would help), dotted where limited to the width driven.</div>':'';
+  if(o.state==='not_computed'){
+    msg.textContent=`The optimal line of this recording is not computed yet.`;
+    body.innerHTML=(r.command
+      ?`<div class="ideal-line">Run on the host, then press Optimal line again:</div><code class="opt-cmd" id="opt-cmd">${escHtml(r.command)}</code>`
+      :`<div class="ideal-line">This file name cannot be put in a command safely: run the tool for this recording by hand (<code>backend\\tools\\OPTIMAL_LINE.ps1 --file …</code>).</div>`)+
+      (r.reason?`<div class="ideal-note">${escHtml(r.reason)}</div>`:'')+corNote;
+    return;
+  }
+  if(o.state==='insufficient_data'||o.state==='error'){
+    msg.className='ideal-msg refused';
+    msg.textContent=o.state==='error'?`Could not load the optimal line: ${o.msg}`:`No optimal line for L${S.lap}: ${o.msg||'no reason given'}`;
+    body.innerHTML=corNote;return;
+  }
+  msg.textContent='';
+  const op=r.optimal||{},gain=+op.line_gain_s,rng=op.line_gain_range_s;
+  const g2=v=>Math.abs(v).toFixed(2);
+  let h;
+  // R8 D3: a gain within the method's uncertainty (or none) is shown, not headlined
+  if(op.within_uncertainty||!(gain>0))
+    h=`<p class="ideal-head opt-head" id="opt-head">No clear gain from the line: <b>${fmtGain(gain)} s</b> under the same model, within the method's uncertainty</p>`;
+  else
+    h=`<p class="ideal-head opt-head" id="opt-head">On the optimal line this car is <b>${g2(gain)} s</b> faster than on your line, under the same model</p>`;
+  const rngTxt=!op.converged?'The optimiser did not converge; no range (its time is an upper bound)':
+    Array.isArray(rng)?`Range ${g2(rng[0])} to ${g2(rng[1])} s over the optimiser's converged starts`:'Fewer than 2 starts converged: no range';
+  h+=`<div class="ideal-line" id="opt-range">${escHtml(rngTxt)}</div>`;
+  const tl=[];
+  if(r.lap_time_s)tl.push(`your L${r.lap_number??S.lap} <b>${fmtTime(r.lap_time_s)}</b>`);
+  if(r.t_est_s!=null)tl.push(`on the optimal line (estimate) <b>${fmtTime(r.t_est_s)}</b>`);
+  if(r.t_est_ideal_s!=null)tl.push(`<span title="The ideal lap's gain plus the line gain: two settings of the same model">ideal lap on it (estimate) <b>${fmtTime(r.t_est_ideal_s)}</b></span>`);
+  if(tl.length)h+=`<div class="ideal-line">${tl.join(' · ')}</div>`;
+  const p=r.public;
+  if(p&&p.reference_s){
+    const what=p.kind==='car'?'public best for this car':'public class reference';
+    const patch=p.patch?` (patch ${escHtml(String(p.patch))}${p.patch_match===false?', not this game version':''})`:'';
+    h+=`<div class="ideal-line" id="opt-public">Estimate ${p.pct_estimate} % of the ${what}${p.band_estimate?` (${escHtml(p.band_estimate)})`:''} · your lap ${p.pct_driven} %${p.band_driven?` (${escHtml(p.band_driven)})`:''} · reference <b>${fmtTime(p.reference_s)}</b>${patch}</div>`;
+  }
+  const conf=r.confidence||'medium',confTxt=conf==='low'?'Low confidence':conf==='high'?'High confidence':'Medium confidence';
+  h+=`<div class="ideal-line"><span class="conf-badge" id="opt-conf" data-conf="${escHtml(conf)}">${confTxt}</span> <span id="opt-model">model ${escHtml(String(op.model||'stage1'))}${op.deterministic?' · deterministic':''}</span></div>`;
+  // notes: the server's, the range note left out (said above); R7's warnings
+  // always visible, added here when the server did not say them
+  // (the server names t_est_ideal_s by its field: said in words here)
+  const notes=(r.notes||[]).filter(t=>!/no range/.test(t))
+    .map(t=>[OPT_WARN.test(t)?'warn':'',t.replace(/^t_est_ideal_s is an estimate/,'The ideal lap on the optimal line is an estimate')]);
+  if(r.public_check==='faster_than_public_best'&&!notes.some(([,t])=>/public best/.test(t)))
+    notes.push(['warn','The estimate beats the public best for this car: almost surely a model error']);
+  if(!p&&!notes.some(([,t])=>/not grounded/.test(t)))
+    notes.push(['warn','No public reference for this car and layout: the result is not grounded']);
+  if(notes.length)h+=`<ul class="ideal-notes">${notes.map(([c,t])=>`<li class="${c}">${escHtml(t)}</li>`).join('')}</ul>`;
+  const inp=r.inputs||null;
+  if(inp&&inp.status==='insufficient_data')h+=`<div class="ideal-note" id="opt-inputs-note">Inputs on the optimal line not available: ${escHtml(inp.reason||'no reason given')}</div>`;
+  else if(inp&&inp.note)h+=`<div class="ideal-note" id="opt-inputs-note">${escHtml(inp.note)}</div>`;
+  if(inp&&inp.status==='partial'&&inp.reason)h+=`<div class="ideal-note">Not on the optimal line: ${escHtml(inp.reason)}</div>`;
+  // per corner (§6, R8 D3): gain with its range, flags; the line's move at
+  // turn-in / apex / exit in words; min speeds and the inputs on a detail row
+  const k=+r.lap_dist_scale>0?+r.lap_dist_scale:1,L=lapLen()||1;
+  const inpRow=new Map(((inp&&inp.corners)||[]).filter(c=>c&&c.n!=null).map(c=>[c.n,c]));
+  const rows=(r.corners||[]).map((c,j)=>{
+    const a=Math.max(0,c.s0/k),b=c.s1>=c.s0?Math.min(L,c.s1/k):L;
+    const nm=idealCornerName({...c,kind:'corner',s0:c.s0/k,s1:c.s1/k});
+    const zoom=`<button type="button" class="ideal-zoom ghost" data-s0="${a.toFixed(1)}" data-s1="${b.toFixed(1)}" onclick="CMP.zoomTo(${a.toFixed(1)},${b.toFixed(1)})" aria-label="Show ${escHtml(nm)} on the graphs (${Math.round(a)} to ${Math.round(b)} m)">${escHtml(nm)}</button>`;
+    const flags=[];
+    if(c.within_uncertainty)flags.push(['','within uncertainty','The gain is smaller than this corner\'s spread over the optimiser\'s starts']);
+    if(c.edge_limited)flags.push(['warn','edge-limited','The optimal line sits on an edge that is not measured or unstable here: a survey lap would firm it up']);
+    if(c.extrapolated)flags.push(['warn','extrapolated','The optimal line runs where no lap drove: the grip and the topography there are extrapolated']);
+    const gr=Array.isArray(c.gain_range_s)?`<div class="sub">${g2(c.gain_range_s[0])}–${g2(c.gain_range_s[1])}</div>`:c.spread_s==null?'<div class="sub">no range</div>':'';
+    const t=`<b>${fmtGain(c.gain_s)}</b>${gr}`;
+    // flags on the full-width detail row: in the gain column they overflowed at the docked width
+    const fl=flags.length?`<div>${flags.map(([cl,tx,ti])=>`<span class="opt-flag ${cl}" title="${escHtml(ti)}">${tx}</span>`).join('')}</div>`:'';
+    const ap=sideWords(c.turn,c.apex&&c.apex.you,c.apex&&c.apex.opt),sh=alongWords(c.apex_shift_m);
+    const line=`Turn-in ${sideWords(c.turn,c.turn_in&&c.turn_in.you,c.turn_in&&c.turn_in.opt)}<br>Apex ${ap}${sh?`, ${sh}`:''}<br>Exit ${sideWords(c.turn,c.exit&&c.exit.you,c.exit&&c.exit.opt)}`;
+    const id=`opt-c${j}`;
+    const il=optInputLines(inpRow.get(c.n),k);
+    const vmin=c.vmin_you_kmh!=null?`Min speed you ${Math.round(c.vmin_you_kmh)} · optimal ${Math.round(c.vmin_opt_kmh)} km/h`:'';
+    return`<tr data-kind="corner"><th scope="row" id="${id}">${zoom}<div class="sub">${c.turn==='left'?'left-hander':c.turn==='right'?'right-hander':''}</div></th>`+
+      `<td class="num">${t}</td><td class="lines">${line}</td></tr>`+
+      `<tr class="ideal-detail"><td colspan="3" headers="${id}">${fl}${vmin}${il.length?`<ul class="opt-inp" aria-label="Inputs at ${escHtml(nm)}">${il.map(x=>`<li>${escHtml(x)}</li>`).join('')}</ul>`:''}</td></tr>`;
+  }).join('');
+  if(rows)h+=`<div class="ideal-tbl-wrap" role="region" aria-label="Optimal line per corner"><table class="ideal-tbl opt-tbl" id="opt-table">`+
+    `<caption>Time the optimal line gains per corner, in seconds, under the same model</caption>`+
+    `<colgroup><col class="c-name"><col class="c-time"><col class="c-lim"></colgroup>`+
+    `<thead><tr><th scope="col">Corner</th><th scope="col">Gain <span>range</span></th><th scope="col">Optimal line vs yours</th></tr></thead>`+
+    `<tbody>${rows}</tbody></table></div>`+
+    `<p class="ideal-legend"><b>Wider / tighter</b>: the optimal line further to the outside / inside of the corner than yours; <b>later / earlier</b>: along the lap. ` +
+    `<b>within uncertainty</b>: smaller than the spread over the optimiser's starts; <b>edge-limited</b>: on an edge no survey confirmed; <b>extrapolated</b>: where no lap drove.</p>`;
+  body.innerHTML=h;
+}
+function onTab(){fillFiles(true);renderList();drawTraces();renderIdeal(true);renderOptimal();}
 
 // The corner input lines (renderIdeal): hover or keyboard focus on a line
 // marks its events on the graphs; leaving it clears them.
@@ -4216,8 +4562,19 @@ function onTab(){fillFiles(true);renderList();drawTraces();renderIdeal(true);}
 })();
 renderList();
 renderIdeal();
+renderOptimal();
 return{
   get ghosts(){return Object.freeze(st.ghosts.slice());},   // read-only view
+  // the optimal line (button "Optimal line", map toggle "Track edges")
+  addOptimal,setEdges,
+  // tests: the state of this lap's response, whether the corridor is drawn
+  // and its segments per side and style (solid / dashed / limited), the
+  // optimal line's points on the map (0 without its ghost), the colour
+  _optimal(){
+    const o=optCur(),g=st.ghosts.find(x=>x.optimal),on=corridorShown();
+    return{state:o?o.state:null,on:st.optOn,edgesToggle:st.edges,corridor:on,edges:on?edgeCounts(o.res.corridor):null,
+           line:g?g.L.n:0,ghost:!!g,col:OPT_COL};
+  },
   // the ideal lap (button "Ideal lap (this car, this line)"): add, cancel the
   // request in flight, zoom the traces to a corner; `ideal` is the last
   // response on screen (null when none), for tests
