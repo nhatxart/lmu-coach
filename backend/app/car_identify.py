@@ -10,9 +10,10 @@ decision U2), identified from a recording's own laps.
                                                                     -> a = |c_r / c_vy|, gain = |c_d / c_vy|
   WHY normalised by c_vy: the wheel's ground velocity is in the tyre's frame
   and its scale against Local Vel is not exactly 1 (Porsche RA: c_vy 0.989);
-  the ratio is the lever arm. Signs are not assumed (the fit has free signs);
-  yaw_sign / steer_sign are the measured conventions against G Force Lat
-  (+ left in a left turn), so the model's r and delta (+ left) compare.
+  the ratio is the lever arm. Signs are not assumed (the fit has free signs).
+- measure_signs(laps): yaw_sign / steer_sign, the conventions of Yaw Rate and
+  Steering Pos against G Force Lat (+ left in a left turn), measured on their
+  own (no geometry fit needed), so the model's r and delta (+ left) compare.
 - identify_mass_inertia(laps, geom): m, Izz, h, downforce from the tyre
   forces (Hypercars; GT3 files mark them unpopulated -> None).
 - car_params(path, store): per file, identified where possible, else the
@@ -37,11 +38,17 @@ GEOM_R2_MIN = 0.95           # below this the kinematic fit is not trusted (spik
 DYN_SMOOTH_S = 0.1           # the spike's yaw-accel smoothing for Izz
 IZZ_RATIO_PRIOR = 0.67       # Izz / (m a b), measured on the Ferrari 499P (spike S1)
 CLASS_PRIORS = {
-    # U2 (12/12/2026): class priors for GT3s, which record no tyre forces
+    # U2 (12/12/2026, the user's decision in the stage-2 spec §10): GT3s, which
+    # record no tyre forces
     "LMGT3": {"m": 1330.0, "h": 0.42},
     "GT3": {"m": 1330.0, "h": 0.42},
-    "Hypercar": {"m": 1100.0, "h": 0.30},   # 499P identified 1113 kg, 0.29-0.30 m
-    "LMP2": {"m": 990.0, "h": 0.30},
+    # Ferrari 499P identified from its tyre forces in spike S1
+    # (docs/superpowers/spikes/optimal-line-stage2/, 1113 kg, h 0.29-0.30 m).
+    # Only reached when a Hypercar file lacks the forces.
+    "Hypercar": {"m": 1100.0, "h": 0.30},
+    # PREVIOUSLY an LMP2 prior (990 kg, 0.30 m) without a source: dropped
+    # (review round 1); an LMP2 now gets the default with source
+    # class_prior_default, visibly not its class's value.
 }
 CLASS_PRIOR_DEFAULT = {"m": 1330.0, "h": 0.42}
 WHEELS = ("FL", "FR", "RL", "RR")
@@ -144,12 +151,62 @@ def identify_geometry(laps) -> dict | None:
         return {"ok": False, "r2_front": r2f, "r2_rear": r2r, "n": n}
     b, a = abs(kr[2] / kr[1]), abs(kf[2] / kf[1])
     gain = abs(kf[3] / kf[1])
-    # conventions (+ left = G Force Lat's sign in a left turn)
-    turning = np.abs(c["gy"]) > 0.3
-    yaw_sign = 1.0 if np.sum(c["r"][turning] * c["gy"][turning]) >= 0 else -1.0
-    steer_sign = 1.0 if np.sum(c["st"][turning] * c["gy"][turning]) >= 0 else -1.0
+    # conventions: measured on their own (measure_signs), else from the fit's rows
+    sg = measure_signs(laps) or {}
+    turning = np.abs(c["gy"]) > SIGN_GY_MIN
+    yaw_sign = sg.get("yaw_sign") or (1.0 if np.sum(c["r"][turning] * c["gy"][turning]) >= 0 else -1.0)
+    steer_sign = sg.get("steer_sign") or (1.0 if np.sum(c["st"][turning] * c["gy"][turning]) >= 0 else -1.0)
     return {"ok": True, "a": float(a), "b": float(b), "wheelbase": float(a + b), "steer_gain": float(gain),
             "steer_sign": steer_sign, "yaw_sign": yaw_sign, "r2_front": float(r2f), "r2_rear": float(r2r), "n": int(n)}
+
+
+SIGN_GY_MIN = 0.3            # g: rows that are clearly turning
+SIGN_AGREE_MIN = 0.8         # share of turning rows that must agree with the sign
+
+
+def measure_signs(laps) -> dict | None:
+    """{yaw_sign, steer_sign, yaw_agree, steer_agree, n}: the conventions of
+    Yaw Rate and Steering Pos against G Force Lat (+ left = G Force Lat's sign
+    in a left turn), on fast (> MIN_SPEED_MS by Local Vel, or Ground Speed),
+    clearly turning (|gy| > SIGN_GY_MIN g) rows. Independent of the geometry
+    fit: needs only Yaw Rate / Steering Pos and G Force Lat. A sign whose
+    turning rows agree less than SIGN_AGREE_MIN is None (not measured)."""
+    r_all, st_all, gy_all = [], [], []
+    for lap in laps:
+        gy = _ch(lap, "G Force Lat")
+        if gy is None:
+            continue
+        vx, vy = body_velocity(lap)
+        if vx is not None:
+            spd = np.hypot(vx, vy)
+        else:
+            gs = _ch(lap, "Ground Speed")
+            if gs is None:
+                continue
+            spd = gs / 3.6
+        r, st = _ch(lap, "Yaw Rate"), _ch(lap, "Steering Pos")
+        n = min(len(gy), len(spd), *(len(x) for x in (r, st) if x is not None))
+        m = (spd[:n] > MIN_SPEED_MS) & (np.abs(np.nan_to_num(gy[:n])) > SIGN_GY_MIN)
+        gy_all.append(gy[:n][m])
+        r_all.append(None if r is None else r[:n][m])
+        st_all.append(None if st is None else st[:n][m])
+    if not gy_all:
+        return None
+    gy = np.concatenate(gy_all)
+    if len(gy) < 50:
+        return None
+    out = {"n": int(len(gy))}
+    for key, parts in (("yaw", r_all), ("steer", st_all)):
+        if any(p is None for p in parts):
+            out[f"{key}_sign"], out[f"{key}_agree"] = None, None
+            continue
+        x = np.concatenate(parts)
+        ok = np.isfinite(x) & (np.abs(x) > 1e-6)
+        same = float(np.mean(np.sign(x[ok]) == np.sign(gy[ok]))) if ok.any() else 0.5
+        agree = max(same, 1.0 - same)
+        out[f"{key}_agree"] = agree
+        out[f"{key}_sign"] = (1.0 if same >= 0.5 else -1.0) if agree >= SIGN_AGREE_MIN else None
+    return out
 
 
 def identify_mass_inertia(laps, geom: dict | None, track_width: float | None = None) -> dict | None:
@@ -216,12 +273,15 @@ def class_prior(car_class: str | None) -> dict:
 
 
 def params_from(geom: dict | None, dyn: dict | None, car_class: str | None, dims: dict | None,
-                s_front: float | None = None) -> dict:
-    """The car parameters with a source per value (identified | class_prior |
-    car_models | car_fit). WHY s_front as the a / b split of the wheelbase
+                s_front: float | None = None, signs: dict | None = None) -> dict:
+    """The car parameters with a source per value (identified | measured |
+    class_prior | class_prior_default | car_models | car_fit | assumed).
+    signs: measure_signs(laps), used for yaw_sign / steer_sign whatever the
+    geometry fit gave. WHY s_front as the a / b split of the wheelbase
     fallback: the ideal-lap CarModel's static front share is b / L by
     definition of a static weight split."""
     pr = class_prior(car_class)
+    pr_src = "class_prior" if (car_class or "") in CLASS_PRIORS else "class_prior_default"
     out, src = {}, {}
     if geom and geom.get("ok"):
         for k in ("a", "b", "steer_gain", "steer_sign", "yaw_sign"):
@@ -234,15 +294,18 @@ def params_from(geom: dict | None, dyn: dict | None, car_class: str | None, dims
         out["steer_gain"], src["steer_gain"] = None, "unknown"
         out["steer_sign"], out["yaw_sign"] = 1.0, 1.0
         src["steer_sign"] = src["yaw_sign"] = "assumed"
+    for k in ("yaw_sign", "steer_sign"):
+        if signs and signs.get(k) is not None:
+            out[k], src[k] = float(signs[k]), "measured"
     if dyn:
         out["m"], src["m"] = dyn["m"], "identified"
         out["h"], src["h"] = dyn["h"], "identified"
         out["izz"], src["izz"] = dyn["izz"], "identified"
         out["downforce_k"], src["downforce_k"] = dyn["downforce_k"], "identified"
     else:
-        out["m"], src["m"] = pr["m"], "class_prior"
-        out["h"], src["h"] = pr["h"], "class_prior"
-        out["izz"], src["izz"] = IZZ_RATIO_PRIOR * pr["m"] * out["a"] * out["b"], "class_prior"
+        out["m"], src["m"] = pr["m"], pr_src
+        out["h"], src["h"] = pr["h"], pr_src
+        out["izz"], src["izz"] = IZZ_RATIO_PRIOR * pr["m"] * out["a"] * out["b"], pr_src
         out["downforce_k"], src["downforce_k"] = None, "car_fit"   # the CarModel's load model carries it
     out["wheelbase"] = out["a"] + out["b"]
     out["izz_over_m"] = out["izz"] / out["m"]
@@ -269,7 +332,8 @@ def car_params(path, store, laps=None) -> dict:
     geom = identify_geometry(laps)
     tw = 0.5 * (float(dims["track_front"]) + float(dims["track_rear"])) if dims else None
     dyn = identify_mass_inertia(laps, geom, tw)
-    out = params_from(geom, dyn, ident.car_class, dims, None if car is None else car.s_front)
+    signs = measure_signs(laps)
+    out = params_from(geom, dyn, ident.car_class, dims, None if car is None else car.s_front, signs=signs)
     out.update(car_class=ident.car_class, car_model=ident.model, geometry_fit=geom, dynamics_fit=dyn,
-               dims_source=dsrc)
+               dims_source=dsrc, signs=signs)
     return out

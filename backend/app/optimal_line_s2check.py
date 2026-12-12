@@ -548,6 +548,10 @@ def fmt_row(r: dict) -> str:
             f"{r['alpha_f_max_deg']:.1f}/{r['alpha_r_max_deg']:.1f} deg | {'PASS' if r['ok'] else 'FAIL'}{wtxt}")
 
 
+def _pct(x) -> str:
+    return "-" if x is None else f"{100 * x:.1f} %"
+
+
 def describe_setup(S: dict) -> list[str]:
     p = S["params"]
     src = p["source"]
@@ -556,7 +560,10 @@ def describe_setup(S: dict) -> list[str]:
              f"  a {p['a']:.3f} m [{src['a']}], b {p['b']:.3f} m [{src['b']}], L {p['wheelbase']:.3f} m, "
              f"steer gain {p['steer_gain'] if p['steer_gain'] is None else round(p['steer_gain'], 4)} rad/unit "
              f"[{src['steer_gain']}] (R2 front {g.get('r2_front', float('nan')):.4f}, rear {g.get('r2_rear', float('nan')):.4f}, "
-             f"n {g.get('n')}), yaw sign {p['yaw_sign']:+.0f}, steer sign {p['steer_sign']:+.0f}",
+             f"n {g.get('n')}), yaw sign {p['yaw_sign']:+.0f} [{src.get('yaw_sign')}], steer sign "
+             f"{p['steer_sign']:+.0f} [{src.get('steer_sign')}] (agree with G Force Lat "
+             f"{_pct((p.get('signs') or {}).get('yaw_agree'))} / {_pct((p.get('signs') or {}).get('steer_agree'))} "
+             f"of turning rows)",
              f"  m {p['m']:.0f} kg [{src['m']}], h {p['h']:.2f} m [{src['h']}], Izz {p['izz']:.0f} kg m2 [{src['izz']}] "
              f"(Izz/m {p['izz_over_m']:.3f} m2), downforce [{src['downforce_k']}]",
              f"  tyre v3 peak slip {S['peaks']} {S['peak_status']}; MF C {S['s2'].C}; DMAX {S['s2'].dmax} rad/s (prior)"]

@@ -104,6 +104,46 @@ def test_no_forces_gives_none_and_class_priors():
     assert p["source"]["izz"] == "class_prior"
 
 
+def _turning_lap(rng, yaw_sign, steer_sign, lateral_vel=False):
+    """Steering and yaw rate that follow the lateral g (a car turning)."""
+    lap = synthetic_lap(rng, yaw_sign=yaw_sign, steer_sign=steer_sign)
+    gy = lap.channels["G Force Lat"]
+    lap.channels["Steering Pos"] = steer_sign * 0.1 * gy + 0.01 * rng.standard_normal(len(gy))
+    if not lateral_vel:
+        for w in CI.WHEELS:
+            del lap.channels[f"Lateral Ground Vel {w}"]
+    return lap
+
+
+@pytest.mark.parametrize("ys,ss", [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0)])
+def test_signs_measured_without_the_geometry_fit(ys, ss):
+    rng = np.random.default_rng(5)
+    laps = [_turning_lap(rng, ys, ss)]
+    assert CI.identify_geometry(laps) is None              # no geometry fit possible
+    sg = CI.measure_signs(laps)
+    assert sg["yaw_sign"] == ys and sg["steer_sign"] == ss
+    assert sg["yaw_agree"] > 0.99 and sg["steer_agree"] > 0.95
+    p = CI.params_from(None, None, "LMGT3", {"wheelbase": 2.5}, signs=sg)
+    assert p["yaw_sign"] == ys and p["steer_sign"] == ss
+    assert p["source"]["yaw_sign"] == "measured" and p["source"]["steer_sign"] == "measured"
+
+
+def test_sign_not_measured_when_rows_disagree():
+    rng = np.random.default_rng(6)
+    lap = synthetic_lap(rng)                                  # Steering Pos independent of G Force Lat
+    sg = CI.measure_signs([lap])
+    assert sg["yaw_sign"] == -1.0
+    assert sg["steer_sign"] is None and sg["steer_agree"] < CI.SIGN_AGREE_MIN
+    p = CI.params_from(None, None, "LMGT3", {"wheelbase": 2.5}, signs=sg)
+    assert p["source"]["steer_sign"] == "assumed"
+
+
+def test_class_without_a_sourced_prior_is_marked_default():
+    p = CI.params_from(None, None, "LMP2", {"wheelbase": 3.0})
+    assert p["m"] == CI.CLASS_PRIOR_DEFAULT["m"] and p["source"]["m"] == "class_prior_default"
+    assert CI.params_from(None, None, "Hypercar", {"wheelbase": 3.15})["source"]["m"] == "class_prior"
+
+
 def test_wheelbase_fallback_from_car_models():
     p = CI.params_from(None, None, "LMGT3", {"wheelbase": 2.5}, s_front=0.44)
     assert p["wheelbase"] == pytest.approx(2.5)
