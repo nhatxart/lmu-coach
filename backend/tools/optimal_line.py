@@ -339,8 +339,43 @@ def report(a) -> int:
     return 0 if ok else 1
 
 
+def stage2_check(a) -> int:
+    """--stage2-check (stage-2 spec 2026-12-11 §5 V-D1): identification with
+    sources, envelopes, then V-D1 per qualifying lap. Needs casadi (the PS1
+    wrapper adds --with casadi)."""
+    from app import optimal_line_s2check as S2
+    store = _store(a)
+    bad = 0
+    for f in _files(a):
+        t0 = time.time()
+        try:
+            S = S2.setup(f, store, a.profiles_dir)
+        except Exception as e:                       # one file must not stop the others
+            print(f"{f.name}: refused ({type(e).__name__}: {e})")
+            continue
+        print(f"\n{f.name}")
+        for line in S2.describe_setup(S):
+            print("  " + line)
+        want = {int(x) for x in a.laps.split(",")} if a.laps else None
+        rows = []
+        print("  V-D1 (yaw <= 0.03 rad/s, lat <= 0.10 g, each limit binds <= 2 %, free_on_line <= lap; steering reported):")
+        for lap in S["qual"]:
+            if want and int(lap.lap_number) not in want:
+                continue
+            r = S2.vd1_lap(S, lap)
+            rows.append(r)
+            print(S2.fmt_row(r), flush=True)
+        ok = [r for r in rows if r.get("ok")]
+        print(f"  V-D1 {f.name[:60]}: {len(ok)}/{len(rows)} laps pass ({time.time() - t0:.0f} s)")
+        bad += len(rows) - len(ok)
+    return 1 if bad else 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--stage2-check", action="store_true", help="stage 2: identification, envelopes, V-D1 "
+                    "per qualifying lap (needs casadi; OPTIMAL_LINE.ps1 adds it)")
+    ap.add_argument("--laps", help="with --stage2-check: only these lap numbers (comma separated)")
     ap.add_argument("--validate", action="store_true", help="V-C1 and V-G on the recordings")
     ap.add_argument("--file", help="one recording (name in --sessions or a path): its optimal line")
     ap.add_argument("--all", action="store_true", help="every recording with a car fit and a corridor "
@@ -362,6 +397,8 @@ def main() -> int:
     ap.add_argument("--reference", default=str(REPO / "data" / "reference_laps"),
                     help="kept laps folder, used once like the topography; \"\" = off")
     a = ap.parse_args()
+    if a.stage2_check:
+        return stage2_check(a)
     if a.file or a.all:
         rc = run_files(a)
         return report(a) or rc if a.report else rc

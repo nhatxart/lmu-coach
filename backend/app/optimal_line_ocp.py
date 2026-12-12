@@ -58,6 +58,10 @@ EXIT_REWARD_M = 200.0            # free windows: time to cover this at the exit 
 BIND_TOL = 0.01                  # a limit binds where the value is within 1 % of it
 REG_DD = 1e-4                    # control regularisation (tiny: s per (rad/s)^2 per node)
 REG_F = 1e-4
+TIME_SCALE = 500.0               # objective scale of the time modes (see solve)
+FX_SOFT_K = 100.0                # drive = softplus(fx): 0.007 g of each at fx = 0
+# second-difference weights (see solve): per unit^2 of r (rad/s), vy (m/s), d (rad), fx (g)
+SMOOTH_W = {"r": 10.0, "vy": 1.0, "d": 100.0, "fx": 1.0}
 N_SMOOTH_M = 3.5                 # = line_geometry.KAPPA_H_SIGMA_M (see line_on_nodes)
 
 
@@ -293,7 +297,7 @@ CTRL_KEYS = ("dd", "fd", "fbf", "fbr")
 def solve(s2: Stage2Car, geo: dict, *, mode: str, idx=None, line: dict | None = None, v_rec=None,
           periodic: bool = False, entry: dict | None = None, exit_reward_m: float = EXIT_REWARD_M,
           init: dict | None = None, limits: bool = True, max_iter: int = 3000, exit_xi=None,
-          print_level: int = 0) -> dict:
+          print_level: int = 0, n_tol: float = 0.0, smooth_w: dict | None = None) -> dict:
     """One OCP solve.
     mode: 'track' (n fixed to line['n'], minimise mean (v - v_rec)^2),
           'free_on_line' (n fixed, minimise time), 'free' (n in the corridor
@@ -303,6 +307,8 @@ def solve(s2: Stage2Car, geo: dict, *, mode: str, idx=None, line: dict | None = 
     first node ({vx, vy, r, d, n, xi}: any subset). Non-periodic time modes
     add the exit reward exit_reward_m / vx(end). init: arrays per state /
     control for the warm start. limits False: no §3.4 limits (V-D3).
+    n_tol > 0 (fixed modes): n within +-n_tol of the line instead of on it
+    (see V-D1 in optimal_line_s2check: the measured line's noise).
     Returns arrays (n_left, xi, vx, vy, r, d, dd, fd, fbf, fbr, af, ar, ay
     (kinematic lateral, m/s^2), fy_g (tyre lateral, g), rdot, sdot, dt),
     time_s (sum of dt), objective, status, ok, iters, secs, bind_mask
@@ -317,6 +323,8 @@ def solve(s2: Stage2Car, geo: dict, *, mode: str, idx=None, line: dict | None = 
     M = len(idx)
     h = geo["ds"]
     fixed = mode in ("track", "free_on_line")
+    band = fixed and n_tol > 0
+    pinned = fixed and not band
     kc = _take(geo["kc"], idx)
     if fixed:
         if line is None:
@@ -338,18 +346,25 @@ def solve(s2: Stage2Car, geo: dict, *, mode: str, idx=None, line: dict | None = 
         P = _take(geo["p"], idx)
         grade, kv = _take(geo["grade"], idx), _take(geo["kv"], idx)
 
-    # variables: per node [vx, vy, r, d, dd, fd, fbf, fbr (, n, xi)]
-    keys = ["vx", "vy", "r", "d", "dd", "fd", "fbf", "fbr"] + ([] if fixed else ["n", "xi"])
+    # variables: per node [vx, vy, r, d, dd, fx, bf (, n, xi)]
+    # WHY one signed longitudinal force fx (drive = softplus(fx) on the rear,
+    # brake = fx - drive, split front bf / rear 1 - bf) and not separate
+    # drive and brake forces: with both free IPOPT kept them on together
+    # (drive 0.4 g against 0.03-0.2 g of brake, RA L11 and the V-D3
+    # rectangle) and converged slowly or not at all.
+    keys = ["vx", "vy", "r", "d", "dd", "fx", "bf"] + ([] if pinned else ["n", "xi"])
     nv = len(keys)
     W = ca.SX.sym("w", nv, M)
     lbx = np.full((nv, M), -np.inf)
     ubx = np.full((nv, M), np.inf)
-    bnd = {"vx": (5.0, 120.0), "d": (-DELTA_MAX, DELTA_MAX), "dd": (-s2.dmax, s2.dmax), "fd": (0.0, np.inf),
-           "fbf": (-np.inf, 0.0), "fbr": (-np.inf, 0.0), "xi": (-1.2, 1.2)}
+    bnd = {"vx": (5.0, 120.0), "d": (-DELTA_MAX, DELTA_MAX), "dd": (-s2.dmax, s2.dmax), "fx": (-3.0, 3.0),
+           "bf": (0.0, 1.0), "xi": (-1.2, 1.2)}
     for i, k in enumerate(keys):
         if k in bnd:
             lbx[i], ubx[i] = bnd[k]
-    if not fixed:
+    if band:
+        lbx[keys.index("n")], ubx[keys.index("n")] = nl - n_tol, nl + n_tol
+    elif not fixed:
         lbx[keys.index("n")] = _take(geo["lo"], idx)
         ubx[keys.index("n")] = _take(geo["hi"], idx)
     if entry:
@@ -371,7 +386,11 @@ def solve(s2: Stage2Car, geo: dict, *, mode: str, idx=None, line: dict | None = 
     F = ca.Function("node", zin, [mdl[k] for k in outs] + lim_e + lim_c)
     Fm = F.map(M)
     row = {k: W[keys.index(k), :] for k in keys}
-    if fixed:
+    fxk = FX_SOFT_K * row["fx"]
+    row["fd"] = (ca.fmax(fxk, 0) + ca.log(1 + ca.exp(-ca.fabs(fxk)))) / FX_SOFT_K
+    fb = row["fx"] - row["fd"]
+    row["fbf"], row["fbr"] = row["bf"] * fb, (1 - row["bf"]) * fb
+    if pinned:
         row["n"] = ca.DM(nl).T
         row["xi"] = ca.DM(psi).T - ca.atan(row["vy"] / row["vx"])
     res = Fm(*([row[k] for k in STATE_KEYS + CTRL_KEYS] + [ca.DM(kc).T, ca.DM(P[0]).T, ca.DM(P[1]).T,
@@ -388,7 +407,7 @@ def solve(s2: Stage2Car, geo: dict, *, mode: str, idx=None, line: dict | None = 
 
     sdot = E["sdot"]
     der = {"vx": E["dvx"], "vy": E["dvy"], "r": E["dr"], "d": row["dd"], "n": E["dn"], "xi": E["dxi"]}
-    link_keys = ["vx", "vy", "r", "d", "xi"] + ([] if fixed else ["n"])
+    link_keys = ["vx", "vy", "r", "d", "xi"] + ([] if pinned else ["n"])
     for k in link_keys:
         x, gk = row[k], der[k] / sdot
         if periodic:
@@ -420,21 +439,47 @@ def solve(s2: Stage2Car, geo: dict, *, mode: str, idx=None, line: dict | None = 
         T = ca.sum2(0.5 * h * (inv + ca.horzcat(inv[:, 1:], inv[:, :1])))
     else:
         T = ca.sum2(0.5 * h * (inv[:, :-1] + inv[:, 1:]))
-    reg = REG_DD * ca.sumsqr(row["dd"]) + REG_F * sum(ca.sumsqr(ca.diff(row[k], 1, 1)) for k in ("fd", "fbf", "fbr"))
+    # (bf - s_front)^2: bf is free only while braking; it settles where it does not matter
+    reg = (REG_DD * ca.sumsqr(row["dd"]) + REG_F * ca.sumsqr(ca.diff(row["fx"], 1, 1))
+           + REG_F * ca.sumsqr(row["bf"] - s2.car.s_front))
     v = ca.sqrt(row["vx"] ** 2 + row["vy"] ** 2)
     if mode == "track":
         vr = ca.DM(_take(np.asarray(v_rec, float), idx)).T
         J = ca.sumsqr(v - vr) / M
+        scale = float(M)
     else:
         J = T + (0 if periodic else exit_reward_m / row["vx"][0, M - 1])
+        scale = TIME_SCALE
+    # WHY scaled: per node, d(time)/dv ~ ds / v^2 ~ 1e-3 and d(mean sq)/dv ~
+    # 1e-2; next to the barrier terms IPOPT then crawls (RA L11 12/12:
+    # tracking 3000 iterations, 575 s, drive and brake on together and the
+    # model 60 km/h below the lap on the straights). IPOPT only scales an
+    # objective DOWN by itself (nlp_scaling_max_gradient).
     x0 = np.zeros((nv, M))
     x0[keys.index("vx")] = 30.0
+    x0[keys.index("bf")] = s2.car.s_front
+    init = dict(init or {})
+    if init.get("fx") is None and init.get("fd") is not None:
+        init["fx"] = np.asarray(init["fd"], float) + np.asarray(init.get("fbf", 0.0)) + np.asarray(init.get("fbr", 0.0))
     for i, k in enumerate(keys):
         if init and init.get(k) is not None:
             a = np.asarray(init[k], float)
             x0[i] = _take(a, idx) if (a.shape[-1] == M_all and M != M_all) else a
     x0 = np.clip(x0, lbx, ubx)
-    nlp = {"x": ca.vec(W), "f": J + reg, "g": ca.vertcat(*g)}
+    # WHY a second-difference penalty: the trapezoid pins only the SUM of
+    # neighbouring values in the heading relation (xi' = r - kc sdot), so an
+    # odd-even zigzag of r and vy that cancels in the lateral force is nearly
+    # free. RA L11 window 12/12: primal feasible, dual infeasibility stuck at
+    # 2.6, steps of 1e-5, yaw rate 0.12 rad/s RMS off the recorded while the
+    # lateral g matched (0.04 g). A smooth trace pays ~nothing for this term
+    # (second difference over 2 m), a zigzag pays its amplitude squared.
+    def d2(x):
+        if periodic:
+            return ca.horzcat(x[:, 1:], x[:, :1]) - 2 * x + ca.horzcat(x[:, -1:], x[:, :-1])
+        return x[:, 2:] - 2 * x[:, 1:-1] + x[:, :-2]
+    sw = dict(SMOOTH_W, **(smooth_w or {}))
+    smooth = sum(w * ca.sumsqr(d2(row[k])) for k, w in sw.items() if k in row)
+    nlp = {"x": ca.vec(W), "f": scale * (J + reg) + smooth, "g": ca.vertcat(*g)}
     opts = {"print_time": 0, "ipopt": {"print_level": int(print_level), "max_iter": int(max_iter), "sb": "yes",
                                         "tol": 1e-6, "acceptable_tol": 1e-4, "mu_strategy": "adaptive"}}
     solver = ca.nlpsol("ocp", "ipopt", nlp, opts)
@@ -445,11 +490,12 @@ def solve(s2: Stage2Car, geo: dict, *, mode: str, idx=None, line: dict | None = 
     st = solver.stats()
     wv = np.asarray(sol["x"], float).ravel().reshape(M, nv).T
     out = {k: wv[i] for i, k in enumerate(keys)}
-    if fixed:
+    if pinned:
         out["n"] = nl.copy()
         out["xi"] = psi - np.arctan(out["vy"] / out["vx"])
-    ev = ca.Function("ev", [W], [E[k] for k in E])(wv)
-    vals = {k: np.asarray(x, float).ravel() for k, x in zip(E, ev)}
+    ev = ca.Function("ev", [W], [E[k] for k in E] + [row["fd"], row["fbf"], row["fbr"]])(wv)
+    vals = {k: np.asarray(x, float).ravel() for k, x in zip(list(E) + ["fd", "fbf", "fbr"], ev)}
+    out.update(fd=vals["fd"], fbf=vals["fbf"], fbr=vals["fbr"])
     out.update({k: vals[k] for k in ("af", "ar", "Af", "Ar", "ay", "sdot", "uf", "ur")})
     out["rdot"] = vals["dr"]
     out["fy_g"] = vals["Fy_b"] / G
