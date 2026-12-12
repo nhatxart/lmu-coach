@@ -480,6 +480,8 @@ canvas.cmp-tr.grabbing{cursor:grabbing;}
 .opt-flag.warn{color:var(--warn);border-color:rgba(251,191,36,.5);}
 .opt-tbl col.c-name{width:30%;} .opt-tbl col.c-time{width:24%;} .opt-tbl col.c-lim{width:46%;}
 .opt-tbl td.lines{font-family:var(--font-ui);}
+.opt-tbl .opt-neg{font-family:var(--font-ui);color:var(--text-2);}
+.opt-tbl .nw{white-space:nowrap;}
 .opt-inp{list-style:none;margin:3px 0 0;padding:0;font-family:var(--font-ui);font-size:var(--fs-xs);color:var(--text);}
 .opt-inp li{padding:1px 4px 1px 10px;border-left:2px solid var(--ghost-optimal);margin-top:2px;overflow-wrap:anywhere;}
 .ideal-legend b{color:var(--text-2);font-weight:600;}
@@ -3446,10 +3448,14 @@ function edgeStyleAt(cor,side,i){
   if(Array.isArray(src)&&src.length===cor[side].length){const v=+src[i];return v===4?'limited':v>=2?'solid':'dashed';}
   const kn=cor[side+'_known'];return kn&&kn[i]?'solid':'dashed';
 }
-// Runs of one style per side: [{style, i0, i1}] over segments i -> i + 1 (the style of point i).
+// Runs of one style per side: [{style, i0, i1}] over segments i -> i + 1 (the
+// style of point i). The corridor is a closed lap: the last point joins the
+// first (i1 = m stands for point 0) when they are within 50 m (one row step
+// is ~2 m; a broken payload is not closed across the track).
 function edgeRuns(cor,side){
-  const pts=cor[side]||[],out=[];
-  for(let i=0;i<pts.length-1;i++){
+  const pts=cor[side]||[],out=[],m=pts.length;
+  const a=pts[0],b=pts[m-1],closed=m>2&&a&&b&&Math.hypot(a[0]-b[0],a[1]-b[1])<50;
+  for(let i=0;i<(closed?m:m-1);i++){
     const s=edgeStyleAt(cor,side,i),last=out[out.length-1];
     if(last&&last.style===s&&last.i1===i)last.i1=i+1;else out.push({style:s,i0:i,i1:i+1});
   }
@@ -3467,7 +3473,7 @@ function corridorShown(){const o=optCur();return!!(live()&&(st.edges||st.optOn)&
 function drawCorridor2D(ctx){
   if(!corridorShown())return;
   const cor=optCur().res.corridor;
-  const path=(pts,i0,i1)=>{ctx.beginPath();for(let i=i0;i<=i1;i++){const p=pts[i];if(!p)continue;const[sx,sz]=toScreen(p[0],p[1]);i===i0?ctx.moveTo(sx,sz):ctx.lineTo(sx,sz);}ctx.stroke();};
+  const path=(pts,i0,i1)=>{ctx.beginPath();for(let i=i0;i<=i1;i++){const p=pts[i%pts.length];if(!p)continue;const[sx,sz]=toScreen(p[0],p[1]);i===i0?ctx.moveTo(sx,sz):ctx.lineTo(sx,sz);}ctx.stroke();};
   ctx.save();ctx.lineCap='butt';
   ['left','right'].forEach(side=>{
     const pts=cor[side],bound=cor[side+'_bound'];
@@ -4465,7 +4471,7 @@ function renderOptimal(){
     msg.textContent=`The optimal line of this recording is not computed yet.`;
     body.innerHTML=(r.command
       ?`<div class="ideal-line">Run on the host, then press Optimal line again:</div><code class="opt-cmd" id="opt-cmd">${escHtml(r.command)}</code>`
-      :`<div class="ideal-line">This file name cannot be put in a command safely: run the tool for this recording by hand (<code>backend\\tools\\OPTIMAL_LINE.ps1 --file …</code>).</div>`)+
+      :`<div class="ideal-line">This file name cannot be put in a command safely: run the tool for this recording (<code>backend\\tools\\OPTIMAL_LINE.ps1 --file …</code>).</div>`)+
       (r.reason?`<div class="ideal-note">${escHtml(r.reason)}</div>`:'')+corNote;
     return;
   }
@@ -4476,15 +4482,23 @@ function renderOptimal(){
   }
   msg.textContent='';
   const op=r.optimal||{},gain=+op.line_gain_s,rng=op.line_gain_range_s;
+  // Gains on this card are compare's sign: + = time the OPTIMAL line gains on
+  // yours (NOT the ideal card's fmtGain, which prints a gain as "-x", time off
+  // your lap: next to "1.23 s faster" that read as a loss; review fix round 1).
   const g2=v=>Math.abs(v).toFixed(2);
+  const sg=v=>(v<=-0.005?'−':'')+Math.abs(v).toFixed(2);       // signed, for ranges that may cross 0
   let h;
-  // R8 D3: a gain within the method's uncertainty (or none) is shown, not headlined
-  if(op.within_uncertainty||!(gain>0))
-    h=`<p class="ideal-head opt-head" id="opt-head">No clear gain from the line: <b>${fmtGain(gain)} s</b> under the same model, within the method's uncertainty</p>`;
+  if(gain<=-0.0005)
+    // your line faster than the optimum under the same model: the optimiser
+    // missed a better line (the server says so, confidence low): never a gain
+    h=`<p class="ideal-head opt-head" id="opt-head">Your line is <b>${g2(gain)} s</b> faster than the optimal line under the same model: the optimiser missed a better line, so this result is a model / optimiser problem</p>`;
+  else if(op.within_uncertainty||!(gain>0))
+    // R8 D3: a gain within the method's uncertainty is shown, not headlined
+    h=`<p class="ideal-head opt-head" id="opt-head">No clear gain from the line: <b>${g2(gain)} s</b> under the same model, within the method's uncertainty</p>`;
   else
     h=`<p class="ideal-head opt-head" id="opt-head">On the optimal line this car is <b>${g2(gain)} s</b> faster than on your line, under the same model</p>`;
   const rngTxt=!op.converged?'The optimiser did not converge; no range (its time is an upper bound)':
-    Array.isArray(rng)?`Range ${g2(rng[0])} to ${g2(rng[1])} s over the optimiser's converged starts`:'Fewer than 2 starts converged: no range';
+    Array.isArray(rng)?`Range ${sg(rng[0])} to ${sg(rng[1])} s over the optimiser's converged starts`:'Fewer than 2 starts converged: no range';
   h+=`<div class="ideal-line" id="opt-range">${escHtml(rngTxt)}</div>`;
   const tl=[];
   if(r.lap_time_s)tl.push(`your L${r.lap_number??S.lap} <b>${fmtTime(r.lap_time_s)}</b>`);
@@ -4525,11 +4539,13 @@ function renderOptimal(){
     if(c.within_uncertainty)flags.push(['','within uncertainty','The gain is smaller than this corner\'s spread over the optimiser\'s starts']);
     if(c.edge_limited)flags.push(['warn','edge-limited','The optimal line sits on an edge that is not measured or unstable here: a survey lap would firm it up']);
     if(c.extrapolated)flags.push(['warn','extrapolated','The optimal line runs where no lap drove: the grip and the topography there are extrapolated']);
-    const gr=Array.isArray(c.gain_range_s)?`<div class="sub">${g2(c.gain_range_s[0])}–${g2(c.gain_range_s[1])}</div>`:c.spread_s==null?'<div class="sub">no range</div>':'';
-    const t=`<b>${fmtGain(c.gain_s)}</b>${gr}`;
+    const gr=Array.isArray(c.gain_range_s)?`<div class="sub"><span class="nw">${sg(c.gain_range_s[0])}</span> to <span class="nw">${sg(c.gain_range_s[1])}</span></div>`:c.spread_s==null?'<div class="sub">no range</div>':'';
+    // + = the optimal line gains here; a negative value: your line is faster here
+    const cg=+c.gain_s;
+    const t=(cg<=-0.005?`<span class="opt-neg">your line is <b>${g2(cg)}</b> s faster here</span>`:`<b>${g2(cg)}</b>`)+gr;
     // flags on the full-width detail row: in the gain column they overflowed at the docked width
     const fl=flags.length?`<div>${flags.map(([cl,tx,ti])=>`<span class="opt-flag ${cl}" title="${escHtml(ti)}">${tx}</span>`).join('')}</div>`:'';
-    const ap=sideWords(c.turn,c.apex&&c.apex.you,c.apex&&c.apex.opt),sh=alongWords(c.apex_shift_m);
+    const ap=sideWords(c.turn,c.apex&&c.apex.you,c.apex&&c.apex.opt),sh=alongWords(c.apex_shift_m==null?null:+c.apex_shift_m/k);   // corridor m -> your lap distance, like the input places
     const line=`Turn-in ${sideWords(c.turn,c.turn_in&&c.turn_in.you,c.turn_in&&c.turn_in.opt)}<br>Apex ${ap}${sh?`, ${sh}`:''}<br>Exit ${sideWords(c.turn,c.exit&&c.exit.you,c.exit&&c.exit.opt)}`;
     const id=`opt-c${j}`;
     const il=optInputLines(inpRow.get(c.n),k);
@@ -4541,7 +4557,7 @@ function renderOptimal(){
   if(rows)h+=`<div class="ideal-tbl-wrap" role="region" aria-label="Optimal line per corner"><table class="ideal-tbl opt-tbl" id="opt-table">`+
     `<caption>Time the optimal line gains per corner, in seconds, under the same model</caption>`+
     `<colgroup><col class="c-name"><col class="c-time"><col class="c-lim"></colgroup>`+
-    `<thead><tr><th scope="col">Corner</th><th scope="col">Gain <span>range</span></th><th scope="col">Optimal line vs yours</th></tr></thead>`+
+    `<thead><tr><th scope="col">Corner</th><th scope="col">Gain <span>s · range</span></th><th scope="col">Optimal line vs yours</th></tr></thead>`+
     `<tbody>${rows}</tbody></table></div>`+
     `<p class="ideal-legend"><b>Wider / tighter</b>: the optimal line further to the outside / inside of the corner than yours; <b>later / earlier</b>: along the lap. ` +
     `<b>within uncertainty</b>: smaller than the spread over the optimiser's starts; <b>edge-limited</b>: on an edge no survey confirmed; <b>extrapolated</b>: where no lap drove.</p>`;

@@ -17,6 +17,7 @@ is covered by tests/test_optimal_line_api.py; here only the UI is tested.
 import copy
 import json
 import math
+import sys
 import urllib.request
 from urllib.parse import quote
 
@@ -24,7 +25,10 @@ import pytest
 
 pytest.importorskip("playwright.sync_api")
 
-from serve_for_ui import CMP_A
+from serve_for_ui import BACKEND, CMP_A
+
+sys.path.insert(0, str(BACKEND))
+from app.public_laptimes import band  # noqa: E402  (the backend's own bands, review fix round 1)
 
 LOADED = "() => S.mapData && document.getElementById('map-overlay').classList.contains('hidden')"
 OPT_COL = "#E879F9"
@@ -72,10 +76,29 @@ def _corridor(tm):
             "coverage": {"both": 0.67, "left_only": 0.0, "right_only": 0.33, "none": 0.0}, "built": "t0"}
 
 
+# Corridor s per metre of the game's lap distance (the response's
+# lap_dist_scale): corner windows, their points, apex_shift_m and the input
+# places are in corridor s, so the UI must divide them by it. Not 1, so a
+# missing division shows (review fix round 1).
+K = 1.25
+GAIN = 1.234                     # the lap's line gain (s, + = the optimal line is faster)
+
+
+def _times(tm):
+    """(lap time, driven model time, optimal model time): the /trackmap lap's
+    own time, the model a little faster, the optimal line GAIN faster still."""
+    dl = tm["driven_line"]
+    lap = round(dl["t"][-1] - dl["t"][0], 3)
+    drv = round(lap * 0.997, 3)
+    return lap, drv, round(drv - GAIN, 3)
+
+
 def _line(tm):
-    """The optimal line: lap 1's line moved up to 1.5 m sideways, 3 % quicker."""
+    """The optimal line: lap 1's line moved up to 1.5 m sideways, on a clock
+    that ends at the optimal model time."""
     dl = tm["driven_line"]
     n = len(dl["x"])
+    lap, _, t_opt = _times(tm)
     x, z, nn, v, t = [], [], [], [], []
     t0 = dl["t"][0]
     for i in range(n):
@@ -84,43 +107,74 @@ def _line(tm):
         x.append(round(dl["x"][i] - off * math.sin(h), 2))
         z.append(round(dl["z"][i] + off * math.cos(h), 2))
         nn.append(round(off, 3))
-        v.append(round(float(dl["speed"][i]) * 1.03, 2))
-        t.append(round((dl["t"][i] - t0) * 0.97 + i * 1e-4, 3))
-    return {"x": x, "z": z, "s": list(dl["lap_dist"]), "lap_dist": [round(float(s), 2) for s in dl["lap_dist"]],
+        v.append(round(float(dl["speed"][i]) * lap / t_opt, 2))
+        t.append(round((dl["t"][i] - t0) * t_opt / lap + i * 1e-4, 3))
+    return {"x": x, "z": z, "s": [round(float(s) * K, 2) for s in dl["lap_dist"]],
+            "lap_dist": [round(float(s), 2) for s in dl["lap_dist"]],
             "n": nn, "v_kmh": v, "t": t, "binding": ["front"] * n}
 
 
-def _corner(n, name, s0, s1, turn, gain, spread, **kw):
-    pt = lambda s, nn: {"s": s, "n": nn}  # noqa: E731
+def _corner(n, name, a, b, turn, gain, spread, pts, shift_m=4.0, **kw):
+    """A corner row in corridor s from a window [a, b] in lap distance.
+    pts: (turn_in, apex, exit) as ((n_you, n_opt), ...)."""
+    s0, s1 = a * K, b * K
+    pt = lambda s, nn: {"s": round(s, 2), "n": nn}  # noqa: E731
+    (ti_y, ti_o), (ap_y, ap_o), (ex_y, ex_o) = pts
     row = {"n": n, "name": name, "s0": s0, "s1": s1, "turn": turn, "gain_s": gain,
            "gain_range_s": None if spread is None else [round(gain - spread / 2, 4), round(gain + spread / 2, 4)],
            "spread_s": spread, "within_uncertainty": None if spread is None else gain < spread,
            "vmin_you_kmh": 98.4, "vmin_opt_kmh": 103.1,
-           "turn_in": {"you": pt(s0 + 10, -2.0), "opt": pt(s0 + 8, -3.2)},       # left turn: 1.2 m tighter
-           "apex": {"you": pt((s0 + s1) / 2, 1.0), "opt": pt((s0 + s1) / 2 + 4, 1.0)},
-           "exit": {"you": pt(s1 - 10, 2.0), "opt": pt(s1 - 12, 4.5)},          # 2.5 m wider
-           "apex_shift_m": 4.0, "edge_limited": False, "extrapolated": False}
+           "turn_in": {"you": pt(s0 + 10, ti_y), "opt": pt(s0 + 8, ti_o)},
+           "apex": {"you": pt((s0 + s1) / 2, ap_y), "opt": pt((s0 + s1) / 2 + shift_m * K, ap_o)},
+           "exit": {"you": pt(s1 - 10, ex_y), "opt": pt(s1 - 12, ex_o)},
+           "apex_shift_m": round(shift_m * K, 2), "edge_limited": False, "extrapolated": False}
     row.update(kw)
     return row
 
 
+# n is + = right of travel. Left-hander T1: turn-in -2.0 -> -3.2 (1.2 m to
+# the inside: tighter), apex same, exit 2.0 -> 4.5 (outside: 2.5 m wider).
+LEFT_PTS = ((-2.0, -3.2), (1.0, 1.0), (2.0, 4.5))
+# Right-hander T5 (outside = left): turn-in 1.0 -> 2.5 (1.5 m tighter),
+# apex 0.0 -> 0.5 (0.5 m tighter), exit -1.0 -> -3.0 (2 m wider).
+RIGHT_PTS = ((1.0, 2.5), (0.0, 0.5), (-1.0, -3.0))
+
+
 def _inputs():
-    pair = lambda a, b: {"you": a, "ideal": b, "delta": None if a is None or b is None else b - a}  # noqa: E731
+    """Places in corridor s (x K): you brake at 380 m, the optimal at 392 m, ..."""
+    pair = lambda a, b: {"you": a * K, "ideal": b * K, "delta": (b - a) * K}  # noqa: E731
+    ev = lambda a, b: {"you_m": a * K, "ideal_m": b * K, "delta_m": (b - a) * K, "delta_s": -0.2}  # noqa: E731
     empty = {"brake_point_m": None, "brake_peak_pct": None, "release_m": None, "throttle_on": None,
              "full_throttle": None, "corner_throttle_pct": None, "corrections": None, "lines": []}
-    r1 = dict(empty, n=1, name="T1", brake_point_m=pair(380.0, 392.0),
-              throttle_on={"you_m": 470.0, "ideal_m": 462.0, "delta_m": -8.0, "delta_s": -0.2},
-              full_throttle={"you_m": 520.0, "ideal_m": 505.0, "delta_m": -15.0, "delta_s": -0.3})
+    r1 = dict(empty, n=1, name="T1", brake_point_m=pair(380.0, 392.0), throttle_on=ev(470.0, 462.0),
+              full_throttle=ev(520.0, 505.0))
     r2 = dict(empty, n=2, name="T3")
     return {"status": "ok", "reason": None, "maps": None, "reproduce": {"checked": True, "refused": {}},
             "trace": None, "corners": [r1, r2], "car_class": "LMGT3", "lap_dist_frame": "corridor",
             "note": STEP_NOTE}
 
 
+def _public(lap, t_est, pct_est):
+    """R7's block for a reference that puts the estimate at pct_est %; bands
+    from the backend (public_laptimes.band)."""
+    ref = round(t_est * 100.0 / pct_est, 3)
+    pd, pe = round(100.0 * lap / ref, 2), round(100.0 * t_est / ref, 2)
+    return {"reference_s": ref, "kind": "car", "tab": "t", "car": "Synthetic Car", "patch": "1.4",
+            "patch_match": True, "pct_driven": pd, "pct_estimate": pe,
+            "band_driven": band(pd), "band_estimate": band(pe), "sheet_updated": None}
+
+
+def fmt_time(s):
+    """index.html fmtTime: m:ss.mmm."""
+    m = int(s // 60)
+    return f"{m}:{s - 60 * m:06.3f}"
+
+
 def payload(tm, kind="ok"):
     """A fake /optimal-line response of `kind` for CMP_A lap 1."""
+    lap, drv, t_opt = _times(tm)
     base = {"status": "ok", "reason": None, "command": None, "file": CMP_A, "lap_number": 1,
-            "lap_time_s": 50.0, "track": "Synthetic Hill Ring", "frame": {"rms_m": 0.05},
+            "lap_time_s": lap, "track": "Synthetic Hill Ring", "frame": {"rms_m": 0.05},
             "corridor": _corridor(tm), "line": None, "driven": None, "optimal": None, "corners": None,
             "inputs": None, "public": None, "public_check": None, "t_est_s": None, "t_est_ideal_s": None,
             "limits": None, "v_t1": None, "cache": None, "confidence": None, "notes": []}
@@ -133,15 +187,16 @@ def payload(tm, kind="ok"):
     if kind == "insufficient":
         return dict(base, status="insufficient_data", corridor=None,
                     reason="no corridor for Synthetic Hill Ring (1200 m): run BUILD_TRACK_REFERENCE.ps1 --corridor-only")
-    ok = dict(base, line=_line(tm), lap_dist_scale=1.0, driven={"time_model_s": 49.8},
-              optimal={"time_model_s": 48.566, "line_gain_s": 1.234, "line_gain_range_s": [1.05, 1.4],
+    t_est = round(lap - GAIN, 3)
+    ok = dict(base, line=_line(tm), lap_dist_scale=K, driven={"time_model_s": drv},
+              optimal={"time_model_s": t_opt, "line_gain_s": GAIN, "line_gain_range_s": [1.05, 1.4],
                        "within_uncertainty": False, "converged": True, "deterministic": True, "model": "stage2"},
-              corners=[_corner(1, "T1", 400.0, 600.0, "left", 0.62, 0.08),
-                       _corner(2, "T3", 1000.0, 1200.0, "left", 0.05, 0.11, edge_limited=True, extrapolated=True)],
-              inputs=_inputs(), t_est_s=48.766, t_est_ideal_s=48.2,
-              public={"reference_s": 47.9, "kind": "car", "tab": "t", "car": "Synthetic Car", "patch": "1.4",
-                      "patch_match": True, "pct_driven": 104.38, "pct_estimate": 101.81,
-                      "band_driven": "Midpack", "band_estimate": "Fast", "sheet_updated": None},
+              corners=[_corner(1, "T1", 400.0, 600.0, "left", 0.62, 0.08, LEFT_PTS),
+                       _corner(2, "T3", 1000.0, 1200.0, "left", 0.05, 0.11, LEFT_PTS,
+                               edge_limited=True, extrapolated=True),
+                       _corner(3, "T5", 650.0, 760.0, "right", -0.04, None, RIGHT_PTS, shift_m=-3.0)],
+              inputs=_inputs(), t_est_s=t_est, t_est_ideal_s=round(t_est - 0.4, 3),
+              public=_public(lap, t_est, 101.81),
               public_check="ok", confidence="medium",
               notes=["t_est_ideal_s is an estimate: the ideal lap's gain and the line gain come from different "
                      "settings of the same model"])
@@ -149,7 +204,7 @@ def payload(tm, kind="ok"):
         return ok
     if kind == "faster":
         o = copy.deepcopy(ok)
-        o["public"].update(reference_s=49.5, pct_estimate=98.52, band_estimate="Alien")
+        o["public"] = _public(lap, t_est, 98.52)
         o["public_check"] = "faster_than_public_best"
         o["confidence"] = "low"
         o["notes"].append("the optimal line beats the public best for this car: almost surely a model error")
@@ -167,6 +222,14 @@ def payload(tm, kind="ok"):
     if kind == "uncertain":
         o = copy.deepcopy(ok)
         o["optimal"].update(line_gain_s=0.12, line_gain_range_s=[0.05, 0.2], within_uncertainty=True)
+        return o
+    if kind == "negative":
+        # your line faster under the same model (the backend: the optimiser
+        # missed it, confidence low; within_uncertainty is True too: gain < 0.3)
+        o = copy.deepcopy(ok)
+        o["optimal"].update(line_gain_s=-0.21, line_gain_range_s=[-0.3, -0.1], within_uncertainty=True)
+        o["confidence"] = "low"
+        o["notes"].append("your line is faster than the optimal line under the same model: the optimiser missed it")
         return o
     raise ValueError(kind)
 
@@ -219,9 +282,10 @@ def test_button_draws_corridor_line_ghost_and_speed(page, server):
     # limited to the driven width (its own style); right all measured (kerb)
     e = o["edges"]
     m = len(d["corridor"]["left"])
-    assert e["right"]["solid"] == m - 1 and e["right"]["dashed"] == 0 and e["right"]["limited"] == 0
+    # (m segments: the loop is closed at start / finish, last point -> first)
+    assert e["right"]["solid"] == m and e["right"]["dashed"] == 0 and e["right"]["limited"] == 0
     assert e["left"]["solid"] > 0.25 * m and e["left"]["dashed"] > 0.25 * m and e["left"]["limited"] > 0.25 * m
-    assert e["left"]["solid"] + e["left"]["dashed"] + e["left"]["limited"] == m - 1
+    assert e["left"]["solid"] + e["left"]["dashed"] + e["left"]["limited"] == m
     assert o["corridor"] is True and o["line"] == len(d["line"]["x"])
     assert o["col"].upper() == OPT_COL
     # the ghost: the optimal line's own points and clock
@@ -256,11 +320,17 @@ def test_card_headline_public_model_confidence_and_corners(page, server, shot_di
     assert "On the optimal line this car is" in head and "1.23 s faster than on your line" in head
     assert "under the same model" in head
     card = _txt(page, "#cmp-optimal")
-    assert "1.05" in card and "1.40" in card                       # the range
-    # estimate vs the public reference: % and band
+    assert "Range 1.05 to 1.40 s" in _txt(page, "#opt-range")
+    d = payload(tm, "ok")
+    # times consistent with the /trackmap lap
+    assert fmt_time(d["lap_time_s"]) in card and fmt_time(d["t_est_s"]) in card
+    # estimate vs the public reference: % and the backend's band
+    p = d["public"]
+    assert p["band_estimate"] == band(101.81) == "Good"
     pub = _txt(page, "#opt-public")
-    assert "101.81 %" in pub and "Fast" in pub and "0:47.900" in pub and "public best for this car" in pub
-    assert "104.38 %" in pub and "Midpack" in pub
+    assert "101.81 %" in pub and "(Good)" in pub and fmt_time(p["reference_s"]) in pub
+    assert "public best for this car" in pub
+    assert f"{p['pct_driven']} %" in pub and f"({p['band_driven']})" in pub
     assert page.locator("#cmp-optimal .ideal-notes li.warn").count() == 0
     # the model and confidence
     assert "stage2" in _txt(page, "#opt-model")
@@ -268,14 +338,26 @@ def test_card_headline_public_model_confidence_and_corners(page, server, shot_di
     assert "different settings of the same model" in card
     # per corner
     rows = page.locator("#opt-table tbody tr[data-kind='corner']")
-    assert rows.count() == 2
+    assert rows.count() == 3
+    # the gain's sign: + = time the optimal line gains (never "-0.62" next to "1.23 s faster")
+    assert rows.nth(0).locator("td.num b").inner_text() == "0.62"
+    assert rows.nth(0).locator("td.num .sub").inner_text() == "0.58 to 0.66"
+    assert "-0.62" not in card and "-0.05" not in card
     r1 = rows.nth(0).inner_text().replace("−", "-") + page.locator("#opt-table tbody tr.ideal-detail").nth(0).inner_text()
-    assert "T1" in r1 and "0.62" in r1 and "0.58" in r1 and "0.66" in r1     # gain and its range
+    assert "T1" in r1 and "left-hander" in r1
+    # apex_shift_m 5 corridor m / lap_dist_scale 1.25 = 4 m of your lap
     assert "1.2 m tighter" in r1 and "2.5 m wider" in r1 and "4 m later" in r1
     assert "98" in r1 and "103" in r1 and "km/h" in r1
     # T3: within the corner's spread, edge-limited, extrapolated: shown with flags
     r3 = rows.nth(1).inner_text() + page.locator("#opt-table tbody tr.ideal-detail").nth(1).inner_text()
     assert "within uncertainty" in r3.lower() and "edge" in r3.lower() and "extrapolated" in r3.lower()
+    assert rows.nth(1).locator("td.num b").inner_text() == "0.05"
+    # T5, a right-hander (outside = left, n + = right) where your line is faster
+    r5 = rows.nth(2).inner_text().replace("−", "-")
+    assert "T5" in r5 and "right-hander" in r5
+    assert rows.nth(2).locator("td.num").inner_text().split("\n")[0] == "your line is 0.04 s faster here"
+    assert "no range" in r5
+    assert "Turn-in 1.5 m tighter" in r5 and "Apex 0.5 m tighter, 3 m earlier" in r5 and "Exit 2 m wider" in r5
     # inputs on the optimal line next to yours, with the block's note
     assert "Brake point" in r1 and "12 m later" in r1
     assert "Throttle on" in r1 and "8 m earlier" in r1 and "Full throttle" in r1
@@ -288,6 +370,11 @@ def test_card_headline_public_model_confidence_and_corners(page, server, shot_di
     page.evaluate("CMP.setView(0, 1e9)")
     page.wait_for_timeout(150)
     if shot_dir:
+        # tall enough that the whole card is on screen (an element shot of a
+        # card taller than the viewport came out clipped under the panel's header)
+        page.set_viewport_size({"width": 1600, "height": 2600})
+        page.wait_for_timeout(300)
+        page.locator("#cmp-optimal").scroll_into_view_if_needed()
         page.locator("#cmp-optimal").screenshot(path=str(shot_dir / "optimal-card.png"))
         page.locator("#map-canvas").screenshot(path=str(shot_dir / "optimal-map.png"))
     assert page.errors == []
@@ -354,7 +441,22 @@ def test_unconverged_has_no_range_and_uncertain_is_not_headlined(page, server):
     _add(page)
     head = _txt(page, "#opt-head")
     assert "faster than on your line" not in head and "within the method's uncertainty" in head.lower()
-    assert "0.12" in head
+    assert "0.12 s" in head and "-0.12" not in head
+    assert page.errors == []
+
+
+def test_a_negative_lap_gain_points_to_the_optimiser(page, server):
+    """Your line faster than the optimum under the same model: not a gain,
+    not "within uncertainty", but the optimiser / model missing a line."""
+    tm = _trackmap(server)
+    _serve(page, tm, "negative")
+    _open(page, server)
+    _add(page)
+    head = _txt(page, "#opt-head")
+    assert head.startswith("Your line is 0.21 s faster than the optimal line under the same model")
+    assert "optimiser missed a better line" in head and "uncertainty" not in head and "-0.21" not in head
+    assert "Range -0.30 to -0.10 s" in _txt(page, "#opt-range")
+    assert page.locator("#opt-conf").get_attribute("data-conf") == "low"
     assert page.errors == []
 
 
