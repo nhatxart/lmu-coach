@@ -157,6 +157,75 @@ def scored_mask(geo: dict, rec: dict, wrap_m: float) -> np.ndarray:
     return (rec["v"] > lv.VG_MIN_SPEED_MS) & (d0 > max(lv.WRAP_EXCLUDE_M, wrap_m)) & ~rec["slide"]
 
 
+WIN_M = 600.0                # V-D1 windows (brief: ~500-800 m with overlap)
+WIN_STEP_M = 500.0           # 100 m overlap: each window scores its central 500 m
+WIN_MAX_ITER = 1500
+# WHY a soft line (n within +-4 sigma of the measured line, penalised by
+# ((n - line) / sigma)^2) and not the measured line exactly: with the CG held
+# on the measured path, the body slip is left to the path-following zero
+# dynamics, which the line's centimetre-scale curvature content excites; RA
+# L11 12/12: the 2950-3550 m window (back straight, 250-264 km/h) and the
+# 3400-4050 m window (T10a braking) did not converge in 3000 iterations even
+# WITHOUT the §3.4 limits, and the yaw rate wandered (0.08-0.15 rad/s RMS).
+# With sigma 5 cm every window converged with the limits on (55-874 it).
+# The deviation actually used is reported per lap (n_dev_rms_m).
+V1_N_SIGMA = 0.05
+V1_SMOOTH = {"n": 100.0}
+
+
+def _windows(geo: dict) -> list:
+    """[(node idx of the window, node idx it scores)] over the lap: windows of
+    WIN_M every WIN_STEP_M; each scores the nodes from 50 m after its start to
+    50 m before its end, so the scored parts tile the lap once."""
+    M, h = geo["M"], geo["ds"]
+    nw = int(round(WIN_M / h))
+    ns = int(round(WIN_STEP_M / h))
+    pad = (nw - ns) // 2
+    out = []
+    starts = list(range(0, M, ns))
+    for j, a in enumerate(starts):
+        idx = (a - pad + np.arange(nw + 1)) % M
+        b = starts[j + 1] if j + 1 < len(starts) else M
+        out.append((idx, (np.arange(a, b)) % M))
+    return out
+
+
+def solve_windows(S: dict, line: dict, rec: dict, mode: str, init: dict | None = None) -> dict:
+    """V-D1 on overlapping windows (brief: allowed for long laps; the closed
+    lap's periodic solve did not converge on RA, 12/12): each window starts at
+    the recorded speed (state continuity from the recorded lap; the other
+    entry states free) and its central part is kept. Returns the lap arrays
+    assembled from the central parts, per-window statuses and the binding
+    masks."""
+    geo, s2 = S["geo"], S["s2"]
+    M = geo["M"]
+    keys = ("vx", "vy", "r", "d", "fx", "bf", "af", "ar", "ay", "sdot", "dt", "v", "uf", "ur", "rdot", "n_left", "xi")
+    out = {k: np.full(M, np.nan) for k in keys}
+    bind: dict = {}
+    stats = []
+    ini = init or OC.warm_start(geo, line["n"], rec["v"], s2, yaw=rec["yaw"], steer=rec["steer"])
+    for idx, keep in _windows(geo):
+        res = OC.solve(s2, geo, mode=mode, idx=idx, line=line, v_rec=rec["v"], init=ini,
+                       entry={"vx": float(rec["v"][idx[0]])}, max_iter=WIN_MAX_ITER,
+                       exit_reward_m=OC.EXIT_REWARD_M, n_sigma=V1_N_SIGMA, smooth_w=V1_SMOOTH)
+        pos = {int(k): i for i, k in enumerate(idx)}
+        sel = np.array([pos[int(k)] for k in keep])
+        for k in keys:
+            out[k][keep] = res[k][sel]
+        for k, m in res["bind_mask"].items():
+            bind.setdefault(k, np.zeros(M, bool))[keep] = m[sel]
+        stats.append({"s0": float(geo["lap_dist"][idx[0]]), "status": res["status"], "ok": res["ok"],
+                      "iters": res["iters"], "secs": res["secs"]})
+    out["bind_mask"] = bind
+    out["windows"] = stats
+    out["ok"] = all(w["ok"] for w in stats)
+    out["status"] = "ok" if out["ok"] else ",".join(sorted({w["status"] for w in stats if not w["ok"]}))
+    out["iters"] = int(sum(w["iters"] for w in stats))
+    out["secs"] = float(sum(w["secs"] for w in stats))
+    out["time_s"] = float(np.nansum(out["dt"]))
+    return out
+
+
 def _path_kappa(geo: dict, line: dict) -> np.ndarray:
     """Horizontal curvature of a fixed line on the nodes (+ left): from its
     heading against the centre line psi = atan2(n', 1 - n kc)."""
@@ -180,8 +249,7 @@ def vd1_lap(S: dict, lap, log=print) -> dict:
     line = OC.line_on_nodes(geo, cor, S["topo"], n_closed)
     rec = recorded_on_nodes(lap, cor, geo, S["params"])
     mask = scored_mask(geo, rec, blend)
-    ini = OC.warm_start(geo, line["n"], rec["v"], s2, yaw=rec["yaw"], steer=rec["steer"])
-    tr = OC.solve(s2, geo, mode="track", line=line, v_rec=rec["v"], periodic=True, init=ini)
+    tr = solve_windows(S, line, rec, "track")
     rms = lambda e: float(np.sqrt(np.mean(np.asarray(e)[mask] ** 2))) if mask.any() else None   # noqa: E731
     r_s = smooth_like_recorded(tr["r"], tr["dt"], YAW_SMOOTH_S)
     ay_s = smooth_like_recorded(tr["ay"] / OC.G, tr["dt"], lv.GY_SMOOTH_S)
@@ -196,14 +264,15 @@ def vd1_lap(S: dict, lap, log=print) -> dict:
            "yaw_rms_path": rms(tr["v"] * _path_kappa(geo, line) - rec["yaw"]),
            "beta_rms_deg": None if rec.get("beta") is None else float(np.degrees(rms(np.arctan2(tr["vy"], tr["vx"]) - rec["beta"]))),
            "bind": OC.bind_shares(tr, mask), "close_step_m": float(info.get("step_m", 0.0)),
+           "n_dev_rms_m": rms(tr["n_left"] - line["n"]),
            "beta_max_deg": float(np.degrees(np.abs(np.arctan2(tr["vy"], tr["vx"]))[mask].max())) if mask.any() else None,
            "alpha_f_max_deg": float(np.degrees(np.abs(tr["af"])[mask].max())) if mask.any() else None,
            "alpha_r_max_deg": float(np.degrees(np.abs(tr["ar"])[mask].max())) if mask.any() else None}
     if row["steer_rms_rad"] is not None and S["params"].get("steer_gain"):
         row["steer_rms_pos"] = row["steer_rms_rad"] / S["params"]["steer_gain"]
     # free speed on the same line, warm-started from the tracking solution
-    ini2 = {kk: tr[kk] for kk in ("vx", "vy", "r", "d", "dd", "fx", "bf")}
-    fr = OC.solve(s2, geo, mode="free_on_line", line=line, periodic=True, init=ini2)
+    ini2 = {kk: np.nan_to_num(tr[kk]) for kk in ("vx", "vy", "r", "d", "fx", "bf")}
+    fr = solve_windows(S, line, rec, "free_on_line", init=ini2)
     row.update(free_status=fr["status"], free_ok=fr["ok"], free_iters=fr["iters"], free_secs=round(fr["secs"], 1),
                free_time_s=fr["time_s"], free_bind=OC.bind_shares(fr))
     row["free_minus_lap_s"] = fr["time_s"] - float(lap.lap_time_s)
@@ -340,16 +409,21 @@ def fmt_row(r: dict) -> str:
         return f"  L{r['lap']}: {r['error']}"
     b = " ".join(f"{k} {100 * v:.1f}%" for k, v in r["bind"].items())
     p = r["pass"]
+    tw = r.get("_track", {}).get("windows") or []
+    fw = r.get("_free", {}).get("windows") or []
+    bad = ([f"track@{w['s0']:.0f}:{w['status']}" for w in tw if not w["ok"]]
+           + [f"free@{w['s0']:.0f}:{w['status']}" for w in fw if not w["ok"]])
+    wtxt = f" | windows not solved: {', '.join(bad)}" if bad else ""
     flag = lambda x: "ok" if x else "FAIL"   # noqa: E731
     st = "-" if r.get("steer_rms_rad") is None else f"{r['steer_rms_rad']:.4f} rad ({r.get('steer_rms_pos', 0):.3f} pos)"
     return (f"  L{r['lap']:<3d} {r['lap_time_s']:.3f} s | track {r['track_status']} ({r['track_iters']} it, {r['track_secs']} s) "
-            f"v_rms {r['v_rms']:.2f} m/s | yaw_rms {r['yaw_rms']:.4f} {flag(p['yaw'])} (raw {r['yaw_rms_raw']:.4f}, "
+            f"v_rms {r['v_rms']:.2f} m/s, n_dev {r['n_dev_rms_m']:.3f} m | yaw_rms {r['yaw_rms']:.4f} {flag(p['yaw'])} (raw {r['yaw_rms_raw']:.4f}, "
             f"path kappa v {r['yaw_rms_path']:.4f}) | lat_rms {r['lat_rms']:.4f} g (raw {r['lat_rms_raw']:.4f}, "
             f"bias {r['lat_bias']:+.3f}) {flag(p['lat'])} | beta_rms {r['beta_rms_deg'] if r['beta_rms_deg'] is None else round(r['beta_rms_deg'], 2)} deg | "
             f"steer_rms {st} | bind {b} {flag(p['bind'])} | "
             f"free_on_line {r['free_time_s']:.3f} s ({r['free_minus_lap_s']:+.3f} vs lap, {r['free_status']}, "
             f"{r['free_secs']} s) {flag(p['free_not_slower'])} | beta max {r['beta_max_deg']:.1f} alpha max "
-            f"{r['alpha_f_max_deg']:.1f}/{r['alpha_r_max_deg']:.1f} deg | {'PASS' if r['ok'] else 'FAIL'}")
+            f"{r['alpha_f_max_deg']:.1f}/{r['alpha_r_max_deg']:.1f} deg | {'PASS' if r['ok'] else 'FAIL'}{wtxt}")
 
 
 def describe_setup(S: dict) -> list[str]:

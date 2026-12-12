@@ -297,7 +297,8 @@ CTRL_KEYS = ("dd", "fd", "fbf", "fbr")
 def solve(s2: Stage2Car, geo: dict, *, mode: str, idx=None, line: dict | None = None, v_rec=None,
           periodic: bool = False, entry: dict | None = None, exit_reward_m: float = EXIT_REWARD_M,
           init: dict | None = None, limits: bool = True, max_iter: int = 3000, exit_xi=None,
-          print_level: int = 0, n_tol: float = 0.0, smooth_w: dict | None = None) -> dict:
+          print_level: int = 0, n_tol: float = 0.0, smooth_w: dict | None = None,
+          n_sigma: float = 0.0) -> dict:
     """One OCP solve.
     mode: 'track' (n fixed to line['n'], minimise mean (v - v_rec)^2),
           'free_on_line' (n fixed, minimise time), 'free' (n in the corridor
@@ -307,8 +308,9 @@ def solve(s2: Stage2Car, geo: dict, *, mode: str, idx=None, line: dict | None = 
     first node ({vx, vy, r, d, n, xi}: any subset). Non-periodic time modes
     add the exit reward exit_reward_m / vx(end). init: arrays per state /
     control for the warm start. limits False: no §3.4 limits (V-D3).
-    n_tol > 0 (fixed modes): n within +-n_tol of the line instead of on it
-    (see V-D1 in optimal_line_s2check: the measured line's noise).
+    n_tol > 0 (fixed modes): n within +-n_tol of the line instead of on it.
+    n_sigma > 0 (fixed modes): a soft line: n within +-4 n_sigma, penalised
+    by sum ((n - line) / n_sigma)^2 (see V-D1 in optimal_line_s2check).
     Returns arrays (n_left, xi, vx, vy, r, d, dd, fd, fbf, fbr, af, ar, ay
     (kinematic lateral, m/s^2), fy_g (tyre lateral, g), rdot, sdot, dt),
     time_s (sum of dt), objective, status, ok, iters, secs, bind_mask
@@ -323,6 +325,8 @@ def solve(s2: Stage2Car, geo: dict, *, mode: str, idx=None, line: dict | None = 
     M = len(idx)
     h = geo["ds"]
     fixed = mode in ("track", "free_on_line")
+    if fixed and n_sigma > 0:
+        n_tol = max(n_tol, 4.0 * n_sigma)
     band = fixed and n_tol > 0
     pinned = fixed and not band
     kc = _take(geo["kc"], idx)
@@ -479,6 +483,8 @@ def solve(s2: Stage2Car, geo: dict, *, mode: str, idx=None, line: dict | None = 
         return x[:, 2:] - 2 * x[:, 1:-1] + x[:, :-2]
     sw = dict(SMOOTH_W, **(smooth_w or {}))
     smooth = sum(w * ca.sumsqr(d2(row[k])) for k, w in sw.items() if k in row)
+    if band and n_sigma > 0:
+        smooth = smooth + ca.sumsqr((row["n"] - ca.DM(nl).T) / n_sigma)
     nlp = {"x": ca.vec(W), "f": scale * (J + reg) + smooth, "g": ca.vertcat(*g)}
     opts = {"print_time": 0, "ipopt": {"print_level": int(print_level), "max_iter": int(max_iter), "sb": "yes",
                                         "tol": 1e-6, "acceptable_tol": 1e-4, "mu_strategy": "adaptive"}}
