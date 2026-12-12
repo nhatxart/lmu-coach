@@ -5,11 +5,15 @@ free-speed solve on that line. Host tool only (casadi); the backend never
 imports this module.
 
 V-D1 per lap (gate; never loosened):
-- tracking feasible (IPOPT Solve_Succeeded);
+- tracking feasible: every window's CasADi success flag, which is True for
+  IPOPT's Solve_Succeeded AND for Solved_To_Acceptable_Level (tol 1e-4 instead
+  of 1e-6); acceptable-level windows are counted and named separately;
 - RMS yaw rate vs `Yaw Rate` <= 0.03 rad/s, RMS lateral g vs `G Force Lat`
   <= 0.10 g (V-G's limit); steering vs `Steering Pos` x steer gain reported (U5);
 - each §3.4 limit binds on <= 2 % of the scored rows;
-- free_on_line on the same line: model lap time <= the recorded lap.
+- free_on_line on the same line: model lap time <= the recorded lap. The lap
+  time is STITCHED: each window enters at the recorded speed and only its
+  central part is kept, so it is a sum of window times, not one solve.
 Scored rows = V-G's: v > 20 m/s, not within the start/finish exclusion (the
 larger of line_validate.WRAP_EXCLUDE_M and the closing blend), no slide
 (rear slip > 10 deg, +-0.5 s). Recorded channels smoothed as V-G / the
@@ -190,7 +194,8 @@ def _windows(geo: dict) -> list:
     return out
 
 
-def solve_windows(S: dict, line: dict, rec: dict, mode: str, init: dict | None = None) -> dict:
+def solve_windows(S: dict, line: dict, rec: dict, mode: str, init: dict | None = None,
+                  n_sigma: float | None = None) -> dict:
     """V-D1 on overlapping windows (brief: allowed for long laps; the closed
     lap's periodic solve did not converge on RA, 12/12): each window starts at
     the recorded speed (state continuity from the recorded lap; the other
@@ -207,7 +212,8 @@ def solve_windows(S: dict, line: dict, rec: dict, mode: str, init: dict | None =
     for idx, keep in _windows(geo):
         res = OC.solve(s2, geo, mode=mode, idx=idx, line=line, v_rec=rec["v"], init=ini,
                        entry={"vx": float(rec["v"][idx[0]])}, max_iter=WIN_MAX_ITER,
-                       exit_reward_m=OC.EXIT_REWARD_M, n_sigma=V1_N_SIGMA, smooth_w=V1_SMOOTH)
+                       exit_reward_m=OC.EXIT_REWARD_M, n_sigma=V1_N_SIGMA if n_sigma is None else n_sigma,
+                       smooth_w=V1_SMOOTH)
         pos = {int(k): i for i, k in enumerate(idx)}
         sel = np.array([pos[int(k)] for k in keep])
         for k in keys:
@@ -218,7 +224,11 @@ def solve_windows(S: dict, line: dict, rec: dict, mode: str, init: dict | None =
                       "iters": res["iters"], "secs": res["secs"]})
     out["bind_mask"] = bind
     out["windows"] = stats
+    # `ok` is CasADi's success flag: it is also True for IPOPT's
+    # Solved_To_Acceptable_Level (tol 1e-4 instead of 1e-6), so those windows
+    # are counted separately (n_acceptable) and named in the report.
     out["ok"] = all(w["ok"] for w in stats)
+    out["n_acceptable"] = sum(1 for w in stats if w["ok"] and w["status"] != "Solve_Succeeded")
     out["status"] = "ok" if out["ok"] else ",".join(sorted({w["status"] for w in stats if not w["ok"]}))
     out["iters"] = int(sum(w["iters"] for w in stats))
     out["secs"] = float(sum(w["secs"] for w in stats))
@@ -237,8 +247,92 @@ def _path_kappa(geo: dict, line: dict) -> np.ndarray:
     return (dpsi + kc) / sig
 
 
-def vd1_lap(S: dict, lap, log=print) -> dict:
-    """V-D1 of one qualifying lap (module doc)."""
+def _node_rate(x, geo, v):
+    """d x / dt on the closed node grid: central d/ds times the speed."""
+    h = geo["ds"]
+    x = np.asarray(x, float)
+    return (np.roll(x, -1) - np.roll(x, 1)) / (2 * h) * np.asarray(v, float)
+
+
+def yaw_diagnostics(geo: dict, line: dict, tr: dict, rec: dict, mask) -> dict:
+    """Where the yaw-rate error of the tracking solve comes from (review
+    round 1, 12/12/2026). All RMS over the scored rows, rad/s; `_s` = smoothed
+    0.2 s in time like the recorded Yaw Rate, else on the raw nodes.
+    - band_rms: v (kappa(model's n) - kappa(measured line)): what the soft
+      5 cm band changes in the path's yaw (course) rate.
+    - floor_line / floor_model: v kappa - recorded yaw on the measured line /
+      on the MODEL's own n (the path-following floor on the path it drove).
+    - model_kin: the model's r against v kappa(model n) - d(beta_model)/dt
+      (the model's own kinematics; should be ~0: checks the decomposition).
+    - rec_consistency: recorded yaw vs v_rec kappa(measured line) - d(beta)/dt,
+      beta from Local Vel (r = course rate - beta rate, beta + left); and
+      rec_consistency_plus with + d(beta)/dt (the other sign, for the record).
+    - beta_rate: RMS of the recorded d(beta)/dt itself."""
+    m = np.asarray(mask, bool)
+    rms = lambda e: float(np.sqrt(np.mean(np.asarray(e)[m] ** 2))) if m.any() else None   # noqa: E731
+    v = np.asarray(tr["v"], float)
+    k_line = _path_kappa(geo, line)
+    n_mod = np.where(np.isfinite(tr["n_left"]), tr["n_left"], line["n"])
+    k_mod = _path_kappa(geo, {"n": n_mod})
+    sm = lambda x, dt: smooth_like_recorded(x, dt, YAW_SMOOTH_S)   # noqa: E731
+    dt_m = tr["dt"]
+    out = {"band_rms": rms(v * (k_mod - k_line)), "band_rms_s": rms(sm(v * (k_mod - k_line), dt_m)),
+           "floor_line": rms(v * k_line - rec["yaw"]), "floor_line_s": rms(sm(v * k_line, dt_m) - rec["yaw"]),
+           "floor_model": rms(v * k_mod - rec["yaw"]), "floor_model_s": rms(sm(v * k_mod, dt_m) - rec["yaw"])}
+    beta_m = np.arctan2(tr["vy"], tr["vx"])
+    out["model_kin"] = rms(tr["r"] - (v * k_mod - _node_rate(beta_m, geo, v)))
+    if rec.get("beta") is not None:
+        vr = np.maximum(np.asarray(rec["v"], float), 1.0)
+        dt_r = geo["ds"] / vr
+        bd = _node_rate(rec["beta"], geo, vr)
+        course = sm(vr * k_line, dt_r)
+        out["rec_consistency"] = rms(rec["yaw"] - (course - bd))
+        out["rec_consistency_plus"] = rms(rec["yaw"] - (course + bd))
+        out["rec_course_only"] = rms(rec["yaw"] - course)
+        out["beta_rate"] = rms(bd)
+    return out
+
+
+def yaw_consistency_100hz(lap, params: dict) -> dict | None:
+    """The recording's own consistency at 100 Hz, without the corridor:
+    Yaw Rate (+ left) vs the course rate from the world positions minus the
+    body-slip rate (beta from Local Vel, + left), all smoothed 0.2 s. The
+    position frame's handedness is measured (sign of course rate x Yaw Rate).
+    Rows: v > VG_MIN_SPEED, no slide, 1 s off both ends. RMS rad/s."""
+    ch = lap.channels
+    if not all(k in ch for k in ("Pos X", "Pos Z", "Yaw Rate", "Local Vel X", "Local Vel Z")):
+        return None
+    t = np.asarray(lap.time_s, float)
+    hz = 1.0 / float(np.median(np.diff(t)))
+    X, Z = np.asarray(ch["Pos X"], float), np.asarray(ch["Pos Z"], float)
+    vx, vy = CI.body_velocity(lap)
+    v = np.hypot(vx, vy)
+    k = max(1, int(round(YAW_SMOOTH_S * hz)))
+    sm = lambda x: lv.smooth(np.nan_to_num(np.asarray(x, float)), k)   # noqa: E731
+    chi = np.unwrap(np.arctan2(np.gradient(sm(Z), t), np.gradient(sm(X), t)))
+    chid = sm(np.gradient(chi, t))
+    beta = np.arctan2(vy, np.maximum(vx, 1e-3))
+    bd = sm(np.gradient(sm(beta), t))
+    yaw = params["yaw_sign"] * sm(ch["Yaw Rate"])
+    rear = [ch[c] for c in ("Slip Angle RL", "Slip Angle RR") if c in ch]
+    sl = lv.slide_mask(t, rear)
+    m = (v > lv.VG_MIN_SPEED_MS) & ((t - t[0]) > 1.0) & ((t[-1] - t) > 1.0)
+    if sl is not None:
+        m &= ~sl
+    if not m.any():
+        return None
+    hand = 1.0 if np.sum(chid[m] * yaw[m]) >= 0 else -1.0
+    rms = lambda e: float(np.sqrt(np.mean(e[m] ** 2)))   # noqa: E731
+    same = float(np.mean(np.r_[False, (np.diff(X) == 0) & (np.diff(Z) == 0)][m]))
+    return {"hand": hand, "consistency": rms(yaw - (hand * chid - bd)), "consistency_plus": rms(yaw - (hand * chid + bd)),
+            "course_only": rms(yaw - hand * chid), "beta_rate": rms(bd), "repeated_pos_share": same}
+
+
+def vd1_lap(S: dict, lap, log=print, free: bool = True, n_sigma: float | None = None) -> dict:
+    """V-D1 of one qualifying lap (module doc). free False: the tracking solve
+    only (diagnostics; the free_not_slower check is then not evaluated).
+    n_sigma: the soft line's sigma (default V1_N_SIGMA; 0 = the CG pinned on
+    the measured line)."""
     geo, cor, s2 = S["geo"], S["cor"], S["s2"]
     k = int(lap.lap_number)
     n_rows = S["lines"].get(k)
@@ -249,7 +343,7 @@ def vd1_lap(S: dict, lap, log=print) -> dict:
     line = OC.line_on_nodes(geo, cor, S["topo"], n_closed)
     rec = recorded_on_nodes(lap, cor, geo, S["params"])
     mask = scored_mask(geo, rec, blend)
-    tr = solve_windows(S, line, rec, "track")
+    tr = solve_windows(S, line, rec, "track", n_sigma=n_sigma)
     rms = lambda e: float(np.sqrt(np.mean(np.asarray(e)[mask] ** 2))) if mask.any() else None   # noqa: E731
     r_s = smooth_like_recorded(tr["r"], tr["dt"], YAW_SMOOTH_S)
     ay_s = smooth_like_recorded(tr["ay"] / OC.G, tr["dt"], lv.GY_SMOOTH_S)
@@ -270,23 +364,47 @@ def vd1_lap(S: dict, lap, log=print) -> dict:
            "alpha_r_max_deg": float(np.degrees(np.abs(tr["ar"])[mask].max())) if mask.any() else None}
     if row["steer_rms_rad"] is not None and S["params"].get("steer_gain"):
         row["steer_rms_pos"] = row["steer_rms_rad"] / S["params"]["steer_gain"]
-    # free speed on the same line, warm-started from the tracking solution
-    ini2 = {kk: np.nan_to_num(tr[kk]) for kk in ("vx", "vy", "r", "d", "fx", "bf")}
-    fr = solve_windows(S, line, rec, "free_on_line", init=ini2)
-    row.update(free_status=fr["status"], free_ok=fr["ok"], free_iters=fr["iters"], free_secs=round(fr["secs"], 1),
-               free_time_s=fr["time_s"], free_bind=OC.bind_shares(fr))
-    row["free_minus_lap_s"] = fr["time_s"] - float(lap.lap_time_s)
+    row["n_sigma"] = V1_N_SIGMA if n_sigma is None else n_sigma
+    row["track_acceptable"] = tr["n_acceptable"]
+    row["yaw_diag"] = yaw_diagnostics(geo, line, tr, rec, mask)
+    row["yaw_100hz"] = yaw_consistency_100hz(lap, S["params"])
     worst = max(row["bind"].values()) if row["bind"] else 0.0
     row["pass"] = {
         "feasible": bool(tr["ok"]),
         "yaw": row["yaw_rms"] is not None and row["yaw_rms"] <= YAW_RMS_MAX,
         "lat": row["lat_rms"] is not None and row["lat_rms"] <= LAT_RMS_MAX,
         "bind": worst <= BIND_MAX,
-        "free_not_slower": bool(fr["ok"]) and row["free_minus_lap_s"] <= 0.0,
     }
-    row["ok"] = all(row["pass"].values())
-    row["_track"], row["_free"], row["_rec"], row["_mask"] = tr, fr, rec, mask
+    fr = None
+    if free:
+        # free speed on the same line, warm-started from the tracking solution.
+        # Stitched per window: each window's central part, each entering at
+        # the RECORDED speed (not the previous window's exit), so the lap time
+        # is a sum of window times, not one continuous solve.
+        ini2 = {kk: np.nan_to_num(tr[kk]) for kk in ("vx", "vy", "r", "d", "fx", "bf")}
+        fr = solve_windows(S, line, rec, "free_on_line", init=ini2, n_sigma=n_sigma)
+        row.update(free_status=fr["status"], free_ok=fr["ok"], free_iters=fr["iters"], free_secs=round(fr["secs"], 1),
+                   free_time_s=fr["time_s"], free_bind=OC.bind_shares(fr), free_acceptable=fr["n_acceptable"])
+        row["free_minus_lap_s"] = fr["time_s"] - float(lap.lap_time_s)
+        row["pass"]["free_not_slower"] = bool(fr["ok"]) and row["free_minus_lap_s"] <= 0.0
+    row["ok"] = bool(free) and all(row["pass"].values())     # no verdict without the free solve
+    row["_track"], row["_free"], row["_rec"], row["_mask"] = tr, fr or {}, rec, mask
     return row
+
+
+def fmt_yaw_diag(r: dict) -> str:
+    """The yaw diagnostics line of a V-D1 row (yaw_diagnostics, yaw_consistency_100hz)."""
+    d, h = r.get("yaw_diag") or {}, r.get("yaw_100hz")
+    f = lambda x: "-" if x is None else f"{x:.4f}"   # noqa: E731
+    s = (f"    yaw diag L{r['lap']} (sigma {r.get('n_sigma', V1_N_SIGMA):.3f} m): model yaw {f(r.get('yaw_rms'))} | "
+         f"band v dkappa {f(d.get('band_rms'))} (smoothed {f(d.get('band_rms_s'))}) | floor on line {f(d.get('floor_line'))} "
+         f"({f(d.get('floor_line_s'))}) | floor on model n {f(d.get('floor_model'))} ({f(d.get('floor_model_s'))}) | "
+         f"model kin {f(d.get('model_kin'))} | rec: r vs v kappa - beta' {f(d.get('rec_consistency'))} "
+         f"(+beta' {f(d.get('rec_consistency_plus'))}, course only {f(d.get('rec_course_only'))}, beta' {f(d.get('beta_rate'))})")
+    if h:
+        s += (f" | 100 Hz positions: {h['consistency']:.4f} (+beta' {h['consistency_plus']:.4f}, course only "
+              f"{h['course_only']:.4f}, hand {h['hand']:+.0f}, repeated pos {100 * h['repeated_pos_share']:.0f} %)")
+    return s
 
 
 def stage1_line(S: dict, profiles_dir) -> dict | None:
@@ -413,16 +531,20 @@ def fmt_row(r: dict) -> str:
     fw = r.get("_free", {}).get("windows") or []
     bad = ([f"track@{w['s0']:.0f}:{w['status']}" for w in tw if not w["ok"]]
            + [f"free@{w['s0']:.0f}:{w['status']}" for w in fw if not w["ok"]])
+    acc = ([f"track@{w['s0']:.0f}" for w in tw if w["ok"] and w["status"] != "Solve_Succeeded"]
+           + [f"free@{w['s0']:.0f}" for w in fw if w["ok"] and w["status"] != "Solve_Succeeded"])
     wtxt = f" | windows not solved: {', '.join(bad)}" if bad else ""
+    wtxt += f" | windows at acceptable level only: {', '.join(acc)}" if acc else ""
     flag = lambda x: "ok" if x else "FAIL"   # noqa: E731
     st = "-" if r.get("steer_rms_rad") is None else f"{r['steer_rms_rad']:.4f} rad ({r.get('steer_rms_pos', 0):.3f} pos)"
+    ftxt = (f"free_on_line {r['free_time_s']:.3f} s ({r['free_minus_lap_s']:+.3f} vs lap, {r['free_status']}, "
+            f"{r['free_secs']} s; windows stitched) {flag(p['free_not_slower'])}" if "free_time_s" in r
+            else "free_on_line not run")
     return (f"  L{r['lap']:<3d} {r['lap_time_s']:.3f} s | track {r['track_status']} ({r['track_iters']} it, {r['track_secs']} s) "
             f"v_rms {r['v_rms']:.2f} m/s, n_dev {r['n_dev_rms_m']:.3f} m | yaw_rms {r['yaw_rms']:.4f} {flag(p['yaw'])} (raw {r['yaw_rms_raw']:.4f}, "
             f"path kappa v {r['yaw_rms_path']:.4f}) | lat_rms {r['lat_rms']:.4f} g (raw {r['lat_rms_raw']:.4f}, "
             f"bias {r['lat_bias']:+.3f}) {flag(p['lat'])} | beta_rms {r['beta_rms_deg'] if r['beta_rms_deg'] is None else round(r['beta_rms_deg'], 2)} deg | "
-            f"steer_rms {st} | bind {b} {flag(p['bind'])} | "
-            f"free_on_line {r['free_time_s']:.3f} s ({r['free_minus_lap_s']:+.3f} vs lap, {r['free_status']}, "
-            f"{r['free_secs']} s) {flag(p['free_not_slower'])} | beta max {r['beta_max_deg']:.1f} alpha max "
+            f"steer_rms {st} | bind {b} {flag(p['bind'])} | {ftxt} | beta max {r['beta_max_deg']:.1f} alpha max "
             f"{r['alpha_f_max_deg']:.1f}/{r['alpha_r_max_deg']:.1f} deg | {'PASS' if r['ok'] else 'FAIL'}{wtxt}")
 
 

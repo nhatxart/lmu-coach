@@ -367,14 +367,19 @@ def stage2_check(a) -> int:
         want = {int(x) for x in a.laps.split(",")} if a.laps else None
         rows = []
         print("  V-D1 (yaw <= 0.03 rad/s, lat <= 0.10 g, each limit binds <= 2 %, free_on_line <= lap; steering reported):")
+        if a.track_only:
+            print("  --track-only: tracking solves and yaw diagnostics only (free_on_line not run, not a V-D1 verdict)")
         for lap in S["qual"]:
             if want and int(lap.lap_number) not in want:
                 continue
-            r = S2.vd1_lap(S, lap)
+            r = S2.vd1_lap(S, lap, free=not a.track_only, n_sigma=a.n_sigma)
             rows.append(r)
             print(S2.fmt_row(r), flush=True)
+            print(S2.fmt_yaw_diag(r), flush=True)
         ok = [r for r in rows if r.get("ok")]
-        print(f"  V-D1 {f.name[:60]}: {len(ok)}/{len(rows)} laps pass ({time.time() - t0:.0f} s)")
+        acc = sum(r.get("track_acceptable", 0) + r.get("free_acceptable", 0) for r in rows if "error" not in r)
+        print(f"  V-D1 {f.name[:60]}: {len(ok)}/{len(rows)} laps pass ({time.time() - t0:.0f} s); "
+              f"{acc} window solve(s) only at IPOPT's acceptable level")
         bad += len(rows) - len(ok)
     return 1 if bad else 0
 
@@ -411,6 +416,10 @@ def stage2_corners(a) -> int:
                 print(f"   L{k:<3d} recorded time {rt} s vmin {lp['rec_vmin_kmh']:.1f} R20 {lp['R20']:.1f} m | stage-1 on line {s1t} s"
                       f" | stage-2 on line {s2d['time']:.3f} s vmin {s2d['vmin_kmh']:.1f} [{s2d['status']}]")
             ok_laps = [lp for lp in r["laps"].values() if lp["s2"]["ok"]]
+            if r["s2_free"]["status"] != "Solve_Succeeded":
+                # the gain is measured against the free optimum: not certified when it is not solved
+                print(f"   WARNING: stage-2 free optimum {r['s2_free']['status']}: the gain below is "
+                      f"{'NOT certified' if not r['s2_free']['ok'] else 'from an acceptable-level solve'}")
             if ok_laps:
                 best2 = min(lp["s2"]["time"] for lp in ok_laps)
                 best1 = min(lp["s1_time"] for lp in r["laps"].values() if lp.get("s1_time") is not None)
@@ -429,6 +438,10 @@ def main() -> int:
     ap.add_argument("--stage2-check", action="store_true", help="stage 2: identification, envelopes, V-D1 "
                     "per qualifying lap (needs casadi; OPTIMAL_LINE.ps1 adds it)")
     ap.add_argument("--laps", help="with --stage2-check: only these lap numbers (comma separated)")
+    ap.add_argument("--track-only", action="store_true", help="with --stage2-check: tracking solves and yaw "
+                    "diagnostics only (no free_on_line; not a V-D1 verdict)")
+    ap.add_argument("--n-sigma", type=float, help="with --stage2-check: the soft line's sigma in m (default 0.05; "
+                    "0 = the CG pinned on the measured line)")
     ap.add_argument("--validate", action="store_true", help="V-C1 and V-G on the recordings")
     ap.add_argument("--file", help="one recording (name in --sessions or a path): its optimal line")
     ap.add_argument("--all", action="store_true", help="every recording with a car fit and a corridor "

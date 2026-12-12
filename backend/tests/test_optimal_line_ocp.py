@@ -1,8 +1,9 @@
 """Stage-2 OCP (spec 2026-12-11 §2-§5): the casadi grip matches the CarModel,
-and V-D3 on the synthetic rectangle (stage 1's flat_rect): with Izz small,
-DMAX large and the slip envelopes off, the stage-2 free optimum reproduces
-stage 1's lap and corner time within 0.5 % and the apex heading within 3 deg;
-with the real inertia it may only be slower.
+and V-D3 on the synthetic rectangle (stage 1's flat_rect): with Izz smaller
+(x0.25), DMAX large and the slip envelopes off, the stage-2 free optimum must
+reproduce stage 1's lap time and EACH corner's time within 0.5 % and the apex
+heading within 3 deg (corner 1 alone fails: strict xfail with the measured
+number); with the real inertia it may only be slower.
 Needs casadi (host tool): run with `--with casadi`; skipped without it."""
 import numpy as np
 import pytest
@@ -59,9 +60,12 @@ def _rows_n(cor, geo, n_left):
     return -np.interp(OL._rows_s(cor), geo["lap_dist"], n_left, period=geo["L"])
 
 
-def test_vd3_rectangle_reproduces_stage1(rect_stage1):
+@pytest.fixture(scope="module")
+def vd3(rect_stage1):
+    """Stage 2 on the rectangle with Izz smaller (x0.25 of the prior ratio:
+    not -> 0, smaller rings in the trapezoid), DMAX large (10 rad/s), the slip
+    envelopes off; and with the real inertia and DMAX prior."""
     cor, corners, car, n1, sl = rect_stage1
-    T1 = float(sl["time"])
     geo = OC.geometry(cor, None)
     line = OC.line_on_nodes(geo, cor, None, n1)
     v1 = np.interp(geo["lap_dist"], sl["ln"]["lap_dist"], sl["v"], period=geo["L"])
@@ -73,25 +77,68 @@ def test_vd3_rectangle_reproduces_stage1(rect_stage1):
         assert r["ok"], r["status"]
         return r
 
-    small = run(0.25, 10.0)       # Izz -> small (x0.25: smaller rings in the trapezoid), DMAX -> large
+    return {"geo": geo, "small": run(0.25, 10.0), "real": run(1.0, OC.DMAX_PRIOR)}
+
+
+def _window(corner):
+    """A corner's window: 150 m before its start to 250 m after its end."""
+    return corner[0] - 150.0, corner[1] + 250.0
+
+
+def _wrapped_time(lap_dist, dt, s0, s1, L):
+    """Time over [s0, s1) with the window wrapped across the start/finish."""
+    d = (np.asarray(lap_dist, float) - s0) % L
+    return float(np.sum(np.asarray(dt)[d < (s1 - s0)]))
+
+
+def _rel(rect_stage1, vd3, s0, s1):
+    _, _, _, _, sl = rect_stage1
+    L = vd3["geo"]["L"]
+    t1 = _wrapped_time(sl["ln"]["lap_dist"], sl["dt"], s0, s1, L)
+    t2 = _wrapped_time(vd3["geo"]["lap_dist"], vd3["small"]["dt"], s0, s1, L)
+    print(f"V-D3 window {s0:.0f}-{s1:.0f}: stage1 {t1:.4f} stage2 {t2:.4f} ({100 * (t2 / t1 - 1):+.3f} %)")
+    return t2 / t1 - 1
+
+
+def test_vd3_lap_time(rect_stage1, vd3):
+    T1 = float(rect_stage1[4]["time"])
+    T2 = vd3["small"]["time_s"]
+    print(f"V-D3 lap: stage1 {T1:.4f} stage2 {T2:.4f} ({100 * (T2 / T1 - 1):+.3f} %)")
+    assert abs(T2 / T1 - 1) <= 0.005
+
+
+# Corner 1 alone FAILS the 0.5 % (measured 12/12/2026, review round 1:
+# corner windows 0 / 1 / 2 / 3 +0.48 / +0.79 / +0.30 / +0.42 %; lap +0.055 %,
+# pair 0+1 +0.23 %). Corners 0 and 1 are 150 m apart and their windows overlap
+# (stage 2 turns in earlier for corner 1). Kept as a strict xfail: the gate is
+# per corner and is not loosened; the pair is a separate, weaker check below.
+_VD3_CORNER_XFAIL = {1: "measured +0.79 % (> 0.5 %): corner 1 alone fails the per-corner gate"}
+
+
+@pytest.mark.parametrize("k", [0, 1, 2, 3])
+def test_vd3_corner_time_per_corner(rect_stage1, vd3, k, request):
+    if k in _VD3_CORNER_XFAIL:
+        request.applymarker(pytest.mark.xfail(strict=True, reason=_VD3_CORNER_XFAIL[k]))
+    corners = rect_stage1[1]
+    assert abs(_rel(rect_stage1, vd3, *_window(corners[k]))) <= 0.005
+
+
+def test_vd3_pair_0_1_time_not_the_per_corner_gate(rect_stage1, vd3):
+    """Corners 0 + 1 (straight to straight) as one window: a separate,
+    weaker check reported beside the per-corner gate (it passes while corner
+    1 alone fails)."""
+    corners = rect_stage1[1]
+    assert abs(_rel(rect_stage1, vd3, corners[0][0] - 150.0, corners[1][1] + 250.0)) <= 0.005
+
+
+def test_vd3_apex_heading(rect_stage1, vd3):
+    cor, corners, _, n1, _ = rect_stage1
     head1, _, _ = _apex_heading(cor, None, n1, corners[1])
-    head2, _, _ = _apex_heading(cor, None, _rows_n(cor, geo, small["n_left"]), corners[1])
-    # WHY the corner time over corners 0 + 1 (straight to straight): they are
-    # 150 m apart and coupled; measured 12/12: stage 2 gains 0.1 s in corner 0
-    # and gives most of it back in corner 1 (earlier turn-in), so corner 1's
-    # own window alone reads +0.78 % while the complex and the lap agree.
-    # Corner 1's window is printed beside it.
-    ld1 = np.asarray(sl["ln"]["lap_dist"])
-    s0, s1 = corners[0][0] - 150.0, corners[1][1] + 250.0
-    c1, c2 = _corner_time(ld1, sl["dt"], s0, s1), _corner_time(geo["lap_dist"], small["dt"], s0, s1)
-    w0, w1 = corners[1][0] - 150.0, corners[1][1] + 250.0
-    k1, k2 = _corner_time(ld1, sl["dt"], w0, w1), _corner_time(geo["lap_dist"], small["dt"], w0, w1)
-    print(f"V-D3: T stage1 {T1:.4f} stage2 {small['time_s']:.4f} ({100 * (small['time_s'] / T1 - 1):+.3f} %), "
-          f"corners 0+1 {c1:.4f} vs {c2:.4f} ({100 * (c2 / c1 - 1):+.3f} %), corner 1 alone {k1:.4f} vs {k2:.4f} "
-          f"({100 * (k2 / k1 - 1):+.3f} %), apex {head1:.1f} vs {head2:.1f} deg")
-    assert abs(small["time_s"] / T1 - 1) <= 0.005
-    assert abs(c2 / c1 - 1) <= 0.005
+    head2, _, _ = _apex_heading(cor, None, _rows_n(cor, vd3["geo"], vd3["small"]["n_left"]), corners[1])
+    print(f"V-D3 apex corner 1: {head1:.1f} vs {head2:.1f} deg")
     assert abs(head2 - head1) <= 3.0
-    real = run(1.0, OC.DMAX_PRIOR)
-    print(f"V-D3: real inertia, DMAX {OC.DMAX_PRIOR}: T {real['time_s']:.4f}")
-    assert real["time_s"] >= small["time_s"] - 1e-3
+
+
+def test_vd3_real_inertia_not_faster(vd3):
+    print(f"V-D3: real inertia, DMAX {OC.DMAX_PRIOR}: T {vd3['real']['time_s']:.4f}")
+    assert vd3["real"]["time_s"] >= vd3["small"]["time_s"] - 1e-3
