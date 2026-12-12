@@ -16,7 +16,7 @@ text says so.
 3. [Decisions and their measured reasons](#3-decisions-and-their-measured-reasons)
 4. [Architecture and system design](#4-architecture-and-system-design)
 5. [Validation results](#5-validation-results)
-6. [The juicy details](#6-the-juicy-details)
+6. [The juicy details](#6-the-juicy-details) (incl. 6.12, the tool's tyre peaks)
 7. [Survey laps: how to record and register one](#7-survey-laps-how-to-record-and-register-one)
 8. [Limits and open work](#8-limits-and-open-work)
 9. [Stage 2: dynamic car model](#stage-2-dynamic-car-model)
@@ -380,7 +380,7 @@ were the builder's, open to overturn.
 | Ruling | Gain range only when the headline converged, and it always includes the headline | A range that does not contain the headline is not backed by data |
 | R10 (user) | Bound = min(edge bound, driven/survey reach + 0.5 m) until a survey confirms the edge | Road Atlanta's line used Track Edge width no lap in 11 recordings drove (T_est 98.31 % of the car best) |
 | Ruling | `DRIVEN_MARGIN_M` = 0.5 m | Small enough to stay on what was driven, covers lap-to-lap scatter; cost if wrong: the line is slightly too tight until surveyed |
-| — (rejected) | Reach scoped to the car class or model | LMGT3-only reach: 99.63 %, Porsche-only 99.62 %, both passing V-T5 by only 0.12-0.13 %. Track width does not depend on the car, so this is a scope change, not a fix. The hook `reach_filter` exists, off by default |
+| — (rejected) | Reach scoped to the car class or model | LMGT3-only reach: 99.63 %, Porsche-only 99.62 % (old car fit, §6.12), both passing V-T5 by only 0.12-0.13 %. Track width does not depend on the car, so this is a scope change, not a fix. The hook `reach_filter` exists, off by default |
 | R11 (user) | Cap lateral grip at what the car has shown (p99.5 per 10 km/h) for both lines | At Road Atlanta T1 the optimum asked 2.43 g at 186 km/h; the car's recordings reached 1.85-2.29 g at 160-200 km/h |
 | Ruling | p99.5, 10 km/h bins, ≥ 200 samples, ends held; lateral-only | Percentile and bins chosen before the runs; the full-circle cap was a bug (§6.10) |
 | R12 (user) | Limit how fast the line may tighten at the car's shown yaw acceleration | After R11 the optimum's tightest radii were still 30-50 % larger than any lap's |
@@ -569,42 +569,71 @@ turned at the middle of the inside contact (45° = symmetric):
 | V-T3b, outside bank rising 0 → 24° across 12 m | apex n −5.99 → −1.09 (4.9 m wider); the flat line on the banked track 36.7199 → 36.1065 s | ≥ 1 m wider, faster, ≤ 36.31 s |
 | V-T3b, 0 → 6° | apex stays on the inside edge (n −5.983); each 4 m wider probe 0.23-0.44 s slower | stays inside |
 
-### 5.4 Real files: V-T5 (public grounding), current rules (R10 + R11 + R12, review fix round 1)
+### 5.4 Real files: V-T5 (public grounding), current rules (R10 + R11 + R12), corrected car fits (12/12/2026)
 
 Model times are the capped point-mass model on the corridor. T_est = recorded best lap − line
 gain. The reference is the car's public best (Porsche 911 GT3 R at Road Atlanta 78.278 s, patch
 1.42 exact; COTA 125.226 s; BMW M4 LMGT3 at Fuji 99.553 s).
 
-| File | Best lap | T_d (model) | T_opt | Line gain [range] | T_est | % of ref, band | V-T5 | Converged, time |
+These are the first runs with the **corrected car fits**. Every earlier result from the host tool
+used a car fit built without the tyre-v3 peaks (§6.12), so its fingerprint differed from the app's,
+and the app never served those caches. The fits below are the ones the app uses (COTA a1149e79,
+Fuji d795b820, Road Atlanta 302f83dd).
+
+| File | Best lap | T_d (model) | T_opt | Line gain [range] | T_est | % of ref, band | V-T5 | Converged, run |
 |---|---|---|---|---|---|---|---|---|
-| Road Atlanta, Porsche 911 GT3 R, 10/26 | 82.094 s (L11) | 80.627 s | 76.256 s | 4.372 [3.085..4.372] | 77.722 s | 99.29 %, Alien | **FAIL** | yes, 783 s |
-| COTA, Porsche 911 GT3 R, 11/9 | 131.860 s (L9) | 128.237 s | 125.104 s | 3.132 [1.670..3.132] | 128.728 s | 102.80 %, Good | pass | yes, 775 s |
-| Fuji, BMW M4 LMGT3, 10/14 | 102.880 s (L11) | 103.727 s | 101.784 s | 1.943 [1.299..1.943] | 100.937 s | 101.39 %, Competitive | pass | yes, 541 s |
+| Road Atlanta, Porsche 911 GT3 R, 10/26 | 82.094 s (L11) | 80.627 s | 76.497 s | 4.131 [2.748..4.131] | 77.963 s | 99.60 %, Alien | pass (0.10 % margin) | yes, 358 s |
+| COTA, Porsche 911 GT3 R, 11/9 | 131.860 s (L9) | 128.237 s | 124.909 s | 3.328 (no range) | 128.532 s | 102.64 %, Good | pass | **no** (see below), 602-604 s |
+| Fuji, BMW M4 LMGT3, 10/14 | 102.880 s (L11) | 103.727 s | 101.696 s | 2.030 [1.248..2.030] | 100.849 s | 101.30 %, Competitive | pass | yes, 372 s |
 
-`OPTIMAL_LINE.ps1 --report` on 12/12/2026 gives these numbers for all three files: every one
-converged, V-T1 ok, Road Atlanta V-T5 FAIL with confidence low (COTA and Fuji pass). These are
-stage-1 results; stage 2 is not integrated (see [Stage 2](#stage-2-dynamic-car-model)).
+V-T5 passes on all three files and V-T1 holds. Road Atlanta now passes, but only just: V-T5
+allows a gain of at most 82.094 − 78.278 × 0.995 = 4.208 s on this lap, and the model's optimum
+is 4.131 s, 0.077 s (0.10 %) under that limit. Confidence: Road Atlanta high, Fuji high, COTA
+medium (not converged, no range). These are stage-1 results; stage 2 is not integrated (see
+[Stage 2](#stage-2-dynamic-car-model)).
 
-Largest corner gains: COTA T9 +0.384, T5 +0.328, T19 +0.291 s; Fuji T9/T10 A +0.319, T11/T12
-+0.289, T13 +0.282 s (within its spread). These reruns were bit-identical to the R12 runs, because
-a converged run repeats exactly. Shares under the R12 rules: the lateral cap binds on 5.8 % / 3.7 % /
-0.9 % of the optimum (RA / COTA / Fuji); the yaw limit binds on 0.0 % / 0.3 % / 0.0 %; the line sits
-on a driven-width bound on 4.4 % / 0.3 % / 0.4 %.
+**COTA reads "not converged", but the budget did not stop it.** Two runs (12/12) gave the same
+124.909 s line, and each solve ended at 588-590 s, inside the 900 s budget. Start A converged at
+126.660 s and start B at 125.038 s. The sector splice of the two gave 124.9088 s, and its
+re-convergence also converged, on the same 124.9088 s. The result is picked as the minimum of
+(time, start order). That tie goes to the raw splice candidate, which was added first and carries no
+run, so `converged` is set False and the range is dropped, though a converged run gives the same
+line. B's sector rounds gained 0.0724, 0.0002, 0.0502, 0.0002, 0.0185, 0.0000 and 0.0044 s after
+round 3, and its full-lap round gained 0. This is a selection bug in `optimal_line.optimise` (open
+work, §8), not a budget limit. The endpoint shows COTA as not converged, with its time as an upper
+bound.
 
-Road Atlanta's history through the rule changes (same file and lap):
+Largest corner gains: Road Atlanta The Esses +0.517 s, then two unnamed corners +0.477 and
++0.458 s; COTA T20 +0.418, T9 +0.404, T5 +0.339 s; Fuji T9/T10 A +0.322, T11/T12 +0.289, T13
++0.285 s (within its spread). Shares: the lateral cap binds on 5.2 % / 4.0 % / 1.3 % of the
+optimum (RA / COTA / Fuji); the yaw limit binds on 0.0 % / 0.3 % / 0.0 %; the line sits on a
+driven-width bound on 4.7 % / 0.3 % / 0.4 %.
+
+**Old-fit results (history, car fit without the tyre-v3 peaks).** Until 12/12/2026 the review
+reruns gave the numbers below. They are kept because the R10-R12 decisions were made on them:
+
+| File (old fit) | T_opt | Line gain [range] | T_est % of ref | V-T5 |
+|---|---|---|---|---|
+| Road Atlanta 10/26 | 76.256 s | 4.372 [3.085..4.372] | 99.29 % (old fit) | FAIL |
+| COTA 11/9 | 125.104 s | 3.132 [1.670..3.132] | 102.80 % | pass |
+| Fuji 10/14 | 101.784 s | 1.943 [1.299..1.943] | 101.39 % | pass |
+
+Road Atlanta's history through the rule changes (same file and lap). Every row up to R12 used the
+old fit:
 
 | Code state | Gain [range] | T_est % of car best | V-T5 |
 |---|---|---|---|
-| First run (old closure, old corridor) | 9.224 [6.295..9.224] | 93.09 % | FAIL |
-| Closure + no-Surface-Type fix (9ce3536) | 5.136 [3.422..5.136] | 98.31 % | FAIL |
-| R10 driven width + 0.5 m | 4.637 [3.759..4.637] | 98.95 % | FAIL |
-| (diagnostic) R10 with reach from LMGT3 laps only | 4.104 | 99.63 % | pass, not adopted |
-| R11 lateral cap | 4.332 [2.874..4.332] | 99.34 % | FAIL |
-| R12 yaw limit (current) | 4.372 [3.085..4.372] | 99.29 % | FAIL |
+| First run (old closure, old corridor), old fit | 9.224 [6.295..9.224] | 93.09 % | FAIL |
+| Closure + no-Surface-Type fix (9ce3536), old fit | 5.136 [3.422..5.136] | 98.31 % | FAIL |
+| R10 driven width + 0.5 m, old fit | 4.637 [3.759..4.637] | 98.95 % (old fit) | FAIL |
+| (diagnostic) R10 with reach from LMGT3 laps only, old fit | 4.104 | 99.63 % | pass, not adopted |
+| R11 lateral cap, old fit | 4.332 [2.874..4.332] | 99.34 % (old fit) | FAIL |
+| R12 yaw limit, old fit | 4.372 [3.085..4.372] | 99.29 % (old fit) | FAIL |
+| **R12, corrected fit (current)** | **4.131 [2.748..4.131]** | **99.60 %** | **pass** |
 
-V-T5 allows a gain of at most 82.094 − 78.278 × 0.995 = 4.208 s on this lap, so the model's optimum
-is 0.164 s over. (An R11 run with a friction-circle cap gave 99.26 %, but that cap was wrong and the
-run is superseded; see §6.10.)
+With the old fit, the R12 optimum was 0.164 s over the 4.208 s limit. With the corrected fit it is
+0.077 s under. (An R11 run with a friction-circle cap gave 99.26 %, also with the old fit, but that
+cap was wrong and the run is superseded; see §6.10.)
 
 ### 5.5 Runtimes
 
@@ -612,7 +641,8 @@ run is superseded; see §6.10.)
 |---|---|
 | COTA (5.5 km), synthetic `true_car`, starts A + centre line, defaults, 900 s (af8f50f) | A converged in 612 s, B in 841 s; splice re-convergence stopped by the budget |
 | Le Mans (13.6 km), same | A converged in 1246 s (within the R9 budget of 2207 s); the centre-line B start was still descending at the 40-round cap (2190 s run) |
-| Real files (R12, driven-line B start) | Road Atlanta 783-803 s, COTA 724-775 s, Fuji 541-559 s, all converged |
+| Real files (R12, driven-line B start), old fit | Road Atlanta 783-803 s, COTA 724-775 s, Fuji 541-559 s, all converged |
+| Real files (R12, corrected fit, idle machine, 12/12) | Road Atlanta 358 s, Fuji 372 s converged; COTA 602-604 s, reads not converged (the tie in §5.4, not the budget) |
 | One evaluation, Le Mans, one core | value 0.27 + adjoint 0.13 + gradient 0.12 = 0.52 s |
 | One evaluation, COTA | 0.52 → 0.34 s with `_FastCar` |
 | Corridor build | 3-21 s per track, all 8 about 1.5 min; `--validate` all tracks about 40 s |
@@ -771,6 +801,9 @@ superseded.
 
 ### 6.11 Road Atlanta: the optimum is the smoother line
 
+(Measured with the old car fit, without the tyre-v3 peaks (§6.12). Kept as history; it was not
+redone with the corrected fit, under which Road Atlanta passes V-T5.)
+
 After R11 and R12, the optimum at Road Atlanta turns through the same angle over the same arc as the
 laps (T6-7: +47.9° vs +46.9° over 162.8 vs 162.4 m) and stays within 0.6 m of a point some lap drove.
 But its tightest 20 m radius is 30-50 % larger: T5 110 m vs 63-82 m, T6-7 110 vs 72-86, T10 49 vs
@@ -781,6 +814,24 @@ axle (mu1 1.33 < rear 1.48), below the lateral envelope. Stitching the best of t
 segment gives 79.806 s against the optimum's 76.295 s. What is left is the model itself (perfect
 combined slip on the entry and exit of a faster corner, the front-axle grip as fitted) or a line
 real drivers do not take. These recordings cannot tell which.
+
+### 6.12 The tyre peaks from a folder that does not exist
+
+For days every result from the offline tool came from a slightly different car than the app's. The
+car fit's fingerprint includes the tyre-v3 peak slip per axle, which the knee cross-check uses. The
+fingerprint names the fit, and the fit names the optimal-line cache. The store read those peaks
+through `grip_profile.load_profile`, which uses `grip_profile.PROFILES_DIR = /data/grip_profiles`,
+the container's mount. The tool passed `--profiles-dir` (the repo's `data\grip_profiles`) for the
+store's own files only. On the Windows host `/data/grip_profiles` is `C:\data\grip_profiles`,
+which exists but holds no car profile, so the lookup failed quietly. The tool fitted the car with no
+peaks and got another hash (COTA 8e213e9e vs the app's a1149e79, Fuji 9698f520 vs d795b820). Nothing
+failed: the tool wrote valid caches and reported on them, and the app said `not_computed` because
+no cache carried its fingerprint. An earlier note had blamed that on the group's laps changing. It
+was found only by computing the endpoint's fingerprint inside the Docker container and comparing it
+with the host's. The fix is one construction for both,
+`ideal_store.store_for(sessions, reference, profiles)`, which reads the peaks from the same
+profiles folder, plus a regression test. With the corrected fit, Road Atlanta's gain fell from 4.372
+to 4.131 s, and it passes V-T5 (§5.4).
 
 ---
 
@@ -826,14 +877,20 @@ the measured edge + kerb allowance.
 
 ## 8. Limits and open work
 
-- **Road Atlanta V-T5 fails** (99.29 % of the public car best; the gain is 0.164 s over what the gate
-  allows). The candidates are the model (no yaw transient, perfect combined slip, the fitted front
-  grip), the corridor (the envelope of 11 files' widest points + 0.5 m, combined into one line no
-  lap drove: about 3.54 s of the R10 gain came from combining this car's own laps' widest points,
+- **Road Atlanta passes V-T5 by only 0.10 %** (99.60 % of the public car best with the corrected
+  car fit; the gain is 0.077 s under what the gate allows). It failed with the old fit (99.29 %, old
+  fit; §6.12). A small change in the fit or the corridor could tip it back. The candidates for its
+  large gain are unchanged: the model (no yaw transient, perfect combined slip, the fitted front
+  grip), the corridor (the envelope of 11 files' widest points + 0.5 m, combined into one line no lap
+  drove; the old-fit R10 split was about 3.54 s from combining this car's own laps' widest points,
   0.57 s from the margin and 0.52 s from hypercars' wider reach), or simply laps that are not
-  optimal. Stage 2 was the attempt on the model side and did not close it: the dynamic car takes
-  radii no tighter than stage 1 and a larger gain (T5 1.371 vs 1.050 s), so the next suspects are
-  the corridor envelope or laps that are not optimal (see [Stage 2](#stage-2-dynamic-car-model)).
+  optimal. Stage 2 did not cut it on the model side (old-fit comparison: the dynamic car takes radii
+  no tighter than stage 1 and a larger gain, T5 1.371 vs 1.050 s; see
+  [Stage 2](#stage-2-dynamic-car-model)).
+- **COTA's converged flag**: `optimise` picks the result as min(time, start order). When the raw
+  sector splice and its converged re-run end on the same time (COTA 124.9088 s), the tie goes to the
+  raw candidate, which carries no run, so the cache says not converged and has no range (§5.4).
+  Proposed fix: on a tie, prefer the candidate that has a converged run. Not fixed yet.
 - **Stage 2 is not integrated** (fails V-D1; an offline research tool). The yaw data-consistency
   check is done: the recordings are self-consistent, so the yaw failure is the model's body-slip
   dynamics. Open: that, a per-file front tyre curve (the BMW's front peak at Fuji is only a lower
@@ -1005,8 +1062,9 @@ Atlanta lap, 130 s per Fuji lap.
 
 Stage 2 fails its own validation gates (V-D1 yaw on every lap of every file, Fuji's front slip
 binding and slower-than-recorded laps; V-D3 per corner on corner 1) and, where it was meant to help, it increases Road Atlanta's
-gain instead of cutting it. So the app keeps stage 1: the endpoint serves the stage-1 line and Road
-Atlanta stays flagged (V-T5 fail, confidence low). Stage 2 stays an offline research tool,
+gain instead of cutting it. So the app keeps stage 1, and the endpoint serves the stage-1 line. At
+the decision Road Atlanta was flagged (V-T5 fail, confidence low, old fit); with the corrected
+car fit (12/12/2026) it passes by 0.10 % (§5.4). Stage 2 stays an offline research tool,
 `OPTIMAL_LINE.ps1 --stage2-check` / `--stage2-corners` (needs casadi, which the wrapper adds;
 nothing is cached). Cost if this is wrong: a better model is shelved until the open work below is
 done.

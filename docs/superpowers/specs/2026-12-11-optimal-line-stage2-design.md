@@ -8,7 +8,7 @@ marked **[Opus]**; the user can overturn any of them. Builds on `2026-12-04-opti
 
 ## 0. Why, and the headline finding of the spikes
 
-Stage 1 (quasi-steady point mass on the corridor) fails V-T5 on Road Atlanta: T_est 99.29 % of the
+Stage 1 (quasi-steady point mass on the corridor) fails V-T5 on Road Atlanta: T_est 99.29 % (old car fit without the tyre-v3 peaks; corrected fit 12/12/2026: 99.60 %, passes) of the
 Porsche 992's public best 78.278 s (gate 99.5 %; the model's line gain is 0.164 s over what the gate
 allows). The optimum turns through the same angle over the same arc as the driven laps but with
 30-50 % larger tightest radii (T5 110 vs 63-82 m, T6-7 110 vs 72-86, T10 49 vs 30-39, T12 67 vs

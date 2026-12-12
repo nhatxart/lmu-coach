@@ -368,7 +368,7 @@ at 160-200 km/h: the fitted grip is extrapolated on lines nobody drove. Rule [Op
   are unchanged.
 
 R12 User decision after R11 (12/10/2026): LIMIT HOW FAST THE LINE MAY TIGHTEN, AT WHAT THE CAR HAS
-SHOWN. After R11 Road Atlanta still fails V-T5 (99.34 %): the point mass spreads each turn
+SHOWN. After R11 Road Atlanta still fails V-T5 (99.34 %, old car fit without the tyre-v3 peaks; corrected fit 12/12/2026: R12 passes at 99.60 %): the point mass spreads each turn
 evenly (tightest radius 30-50 % larger than any lap: 110 vs 72-86 m at T6-7) because it has no
 yaw dynamics. Rule [Opus details]:
 - Envelope `ya_env(v)` = the p99.5 of |Yaw Accel| (rad/s^2, the recorded channel; `lap_raw`

@@ -3,7 +3,8 @@
 WHY: at Road Atlanta (12/10/2026) the optimal line asked 2.43 g at 186 km/h
 where the car's own recordings reached 1.85-2.29 g at 160-200 km/h: the
 fitted grip (ideal_car.axle_capacity) was extrapolated on lines nobody
-drove, and V-T5 failed (T_est 98.95 % of the public car best).
+drove, and V-T5 failed (T_est 98.95 % of the public car best; old car fit without the
+tyre-v3 peaks, see DevNotes 12/12/2026).
 
 - lateral_envelope(reductions): env(v) = the p99.5 of |G Force Lat| (the
   kinematic, smoothed state the car was fitted on, R1) per 10 km/h bin over
