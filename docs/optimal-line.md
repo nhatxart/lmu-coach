@@ -583,25 +583,25 @@ Fuji d795b820, Road Atlanta 302f83dd).
 | File | Best lap | T_d (model) | T_opt | Line gain [range] | T_est | % of ref, band | V-T5 | Converged, run |
 |---|---|---|---|---|---|---|---|---|
 | Road Atlanta, Porsche 911 GT3 R, 10/26 | 82.094 s (L11) | 80.627 s | 76.497 s | 4.131 [2.748..4.131] | 77.963 s | 99.60 %, Alien | pass (0.10 % margin) | yes, 358 s |
-| COTA, Porsche 911 GT3 R, 11/9 | 131.860 s (L9) | 128.237 s | 124.909 s | 3.328 (no range) | 128.532 s | 102.64 %, Good | pass | **no** (see below), 602-604 s |
+| COTA, Porsche 911 GT3 R, 11/9 | 131.860 s (L9) | 128.237 s | 124.909 s | 3.328 [1.577..3.328] | 128.532 s | 102.64 %, Good | pass | yes (after the tie fix below), 605 s |
 | Fuji, BMW M4 LMGT3, 10/14 | 102.880 s (L11) | 103.727 s | 101.696 s | 2.030 [1.248..2.030] | 100.849 s | 101.30 %, Competitive | pass | yes, 372 s |
 
 V-T5 passes on all three files and V-T1 holds. Road Atlanta now passes, but only just: V-T5
 allows a gain of at most 82.094 − 78.278 × 0.995 = 4.208 s on this lap, and the model's optimum
-is 4.131 s, 0.077 s (0.10 %) under that limit. Confidence: Road Atlanta high, Fuji high, COTA
-medium (not converged, no range). These are stage-1 results; stage 2 is not integrated (see
+is 4.131 s, 0.077 s (0.10 %) under that limit. Confidence: high on all three. These are stage-1 results; stage 2 is not integrated (see
 [Stage 2](#stage-2-dynamic-car-model)).
 
-**COTA reads "not converged", but the budget did not stop it.** Two runs (12/12) gave the same
-124.909 s line, and each solve ended at 588-590 s, inside the 900 s budget. Start A converged at
-126.660 s and start B at 125.038 s. The sector splice of the two gave 124.9088 s, and its
-re-convergence also converged, on the same 124.9088 s. The result is picked as the minimum of
-(time, start order). That tie goes to the raw splice candidate, which was added first and carries no
-run, so `converged` is set False and the range is dropped, though a converged run gives the same
-line. B's sector rounds gained 0.0724, 0.0002, 0.0502, 0.0002, 0.0185, 0.0000 and 0.0044 s after
-round 3, and its full-lap round gained 0. This is a selection bug in `optimal_line.optimise` (open
-work, §8), not a budget limit. The endpoint shows COTA as not converged, with its time as an upper
-bound.
+**COTA and the tie-break (fixed 12/12/2026).** The first two COTA runs with the corrected fit gave
+the same 124.909 s line marked **not converged**, with no range and confidence medium, although
+each solve ended at 588-590 s, inside the 900 s budget. Start A converged at 126.660 s and start B
+at 125.038 s. The sector splice of the two gave 124.9088 s, and its re-convergence also converged,
+on the same 124.9088 s. `optimise` picked its result by min(time, start order), so the tie went to
+the raw splice candidate, which was added first and carries no run, and `converged` was set False.
+`_pick_result` now prefers, on an equal time, the final line of a converged run; otherwise the
+order is unchanged (regression test in `test_optimal_line.py`). The rerun gives the same line, now
+from the converged splice run, with the range [1.577..3.328] s and confidence high. No cache
+version was bumped: the line is unchanged, and only COTA's cache carried the wrong label, so COTA
+was rerun with `--force`.
 
 Largest corner gains: Road Atlanta The Esses +0.517 s, then two unnamed corners +0.477 and
 +0.458 s; COTA T20 +0.418, T9 +0.404, T5 +0.339 s; Fuji T9/T10 A +0.322, T11/T12 +0.289, T13
@@ -642,7 +642,7 @@ cap was wrong and the run is superseded; see §6.10.)
 | COTA (5.5 km), synthetic `true_car`, starts A + centre line, defaults, 900 s (af8f50f) | A converged in 612 s, B in 841 s; splice re-convergence stopped by the budget |
 | Le Mans (13.6 km), same | A converged in 1246 s (within the R9 budget of 2207 s); the centre-line B start was still descending at the 40-round cap (2190 s run) |
 | Real files (R12, driven-line B start), old fit | Road Atlanta 783-803 s, COTA 724-775 s, Fuji 541-559 s, all converged |
-| Real files (R12, corrected fit, idle machine, 12/12) | Road Atlanta 358 s, Fuji 372 s converged; COTA 602-604 s, reads not converged (the tie in §5.4, not the budget) |
+| Real files (R12, corrected fit, idle machine, 12/12) | Road Atlanta 358 s, Fuji 372 s, COTA 605 s, all converged (COTA after the tie fix, §5.4) |
 | One evaluation, Le Mans, one core | value 0.27 + adjoint 0.13 + gradient 0.12 = 0.52 s |
 | One evaluation, COTA | 0.52 → 0.34 s with `_FastCar` |
 | Corridor build | 3-21 s per track, all 8 about 1.5 min; `--validate` all tracks about 40 s |
@@ -887,10 +887,6 @@ the measured edge + kerb allowance.
   optimal. Stage 2 did not cut it on the model side (old-fit comparison: the dynamic car takes radii
   no tighter than stage 1 and a larger gain, T5 1.371 vs 1.050 s; see
   [Stage 2](#stage-2-dynamic-car-model)).
-- **COTA's converged flag**: `optimise` picks the result as min(time, start order). When the raw
-  sector splice and its converged re-run end on the same time (COTA 124.9088 s), the tie goes to the
-  raw candidate, which carries no run, so the cache says not converged and has no range (§5.4).
-  Proposed fix: on a tie, prefer the candidate that has a converged run. Not fixed yet.
 - **Stage 2 is not integrated** (fails V-D1; an offline research tool). The yaw data-consistency
   check is done: the recordings are self-consistent, so the yaw failure is the model's body-slip
   dynamics. Open: that, a per-file front tyre curve (the BMW's front peak at Fuji is only a lower
