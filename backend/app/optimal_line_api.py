@@ -30,8 +30,15 @@ _CACHE = LRU(16)                   # responses; key: _cache_key
 TOOL = r"backend\tools\OPTIMAL_LINE.ps1"
 
 
-def command_for(file_name: str, source: str = "sessions") -> str:
-    """The host command that computes this recording's optimal line."""
+_UNSAFE = ('"', "`", "$", "\n", "\r")       # would break out of / expand in a PowerShell "..." string
+
+
+def command_for(file_name: str, source: str = "sessions") -> str | None:
+    """The host command that computes this recording's optimal line; None
+    when the file name cannot be put in a PowerShell double-quoted argument
+    as is (a `"`, backtick, `$` or line break)."""
+    if any(c in file_name for c in _UNSAFE):
+        return None
     if source == "sessions":
         return f'{TOOL} --file "{file_name}"'
     return f'{TOOL} --file "data\\reference_laps\\{file_name}"'
@@ -77,6 +84,9 @@ def _world_at_trackmap_points(path: Path, lap_number, t) -> tuple[np.ndarray, np
     finally:
         con.close()
     starts = [float(ts) for ts, v in ev if lap_number is None or int(v) == int(lap_number)]
+    if lap_number is not None and not starts:
+        # review fix round 1: an unknown lap, said as such (not as a frame-fit RMS)
+        return f"lap {lap_number} has no Lap row in this recording"
     t0 = starts[0] if starts else float(t_fast[0])
     tt_ = t0 + np.asarray(t, float)
     inside = (tt_ >= t_fast[0]) & (tt_ <= t_fast[-1])
@@ -160,11 +170,20 @@ def _track_name(path: Path) -> str:
         return ""
 
 
-def _cache_key(path: Path, lap_number, store, n_points: int) -> tuple:
+def _frame_fp(frame: dict) -> tuple:
+    """The /trackmap frame, rounded (mm-level over a few km): a changed
+    /trackmap projection is another response."""
+    return (tuple(round(float(v), 6) for row in frame["A"] for v in row),
+            tuple(round(float(v), 2) for v in frame["b"]))
+
+
+def _cache_key(path: Path, lap_number, store, n_points: int, frame: dict | None = None) -> tuple:
     """Everything the response depends on that can change without a restart:
     the recording, the lap, the car fit (fingerprint: the group's laps), the
-    cache file, the track's corridor / topography / survey files and the
-    versions."""
+    cache file, the track's corridor / topography / survey files, the public
+    lap-time sheet (a re-import changes public / public_check / confidence),
+    the /trackmap frame and the versions."""
+    from . import public_laptimes as PL
     from . import track_topography as tt
     got = store.car_for_lap(path, None)
     fp = got[1].get("fingerprint") if isinstance(got, tuple) else ("refused", getattr(got, "reason", None))
@@ -177,8 +196,13 @@ def _cache_key(path: Path, lap_number, store, n_points: int) -> tuple:
         survey = _stat(tcor.survey_path())
     except Exception:
         survey = None
+    try:
+        public = _stat(PL.default_path())
+    except Exception:
+        public = None
     return (str(path), _stat(path), lap_number, str(fp), None if cache_file is None else _stat(cache_file),
-            slug, refs, survey, n_points, OL.OPTIMAL_LINE_VERSION, OF.FILE_VERSION, API_VERSION)
+            slug, refs, survey, public, None if frame is None else _frame_fp(frame), n_points,
+            OL.OPTIMAL_LINE_VERSION, OF.FILE_VERSION, API_VERSION)
 
 
 # ── the response ────────────────────────────────────────────────────────────
@@ -192,14 +216,23 @@ def build_optimal_line(path, lap_number: int | None, store, tm: dict | str, sour
     if isinstance(tm, str):
         return _empty("insufficient_data", f"track map unavailable: {tm}", file=path.name, lap_number=lap_number)
     lap_number = tm.get("lap_number", lap_number)
+    # 1. the frame (needs the positions), before the response cache: its
+    # fingerprint is part of the key (review fix round 1)
     try:
-        key = _cache_key(path, lap_number, store, len((tm.get("driven_line") or {}).get("x") or []))
+        frame = fit_frame(path, tm)
+    except Exception as exc:
+        return _empty("insufficient_data", f"optimal line failed: {type(exc).__name__}: {exc}",
+                      file=path.name, lap_number=lap_number)
+    if isinstance(frame, str):
+        return _empty("insufficient_data", frame, file=path.name, lap_number=lap_number)
+    try:
+        key = _cache_key(path, lap_number, store, len((tm.get("driven_line") or {}).get("x") or []), frame)
     except Exception:
         key = None
     if key is not None and key in _CACHE:
         return _CACHE[key]
     try:
-        out = _build(path, lap_number, store, tm, source, ideal_points)
+        out = _build(path, lap_number, store, frame, source, ideal_points)
     except Exception as exc:                     # never a 500 (§8)
         return _empty("insufficient_data", f"optimal line failed: {type(exc).__name__}: {exc}",
                       file=path.name, lap_number=lap_number)
@@ -209,12 +242,9 @@ def build_optimal_line(path, lap_number: int | None, store, tm: dict | str, sour
     return out
 
 
-def _build(path: Path, lap_number, store, tm: dict, source: str, ideal_points) -> dict:
+def _build(path: Path, lap_number, store, frame: dict, source: str, ideal_points) -> dict:
+    """The response past the frame (fit_frame's dict)."""
     base = dict(file=path.name, lap_number=lap_number)
-    # 1. the frame (needs the positions)
-    frame = fit_frame(path, tm)
-    if isinstance(frame, str):
-        return _empty("insufficient_data", frame, **base)
     base["frame"] = frame
     # 2. the laps, the track and the corridor
     try:
@@ -239,9 +269,12 @@ def _build(path: Path, lap_number, store, tm: dict, source: str, ideal_points) -
     car, info = got
     cached = OF.load_cached(path, store)
     if cached is None:
-        return _empty("not_computed", "the optimal line of this recording is not computed (or its cache is stale: "
-                      "the recording, car fit, corridor, topography or survey list changed)",
-                      command=command_for(path.name, source), **base)
+        cmd = command_for(path.name, source)
+        why = ("the optimal line of this recording is not computed (or its cache is stale: "
+               "the recording, car fit, corridor, topography or survey list changed)")
+        if cmd is None:
+            why += f"; the file name cannot be quoted safely for a command: run {TOOL} --file on it by hand"
+        return _empty("not_computed", why, command=cmd, **base)
     base["cache"] = {"built": cached.get("built"), "elapsed_s": cached.get("elapsed_s"),
                      "budget_s": cached.get("budget_s"), "start": cached.get("start"),
                      "fingerprint": cached.get("fingerprint")}
@@ -256,27 +289,30 @@ def _build(path: Path, lap_number, store, tm: dict, source: str, ideal_points) -
     layout_len = cached.get("layout_len_m") or lap_len
     corners = OF.corner_windows(lap.track_name, IL._layout_name(path), layout_len, cor, topo, n_lap)
     # 5. the ideal lap of the same lap (t_est_ideal_s, and its inputs check)
-    notes_pre, ideal, nocache = [], None, False
+    notes_pre, ideal, nocache, ideal_err = [], None, False, None
     try:
         ideal = IL.build_ideal_lap(path, int(lap.lap_number), store, points=ideal_points, source=source)
     except Exception as exc:
-        notes_pre.append(f"ideal lap unavailable ({type(exc).__name__}: {exc}): no t_est_ideal_s")
+        ideal_err = f"{type(exc).__name__}: {exc}"
+        notes_pre.append(f"ideal lap unavailable ({ideal_err}): no t_est_ideal_s")
         nocache = True
+    # review fix round 1: the ideal lap is built once (above); its block, or
+    # the sentinel when it has none, so compare_inputs does not build it again
+    blk = (ideal or {}).get("inputs") if isinstance(ideal, dict) else None
     inputs = OF.compare_inputs(path, store, lap, cor,
-                               ideal_inputs_block=(ideal or {}).get("inputs") if ideal else None)
+                               ideal_inputs_block=blk if blk is not None else OF.NO_IDEAL_BLOCK)
+    if ideal_err and inputs.get("maps") is not None:
+        inputs["check_reason"] = ideal_err       # as compare_inputs says a failed build
     if inputs.get("check_reason") or (inputs.get("maps") is None
                                       and str(inputs.get("reason") or "").startswith("ideal inputs failed")):
         nocache = True
     cmp = OF.compare(car, cor, topo, cached, n_lap, corners,
                      lap_time_s=float(lap.lap_time_s) if lap.lap_time_s else None,
-                     fit_confidence=info.get("confidence"), inputs=inputs)
-    # 6. the optimal line itself (the same capped car as compare)
-    from . import grip_envelope as GE
+                     fit_confidence=info.get("confidence"), inputs=inputs, keep_solve=True)
+    # 6. the optimal line itself: compare's solve (the same capped car, the
+    # same clipped cached n), not solved a second time
     env, ya = cached.get("grip_envelope"), cached.get("yaw_envelope")
-    car_c = GE.CappedCar(car, env, ya) if (env or ya) else car
-    cor_a, topo_a = OL._arrays(cor), OL._arrays(topo)
-    n_o = OL.clip_to_bounds(cor_a, cached["n"])[0]
-    sl = OF._solved(car_c, cor_a, topo_a, n_o)
+    sl = cmp.pop("_opt_solve")
     ln = sl["ln"]
     L = float(cor["length_m"])
     k = L / float(layout_len) if layout_len else 1.0

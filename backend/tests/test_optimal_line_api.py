@@ -204,6 +204,101 @@ def test_native_like_file_without_positions_is_insufficient(app_env, tmp_path, m
     assert "Pos X" in j["reason"]
 
 
+def test_public_sheet_reimport_refreshes_the_cached_response(app_env, tmp_path, monkeypatch):
+    """Review fix round 1 (1): the public sheet's stat is in the response key,
+    so a re-import refreshes public / public_check / confidence."""
+    _run(app_env)
+    sheet = tmp_path / "public_laptimes.json"
+    monkeypatch.setattr(PL, "default_path", lambda: sheet)
+    monkeypatch.setattr(PL, "match", lambda *a, **k: None)
+    j0 = _get(NAME)
+    assert j0["status"] == "ok" and j0["public"] is None
+    lap_t = {int(k): v for k, v in app_env["ran"][0]["lap_times_s"].items()}[1]
+    monkeypatch.setattr(PL, "match", lambda *a, **k: {"car_best_s": None, "class_ref_s": lap_t * 1.05,
+                                                      "class_ref_patch": "1.42", "tab": "t", "car": None})
+    tm = _get(NAME, "trackmap")
+    args = (app_env["path"], tm.get("lap_number", 1), app_env["store"], len(tm["driven_line"]["x"]), j0["frame"])
+    k0 = OA._cache_key(*args)
+    sheet.write_text("{}", encoding="utf-8")                 # the re-import
+    k1 = OA._cache_key(*args)
+    assert k0 != k1 and k1 == OA._cache_key(*args)
+    # a response cached under the old key is not served after the re-import
+    OA._CACHE[k0] = dict(j0)
+    j1 = _get(NAME)
+    assert j1["public"] is not None and j1["public_check"] == "faster_than_public_best"
+    assert j1["confidence"] == "low"
+
+
+def test_trackmap_frame_is_in_the_response_key(app_env):
+    """Review fix round 1 (2): another /trackmap frame (here shifted 10 m) is
+    another response, not the cached one in the old frame."""
+    _run(app_env)
+    tm = _get(NAME, "trackmap")
+    p, st = app_env["path"], app_env["store"]
+    a = OA.build_optimal_line(p, 1, st, tm)
+    assert a["status"] == "ok", a["reason"]
+    tm2 = dict(tm, driven_line=dict(tm["driven_line"], x=[v + 10.0 for v in tm["driven_line"]["x"]]))
+    b = OA.build_optimal_line(p, 1, st, tm2)
+    assert b["status"] == "ok", b["reason"]
+    assert b["frame"]["b"][0] == pytest.approx(a["frame"]["b"][0] + 10.0, abs=0.05)
+    assert np.allclose(np.asarray(b["line"]["x"]) - np.asarray(a["line"]["x"]), 10.0, atol=0.02)
+    n = len(tm["driven_line"]["x"])
+    assert OA._cache_key(p, 1, st, n, a["frame"]) != OA._cache_key(p, 1, st, n, b["frame"])
+    # a response cached under the first frame is not served for the second
+    OA._CACHE[OA._cache_key(p, tm.get("lap_number", 1), st, n, a["frame"])] = dict(a)
+    c = OA.build_optimal_line(p, 1, st, tm2)
+    assert c["frame"]["b"] == b["frame"]["b"]
+
+
+def test_ideal_lap_and_optimal_solve_once_and_payload_unchanged(app_env, monkeypatch):
+    """Review fix round 1 (4, 5): one build_ideal_lap per request (its block
+    goes to compare_inputs), and the optimal line solved once (compare's solve
+    reused); the line equals a separate solve of the cached n."""
+    from app import grip_envelope as GE
+    from app import ideal_lap as IL
+    res = _run(app_env)
+    real_il, real_solved, il_calls, opt_calls = IL.build_ideal_lap, OF._solved, [], []
+    cor_a = OL._arrays(app_env["cor"])
+    n_o = OL.clip_to_bounds(cor_a, res["n"])[0]
+
+    def il(*a, **k):
+        il_calls.append(k.get("points"))
+        return real_il(*a, **k)
+
+    def solved(car, cor, topo, n):
+        if np.allclose(np.asarray(n, float), n_o):
+            opt_calls.append(1)
+        return real_solved(car, cor, topo, n)
+
+    monkeypatch.setattr(IL, "build_ideal_lap", il)
+    monkeypatch.setattr(OF, "_solved", solved)
+    j = _get(NAME)
+    assert j["status"] == "ok", j["reason"]
+    assert len(il_calls) == 1, il_calls
+    assert len(opt_calls) == 1, opt_calls
+    env, ya = res.get("grip_envelope"), res.get("yaw_envelope")
+    car = app_env["store"].car
+    sl = real_solved(GE.CappedCar(car, env, ya) if (env or ya) else car, cor_a, OL._arrays(app_env["topo"]), n_o)
+    assert j["line"]["v_kmh"] == OA._r(3.6 * sl["v"])
+    assert j["line"]["t"] == OA._r(np.concatenate([[0.0], np.cumsum(sl["dt"][:-1])]), 3)
+    assert j["line"]["n"] == OA._r(sl["ln"]["n"], 3) and j["line"]["binding"] == [str(b) for b in sl["binding"]]
+    assert "_opt_solve" not in j
+
+
+def test_unknown_lap_is_said_as_such(app_env):
+    """Review fix round 1 (6): a lap with no Lap row, not a frame-fit RMS."""
+    j = _get(NAME, q="?lap_number=99")
+    assert j["status"] == "insufficient_data"
+    assert "lap 99 has no Lap row in this recording" in j["reason"], j["reason"]
+
+
+def test_command_for_refuses_unquotable_names():
+    assert OA.command_for("a b.duckdb") == 'backend\\tools\\OPTIMAL_LINE.ps1 --file "a b.duckdb"'
+    for bad in ('a".duckdb', "a`b.duckdb", "a$b.duckdb", "a\nb.duckdb"):
+        assert OA.command_for(bad) is None, bad
+        assert OA.command_for(bad, "reference_laps") is None, bad
+
+
 def test_stamp_matches():
     a = {"mtime_ns": 1_700_000_000_123_456_700, "size": 10}
     assert OF.stamp_matches(a, dict(a))

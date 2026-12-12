@@ -124,6 +124,11 @@ def test_r4_faster_laps_become_extra_starts(ring, tmp_path, monkeypatch):
     assert len(r["extra_starts"]) <= 3 and set(r["extra_starts"]) <= set(faster)
     assert "P1" in calls[1] and all(f"L{k}" in calls[1] for k in r["extra_starts"])
     assert r["v_t1"]["ok"] and all(T >= r["time_s"] - 1e-6 for T in r["laps"].values())
+    # Task 9 review fix round 1: the range holds the headline, or is None when it did not converge
+    if r["converged"]:
+        assert r["time_range_s"] is None or r["time_range_s"][0] <= r["time_s"] <= r["time_range_s"][1]
+    else:
+        assert r["time_range_s"] is None
 
 
 def test_grip_cap_in_run_file_and_compare(ring, tmp_path):
@@ -354,6 +359,35 @@ def test_survey_entries_are_part_of_the_cache_identity(ring, tmp_path):
     with pytest.raises(OF.FileRefused):
         OF.run_file(ring["path"], ring["store"], log=lambda *a: None, layouts=ring["layouts"],
                     profiles_dir=tmp_path, survey={name: None}, **RUN_KW)
+
+
+def test_gain_range_only_over_converged_results_with_the_headline(ring):
+    """Task 9 review fix round 1 (3): the line gain's range spans converged
+    results incl. the headline (never a headline outside its own range); an
+    unconverged headline has no range, said so. run_file's time_range_s
+    follows the same rule."""
+    r = ring["res"]
+    n1, lt = _lap_line(ring, 1)
+    cor_a = OL._arrays(ring["cor"])
+    # two converged lines, both slower than the headline: the range must still hold it
+    mc = OL.min_curvature(cor_a)
+    cached = dict(r, converged=True, converged_lines={"a": list(mc), "b": list(0.5 * np.asarray(mc))})
+    corners = OF.corner_windows("Synthetic", "", r["layout_len_m"], ring["cor"], ring["topo"], n1)
+    kw = dict(lap_time_s=lt[1], public_key=PUBLIC_KEY, sheet={})
+    c = OF.compare(ring["store"].car, ring["cor"], ring["topo"], cached, n1, corners, **kw)
+    lo, hi = c["optimal"]["line_gain_range_s"]
+    assert lo <= c["optimal"]["line_gain_s"] <= hi
+    for row in c["corners"]:
+        if row["gain_range_s"] is not None:
+            assert row["gain_range_s"][0] <= row["gain_s"] <= row["gain_range_s"][1] + 1e-4
+    c = OF.compare(ring["store"].car, ring["cor"], ring["topo"], dict(cached, converged=False), n1, corners, **kw)
+    assert c["optimal"]["line_gain_range_s"] is None
+    assert "the optimal line did not converge; no range" in c["notes"]
+    assert all(row["gain_range_s"] is None for row in c["corners"])
+    if r["converged"]:
+        assert r["time_range_s"][0] <= r["time_s"] <= r["time_range_s"][1]
+    else:
+        assert r["time_range_s"] is None
 
 
 def _sheet(tmp_path, ref_s):

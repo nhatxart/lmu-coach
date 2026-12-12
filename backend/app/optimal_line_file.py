@@ -589,7 +589,13 @@ def run_file(path, store, log=print, *, layouts=None, profiles_dir=None, budget_
     # a refused lap is unchecked, and V-T1 is not ok while any lap is.
     if bad:
         log(f"[optimal-line] V-T1 unchecked on laps {sorted(bad)}: {bad}")
-    rng = [min(conv_t.values()), max(conv_t.values())] if conv_t else None
+    # Task 9 review fix round 1: a range only over CONVERGED results that
+    # include the headline line; an unconverged headline has none (a headline
+    # outside its own range is never written)
+    rng = None
+    if meta["converged"] and conv_t:
+        ts = list(conv_t.values()) + [T_opt]
+        rng = [min(ts), max(ts)]
     cap_share = cap_binding_share(car, cor_a, topo_a, n_opt) if env is not None else None
     yaw_share = yaw_binding_share(car, cor_a, topo_a, n_opt) if ya is not None else None
     ident = identify_car(dict(qual[0].meta), qual[0].car_name)
@@ -723,7 +729,7 @@ def public_check(public_key: dict | None, lap_time_s: float | None, t_est_s: flo
 
 def compare(car, cor: dict, topo, cached: dict, lap_lat, corners: list, *, lap_time_s: float | None = None,
             public_key: dict | None = None, sheet: dict | None = None,
-            fit_confidence: str | None = None, inputs: dict | None = None) -> dict:
+            fit_confidence: str | None = None, inputs: dict | None = None, keep_solve: bool = False) -> dict:
     """The analysed lap's line (lap_lat: n per corridor row, unclipped, from
     lap_lines) against the cached optimal line, under the same plain model
     (§6). `corners`: [(n, name, s0, s1)] in corridor s (corner_windows).
@@ -740,7 +746,8 @@ def compare(car, cor: dict, topo, cached: dict, lap_lat, corners: list, *, lap_t
     Returns {driven {time_model_s}, optimal {time_model_s, line_gain_s,
     line_gain_range_s, within_uncertainty}, corners [...], clipped_share,
     edge_limited_share, converged, t_est_s, public, public_check, confidence,
-    notes, inputs}."""
+    notes, inputs}; with `keep_solve` also `_opt_solve` (the optimal line's
+    _solved result, so the caller need not solve it again)."""
     cor, topo = OL._arrays(cor), OL._arrays(topo)
     L = float(cor["length_m"])
     notes = []
@@ -769,8 +776,13 @@ def compare(car, cor: dict, topo, cached: dict, lap_lat, corners: list, *, lap_t
     T_d, T_o = you["time"], opt["time"]
     gain = T_d - T_o
     rng = None
-    if len(conv) >= 2:
-        ts = [c["time"] for c in conv.values()]
+    # Task 9 review fix round 1: a range is only meaningful over CONVERGED
+    # results that include the headline line (opt); an unconverged headline
+    # has none, so the headline is never outside its own range
+    if not cached.get("converged"):
+        notes.append("the optimal line did not converge; no range")
+    elif len(conv) >= 2:
+        ts = [c["time"] for c in conv.values()] + [T_o]
         rng = [T_d - max(ts), T_d - min(ts)]
     else:
         notes.append("fewer than 2 starts converged: the line gain has no range")
@@ -815,6 +827,8 @@ def compare(car, cor: dict, topo, cached: dict, lap_lat, corners: list, *, lap_t
         if py is None or po is None:
             continue
         ct = [p["time"] for p in (_points(c, s0, s1, L) for c in conv.values()) if p is not None]
+        # the same rule as the line's range: converged results incl. the headline
+        ct = (ct + [po["time"]]) if (cached.get("converged") and len(ct) >= 2) else []
         cg = py["time"] - po["time"]
         spread = (max(ct) - min(ct)) if len(ct) >= 2 else None
         rmask = _in_window(rows_s, s0, s1, L)
@@ -868,7 +882,7 @@ def compare(car, cor: dict, topo, cached: dict, lap_lat, corners: list, *, lap_t
     elif check == "faster_than_public_best":
         notes.append("the optimal line beats the public best for this car: almost surely a model error")
         conf = "low"
-    return {
+    out = {
         "driven": {"time_model_s": round(T_d, 4)},
         "optimal": {"time_model_s": round(T_o, 4), "line_gain_s": round(gain, 4),
                     "line_gain_range_s": None if rng is None else [round(rng[0], 4), round(rng[1], 4)],
@@ -886,6 +900,9 @@ def compare(car, cor: dict, topo, cached: dict, lap_lat, corners: list, *, lap_t
         "t_est_s": None if t_est is None else round(t_est, 3), "public": pub, "public_check": check,
         "confidence": conf, "notes": notes, "inputs": inp,
     }
+    if keep_solve:
+        out["_opt_solve"] = opt
+    return out
 
 
 # ── inputs on the optimal line: what compare's `inputs` needs (Task 8) ───────
@@ -939,11 +956,16 @@ def you_inputs(lap, cor: dict) -> dict | None:
             "v": None if v is None else smooth(v, k)}
 
 
+NO_IDEAL_BLOCK = object()   # compare_inputs: the caller built the ideal lap and it has no inputs block
+
+
 def compare_inputs(path, store, lap, cor: dict, *, ideal_inputs_block=None) -> dict:
     """compare's whole `inputs` argument for one lap: the file's maps
     (file_input_maps), your lap on the corridor (you_inputs) and the refusals
     of your lap's /ideal-lap inputs block (reproduce_refusals).
-    `ideal_inputs_block`: that block when the caller has it; None: built here
+    `ideal_inputs_block`: that block when the caller has it; NO_IDEAL_BLOCK:
+    the caller already built (or failed to build) the ideal lap and there is
+    no block, so it is not built again; None: built here
     (ideal_lap.build_ideal_lap, cached there, its maps the same cache entry).
     WHY the ideal lap's check: whether a map reproduces your lap is decided
     once, on your line; an input it refuses there is not served on the
@@ -958,7 +980,9 @@ def compare_inputs(path, store, lap, cor: dict, *, ideal_inputs_block=None) -> d
         got["you"] = None
         got["you_reason"] = f"{type(exc).__name__}: {exc}"
     blk = ideal_inputs_block
-    if blk is None and got["maps"] is not None:
+    if blk is NO_IDEAL_BLOCK:               # the caller built the ideal lap: no block there
+        blk = None
+    elif blk is None and got["maps"] is not None:
         try:
             from .ideal_lap import build_ideal_lap
             blk = build_ideal_lap(Path(path), int(lap.lap_number), store).get("inputs")
