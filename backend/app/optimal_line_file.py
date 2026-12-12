@@ -124,6 +124,31 @@ def _file_stamp(path: Path) -> dict:
     return {"mtime_ns": int(st.st_mtime_ns), "size": int(st.st_size)}
 
 
+def stamp_matches(cached, now) -> bool:
+    """The cached file stamp names the same recording as `now` (_file_stamp):
+    the same size and the same mtime, where an mtime truncated or rounded to
+    whole microseconds, milliseconds or seconds matches the full one.
+    WHY: the tool runs on the host and writes the stamp from NTFS (100 ns);
+    the endpoint reads the same file through the Docker bind mount
+    (/data/sessions), whose file system may hand back a coarser mtime. A
+    real change of the file (another size, or an mtime off by a second or
+    more) still never matches."""
+    if not isinstance(cached, dict) or not isinstance(now, dict):
+        return False
+    if cached.get("size") != now.get("size"):
+        return False
+    a, b = cached.get("mtime_ns"), now.get("mtime_ns")
+    if not isinstance(a, int) or not isinstance(b, int):
+        return False
+    if a == b:
+        return True
+    for q in (10 ** 3, 10 ** 6, 10 ** 9):
+        for coarse, fine in ((a, b), (b, a)):
+            if coarse % q == 0 and coarse in ((fine // q) * q, ((fine + q // 2) // q) * q):
+                return True
+    return False
+
+
 def _car(store, path):
     from .ideal_store import Refusal
     got = store.car_for_lap(path, None)
@@ -148,7 +173,7 @@ def load_cached(path, store, layouts=None, profiles_dir=None, survey: dict | Non
     try:
         if (data.get("version") != OL.OPTIMAL_LINE_VERSION or data.get("file_version") != FILE_VERSION
                 or data.get("fingerprint") != info.get("fingerprint")
-                or data.get("file_stamp") != _file_stamp(path)):
+                or not stamp_matches(data.get("file_stamp"), _file_stamp(path))):
             return None
     except OSError:
         return None

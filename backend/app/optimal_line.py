@@ -2434,3 +2434,27 @@ def _inputs_on_optimal(II, car, ln_opt, sol, maps, corners, L, car_class, you, r
             "reproduce": {"checked": refused is not None, "refused": why, "steer_residual": resid},
             "steer_residual": resid, "trace": trace, "corners": rows, "car_class": car_class,
             "lap_dist_frame": "corridor", "note": note}
+
+
+# ── the /trackmap frame (design §8, plan Task 9) ─────────────────────────────
+
+FRAME_RMS_MAX_M = 0.5              # §8: refuse the frame above this RMS
+
+
+def frame_fit(world_xz, trackmap_xz) -> tuple[np.ndarray, np.ndarray, float]:
+    """(A, b, rms): the 2D affine map p_map = A @ p_world + b (least squares,
+    reflection allowed: the trackmap negates latitude) from paired points
+    (k, 2) of world Pos X/Z and their /trackmap x/z; rms = the root mean
+    square distance (m) of the fitted points from their targets. Pairs with a
+    non-finite value are left out; fewer than 3 pairs -> rms inf."""
+    w = np.asarray(world_xz, float).reshape(-1, 2)
+    t = np.asarray(trackmap_xz, float).reshape(-1, 2)
+    ok = np.isfinite(w).all(axis=1) & np.isfinite(t).all(axis=1)
+    w, t = w[ok], t[ok]
+    if len(w) < 3:
+        return np.eye(2), np.zeros(2), math.inf
+    X = np.column_stack([w, np.ones(len(w))])
+    M, *_ = np.linalg.lstsq(X, t, rcond=None)
+    A, b = M[:2].T.copy(), M[2].copy()
+    r = X @ M - t
+    return A, b, float(np.sqrt(np.mean(np.sum(r * r, axis=1))))

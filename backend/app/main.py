@@ -1520,3 +1520,26 @@ def get_ideal_lap(source: str, file: str, lap_number: int | None = None):
     except Exception as e:                    # incl. a /trackmap 422: the ideal lap does not need positions
         print(f"[ideal-lap] trackmap points failed, using the 2 m grid: {type(e).__name__}: {e}")
     return ideal_lap.build_ideal_lap(path, lap_number, store=_ideal_store(), points=points, source=source)
+
+
+@app.get("/sessions/{source}/{file}/optimal-line")
+def get_optimal_line(source: str, file: str, lap_number: int | None = None):
+    # The optimal line of this recording against this lap (optimal line design
+    # §8). Reads the offline tool's cache only: missing or stale -> status
+    # "not_computed" with the command to run; data problems -> status
+    # "insufficient_data" with the reason, never an error. Coordinates are in
+    # this lap's /trackmap frame; lap_number omitted = the lap /trackmap picks.
+    from . import optimal_line_api
+    path = _resolve_file(file, source)
+    try:
+        tm = get_trackmap(source, file, lap_number)
+    except HTTPException as e:
+        tm = str(e.detail)
+    except Exception as e:
+        tm = f"{type(e).__name__}: {e}"
+    points = None
+    if isinstance(tm, dict):
+        dl = tm.get("driven_line") or {}
+        points = {"lap_dist": dl.get("lap_dist") or [], "t": dl.get("t") or []}   # = /ideal-lap's, shared cache
+    return optimal_line_api.build_optimal_line(path, lap_number, _ideal_store(), tm, source=source,
+                                               ideal_points=points)
