@@ -220,6 +220,121 @@ def vd1_lap(S: dict, lap, log=print) -> dict:
     return row
 
 
+def stage1_line(S: dict, profiles_dir) -> dict | None:
+    """The stage-1 optimum of the file from its optimal-line cache (the
+    newest version on disk for this file): {n (rows), time_s, best_lap, path}."""
+    import glob
+    pat = str(Path(profiles_dir) / "optimal_line" / f"{glob.escape(S['path'].stem)}_*_v*.json")
+    hits = sorted(glob.glob(pat), key=lambda p: int(Path(p).stem.rsplit("_v", 1)[-1]))
+    if not hits:
+        return None
+    d = json.loads(Path(hits[-1]).read_text(encoding="utf-8"))
+    return {"n": np.asarray(d["n"], float), "time_s": float(d["time_s"]), "best_lap": int(d["best_lap"]),
+            "path": hits[-1], "laps": d.get("laps") or {}}
+
+
+def _stage1_solved(S: dict, n_rows):
+    from . import grip_envelope as GE
+    car = S["car"]
+    if S["lat_env"] is not None or S["ya_env"] is not None:
+        car = GE.CappedCar(car, S["lat_env"], S["ya_env"])
+    return OF._solved(car, S["cor"], S["topo"], np.asarray(n_rows, float))
+
+
+def _win(ld, s0, s1, L):
+    return OF._in_window(np.asarray(ld, float), s0, s1, L)
+
+
+def corner_compare(S: dict, windows: list, profiles_dir, log=print) -> list:
+    """Per window (name, s0, s1): the stage-2 free optimum in the corridor
+    (R10 bounds, the file's car params and envelopes), stage 2 on the stage-1
+    optimum line and on each qualifying lap's line, the stage-1 numbers of
+    those lines, and the recorded laps: corner time, min speed, tightest 20 m
+    radius. Stage-2 solves share the entry speed (the stage-1 optimum's speed
+    at s0); the free optimum also starts at the stage-1 line's n and heading;
+    every stage-2 window has the exit reward (EXIT_REWARD_M at the exit speed)."""
+    geo, cor, s2, L = S["geo"], S["cor"], S["s2"], S["geo"]["L"]
+    s1l = stage1_line(S, profiles_dir)
+    if s1l is None:
+        raise OF.FileRefused("no stage-1 optimal-line cache for this file (run --file first)")
+    sol1 = _stage1_solved(S, s1l["n"])
+    ln1 = sol1["ln"]
+    line1 = OC.line_on_nodes(geo, cor, S["topo"], s1l["n"])
+    v1 = np.interp(geo["lap_dist"], ln1["lap_dist"], sol1["v"], period=L)
+    laps = {int(l.lap_number): l for l in S["qual"] if int(l.lap_number) in S["lines"]}
+    out = []
+    for name, s0, s1 in windows:
+        idx = OC.window_idx(geo, s0, s1)
+        ld = geo["lap_dist"][idx]
+        row = {"name": name, "s0": s0, "s1": s1}
+        # stage 1 on its optimum
+        w1 = _win(ln1["lap_dist"], s0, s1, L)
+        t1 = float(sol1["dt"][w1].sum())
+        vex = float(v1[idx[-1]])
+        row["s1_opt"] = {"time": t1, "vmin_kmh": float(sol1["v"][w1].min() * 3.6), "v_exit_kmh": vex * 3.6,
+                         "J": t1 + OC.EXIT_REWARD_M / vex, "R20": OC.tightest_radius(cor, ld, line1["n"][idx])}
+        ent_v = float(v1[idx[0]])
+        ini1 = OC.warm_start(geo, line1["n"], v1, s2)
+        # stage 2 free in the corridor
+        fr = OC.solve(s2, geo, mode="free", idx=idx, init=ini1,
+                      entry={"vx": ent_v, "n": line1["n"][idx[0]], "xi": ini1["xi"][idx[0]]})
+        row["s2_free"] = _s2_metrics(cor, ld, fr)
+        # stage 2 on the stage-1 line
+        fo = OC.solve(s2, geo, mode="free_on_line", idx=idx, line=line1, init=ini1, entry={"vx": ent_v})
+        row["s2_on_s1"] = _s2_metrics(cor, ld, fo)
+        # the laps: recorded, stage 1 and stage 2 on their lines
+        row["laps"] = {}
+        for k, lap in laps.items():
+            nclosed = OF.close_line(cor, S["lines"][k])[0]
+            rec = recorded_on_nodes(lap, cor, geo, S["params"])
+            t_rec = _recorded_window_time(lap, cor, s0, s1)
+            linek = OC.line_on_nodes(geo, cor, S["topo"], nclosed)
+            r = {"rec_time": t_rec, "rec_vmin_kmh": float(rec["v"][idx].min() * 3.6),
+                 "R20": OC.tightest_radius(cor, ld, linek["n"][idx])}
+            try:
+                sk = _stage1_solved(S, OF.driven_line(cor, S["lines"][k])[0])
+                wk = _win(sk["ln"]["lap_dist"], s0, s1, L)
+                r["s1_time"] = float(sk["dt"][wk].sum())
+            except ValueError as e:
+                r["s1_time"] = None
+                r["s1_error"] = str(e)
+            inik = OC.warm_start(geo, linek["n"], rec["v"], s2)
+            fk = OC.solve(s2, geo, mode="free_on_line", idx=idx, line=linek, init=inik, entry={"vx": ent_v})
+            r["s2"] = _s2_metrics(cor, ld, fk)
+            row["laps"][k] = r
+        out.append(row)
+        log(f"[stage2] {name}: done")
+    return out
+
+
+def _s2_metrics(cor, ld, res) -> dict:
+    t = float(res["dt"][:-1].sum())
+    return {"time": t, "vmin_kmh": float(res["v"].min() * 3.6), "v_exit_kmh": float(res["v"][-1] * 3.6),
+            "J": t + OC.EXIT_REWARD_M / float(res["v"][-1]),
+            "R20": OC.tightest_radius(cor, ld, res["n_left"]), "status": res["status"], "ok": res["ok"],
+            "iters": res["iters"], "secs": round(res["secs"], 1),
+            "beta_max_deg": float(np.degrees(np.abs(np.arctan2(res["vy"], res["vx"]))).max()),
+            "alpha_max_deg": [float(np.degrees(np.abs(res["af"])).max()), float(np.degrees(np.abs(res["ar"])).max())],
+            "bind": OC.bind_shares(res), "n_left": res["n_left"], "v": res["v"]}
+
+
+def _recorded_window_time(lap, cor, s0, s1) -> float | None:
+    """The lap's own time from corridor s0 to s1 (positions projected)."""
+    from .ideal_solver import unwrap_lap_dist
+    ch = lap.channels
+    L = float(cor["length_m"])
+    s, _ = tcor.project_on_corridor(cor, lap.lap_dist_raw, ch["Pos X"], ch["Pos Z"])
+    t = np.asarray(lap.time_s, float)
+    ok = np.isfinite(s)
+    su = unwrap_lap_dist(np.asarray(s, float)[ok], L)
+    tt = t[ok]
+    adv = np.concatenate([[True], np.diff(su) > 0])
+    keep = adv & (su >= 0) & (su < L)
+    if keep.sum() < 10 or s1 <= s0:
+        return None
+    return float(np.interp(s1, su[keep], tt[keep]) - np.interp(s0, su[keep], tt[keep]))
+
+
 def fmt_row(r: dict) -> str:
     if "error" in r:
         return f"  L{r['lap']}: {r['error']}"

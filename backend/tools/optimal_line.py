@@ -371,8 +371,53 @@ def stage2_check(a) -> int:
     return 1 if bad else 0
 
 
+def stage2_corners(a) -> int:
+    """--stage2-corners: per window the stage-2 free optimum vs the stage-1
+    optimum (the file's cache) vs the laps: corner time, min speed, tightest
+    20 m radius."""
+    from app import optimal_line_s2check as S2
+    store = _store(a)
+    wins = []
+    for w in a.windows.split(","):
+        nm, s0, s1 = w.split(":")
+        wins.append((nm, float(s0), float(s1)))
+    for f in _files(a):
+        S = S2.setup(f, store, a.profiles_dir)
+        rows = S2.corner_compare(S, wins, a.profiles_dir)
+        print(f"\n{f.name}: corner windows (stage-2 windows: same entry speed, exit reward {S2.OC.EXIT_REWARD_M:.0f} m)")
+        for r in rows:
+            print(f" {r['name']} s {r['s0']:.0f}-{r['s1']:.0f}")
+            fm = lambda d: (f"time {d['time']:.3f} s  vmin {d['vmin_kmh']:.1f} km/h  R20 {d['R20']:.1f} m  "   # noqa: E731
+                            f"v_exit {d['v_exit_kmh']:.1f}  J {d['J']:.3f}")
+            o = r["s1_opt"]
+            print(f"   stage-1 optimum (stage-1 model)   {fm(o)}")
+            for key, lbl in (("s2_free", "stage-2 free optimum            "), ("s2_on_s1", "stage-2 on the stage-1 line     ")):
+                d = r[key]
+                print(f"   {lbl}  {fm(d)}  [{d['status']}, {d['iters']} it, {d['secs']} s, beta max {d['beta_max_deg']:.1f}, "
+                      f"alpha max {d['alpha_max_deg'][0]:.1f}/{d['alpha_max_deg'][1]:.1f} deg, bind "
+                      + " ".join(f"{k} {100 * v:.0f}%" for k, v in d["bind"].items() if v > 0) + "]")
+            for k, lp in sorted(r["laps"].items()):
+                s2d = lp["s2"]
+                s1t = "-" if lp.get("s1_time") is None else f"{lp['s1_time']:.3f}"
+                rt = "-" if lp["rec_time"] is None else f"{lp['rec_time']:.3f}"
+                print(f"   L{k:<3d} recorded time {rt} s vmin {lp['rec_vmin_kmh']:.1f} R20 {lp['R20']:.1f} m | stage-1 on line {s1t} s"
+                      f" | stage-2 on line {s2d['time']:.3f} s vmin {s2d['vmin_kmh']:.1f} [{s2d['status']}]")
+            ok_laps = [lp for lp in r["laps"].values() if lp["s2"]["ok"]]
+            if ok_laps:
+                best2 = min(lp["s2"]["time"] for lp in ok_laps)
+                best1 = min(lp["s1_time"] for lp in r["laps"].values() if lp.get("s1_time") is not None)
+                print(f"   gain over the best lap line: stage 2 {best2 - r['s2_free']['time']:+.3f} s, "
+                      f"stage 1 {best1 - r['s1_opt']['time']:+.3f} s; laps R20 "
+                      f"{min(lp['R20'] for lp in r['laps'].values()):.0f}-{max(lp['R20'] for lp in r['laps'].values()):.0f} m")
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--stage2-corners", action="store_true", help="stage 2: free optimum per corner window vs the "
+                    "stage-1 optimum and the laps (needs casadi and the file's stage-1 cache)")
+    ap.add_argument("--windows", default="T5:650:1150,T6-7:1250:1750,T10:1800:2400",
+                    help="with --stage2-corners: name:s0:s1,... in corridor s (default: Road Atlanta T5, T6-7, T10)")
     ap.add_argument("--stage2-check", action="store_true", help="stage 2: identification, envelopes, V-D1 "
                     "per qualifying lap (needs casadi; OPTIMAL_LINE.ps1 adds it)")
     ap.add_argument("--laps", help="with --stage2-check: only these lap numbers (comma separated)")
@@ -399,6 +444,8 @@ def main() -> int:
     a = ap.parse_args()
     if a.stage2_check:
         return stage2_check(a)
+    if a.stage2_corners:
+        return stage2_corners(a)
     if a.file or a.all:
         rc = run_files(a)
         return report(a) or rc if a.report else rc
