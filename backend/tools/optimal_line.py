@@ -6,6 +6,14 @@ Optimal line tool (design docs/superpowers/specs/2026-12-04-optimal-line-design.
     python -I backend/tools/optimal_line.py --file <recording>         # one file's optimal line -> cache
     python -I backend/tools/optimal_line.py --all [--track cota]       # every file with a fit and a corridor
     python -I backend/tools/optimal_line.py --report [--file <rec>]    # best lap vs the line, gate V-T5
+    python -I backend/tools/optimal_line.py --stage2-check --file <rec> [--laps 1,2]   # stage 2: V-D1 (casadi)
+    python -I backend/tools/optimal_line.py --stage2-corners --file <rec> [--windows n:s0:s1,...]  # stage 2 corners
+
+--stage2-check / --stage2-corners (stage-2 spec 2026-12-11, U1): identification
+(with sources), slip / body-slip / R11 / R12 envelopes, then V-D1 per
+qualifying lap (tracking + free speed on the lap's line, 600 m windows), or
+the stage-2 free optimum per corner window against the stage-1 cache and the
+laps. Need casadi (OPTIMAL_LINE.ps1 adds it); nothing is cached.
 
 --file / --all (spec §11 R2, R4, R9): one optimal line per recording with the
 file's own car fit, starts A (minimum curvature) and B (its best qualifying
