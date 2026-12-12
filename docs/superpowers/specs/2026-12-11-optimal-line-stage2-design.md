@@ -278,3 +278,14 @@ Laps for reference (DevNotes 12/10): T5 63-82 m, T6-7 72-86 m, T10 30-39 m; stag
   never mix models within one comparison.
 - **U5 Steering limit in V-D1**: should a steering-trace RMS limit be set after the first
   measurement? Recommendation: report first, decide the limit with numbers.
+
+## 10. User decisions (12/12/2026)
+
+- U1: build **S2-a + the V-D1 part of S2-b first** (identification, envelopes, the OCP in
+  tracking mode on fixed driven lines, then the free-speed solve on those lines). Stop there and
+  report: V-D1 numbers, and the stage-2 T5 / T6-7 / T10 optimum on Road Atlanta vs stage 1. The
+  integration (S2-c) waits for the user.
+- U2: class priors for GT3 m / Izz / h accepted, with the sensitivity row reported.
+- U3: slip-angle and body-slip envelopes accepted (built like R11/R12).
+- U4: stage-1 fallback, flagged, never mixed in one comparison.
+- U5: steering-trace RMS reported in V-D1; a limit is set later with numbers.
