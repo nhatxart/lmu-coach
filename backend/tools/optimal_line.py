@@ -320,7 +320,8 @@ def report(a) -> int:
         b = r.get("inputs")
         if b is not None:
             print(f"  inputs on the optimal line: {b['status']}{'' if not b['reason'] else ' (' + b['reason'] + ')'}, "
-                  f"checked on your lap {bool((b.get('reproduce') or {}).get('checked'))}")
+                  f"checked on your lap {bool((b.get('reproduce') or {}).get('checked'))}, "
+                  f"places in {b.get('lap_dist_frame') or 'corridor'} s")
             fm = lambda d, k, nd=0: "-" if not d or d.get(k) is None else f"{d[k]:.{nd}f}"   # noqa: E731
             for cr in b.get("corners") or []:
                 bp, ton, ft = cr.get("brake_point_m"), cr.get("throttle_on"), cr.get("full_throttle")

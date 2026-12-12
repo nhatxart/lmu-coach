@@ -2260,7 +2260,8 @@ def optimise(car, cor: dict, topo: dict | None, starts: dict, budget_s: float | 
 OPT_RESID_NOTE = "the steering residual is learned on your line and is off on the optimal line"
 OPT_INPUTS_NOTE = ("Inputs on the optimal line: the brake and throttle that would drive the optimal line's speed, "
                    "and a steering reference from its path curvature, from the maps fitted on your laps of this "
-                   "recording; " + OPT_RESID_NOTE + ".")
+                   "recording; " + OPT_RESID_NOTE + ". The throttle here is step-shaped (the absolute map, "
+                   "no delta form: there is no driven lap on this line), not an instruction to stab the throttle.")
 OPT_UNCHECKED_NOTE = " The maps were not checked against your lap here (no reproduce result was given)."
 
 
@@ -2371,10 +2372,6 @@ def _inputs_on_optimal(II, car, ln_opt, sol, maps, corners, L, car_class, you, r
     # residual. p_off (A1's measured power) belongs to a driven lap: none here.
     ln = {"s": np.asarray(ln_opt["s"], float), "ds": ds, "ks": np.asarray(ln_opt["ks"], float), "grade": grade}
     got = II.inputs_on_line(car, ln, v, gxt, code, maps, None)
-    resid = None
-    if got["steer_residual"] is not None:
-        resid = {"applied": False, "applied_share": 0.0, "note": OPT_RESID_NOTE}
-        got["steer_residual"] = resid
 
     out_key = {"brake": "brk", "throttle": "thr", "steer": "steer"}
     why, keep = {}, {}
@@ -2386,6 +2383,10 @@ def _inputs_on_optimal(II, car, ln_opt, sol, maps, corners, L, car_class, you, r
         else:
             keep[k] = np.asarray(got[out_key[k]], float)
     brk_i, thr_i, steer_i = keep.get("brake"), keep.get("throttle"), keep.get("steer")
+    # no residual block when no steering is served (no map, or refused on your lap)
+    resid = None
+    if steer_i is not None and got["steer_residual"] is not None:
+        resid = {"applied": False, "applied_share": 0.0, "note": OPT_RESID_NOTE}
 
     ld = np.asarray(ln_opt["lap_dist"], float)
     yb = yt = yv = None

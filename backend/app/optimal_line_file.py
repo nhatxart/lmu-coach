@@ -708,7 +708,9 @@ def compare(car, cor: dict, topo, cached: dict, lap_lat, corners: list, *, lap_t
     `inputs` (Task 8, design §7): {maps (ideal_inputs.InputMaps of the file,
     file_input_maps), car_class, you (you_inputs of the analysed lap, or
     None), refused (reproduce_refusals of the lap's /ideal-lap block, or
-    None), reason (why there are no maps)}; None: no `inputs` in the result.
+    None), reason (why there are no maps), you_reason / check_reason
+    (compare_inputs' failures, appended to the block's note)}; None: no
+    `inputs` in the result.
 
     Returns {driven {time_model_s}, optimal {time_model_s, line_gain_s,
     line_gain_range_s, within_uncertainty}, corners [...], clipped_share,
@@ -822,6 +824,15 @@ def compare(car, cor: dict, topo, cached: dict, lap_lat, corners: list, *, lap_t
             inp = OL.inputs_on_optimal(car, opt["ln"], {"v": opt["v"], "binding": opt["binding"]},
                                        inputs["maps"], crn, L, inputs.get("car_class") or "",
                                        you=inputs.get("you"), refused=inputs.get("refused"))
+        # compare_inputs' failures, said where they matter (never silent)
+        note = inp.get("note") or ""
+        if inputs.get("check_reason") and inputs.get("refused") is None:
+            why = (" The maps were not checked against your lap here (your lap's ideal-lap check failed: "
+                   f"{inputs['check_reason']}).")
+            note = note.replace(OL.OPT_UNCHECKED_NOTE, why) if OL.OPT_UNCHECKED_NOTE in note else note + why
+        if inputs.get("you_reason"):
+            note += f" Your side is missing: your lap on the corridor failed ({inputs['you_reason']})."
+        inp["note"] = note
 
     t_est = None if lap_time_s is None else float(lap_time_s) - gain
     pk = public_key if public_key is not None else cached.get("public_key")
@@ -862,10 +873,10 @@ def file_input_maps(path, store) -> dict:
     with /ideal-lap. Never raises: a failure is maps None with its reason."""
     from . import ideal_inputs as II
     path = Path(path)
-    car, info, why = _car(store, path)
-    if car is None:
-        return {"maps": None, "car_class": "", "reason": why}
     try:
+        car, info, why = _car(store, path)
+        if car is None:
+            return {"maps": None, "car_class": "", "reason": why}
         red = store._reduction(path)
         group = []
         if len(list(getattr(red, "laps", None) or [])) < II.MIN_FILE_LAPS:
@@ -911,19 +922,24 @@ def compare_inputs(path, store, lap, cor: dict, *, ideal_inputs_block=None) -> d
     (ideal_lap.build_ideal_lap, cached there, its maps the same cache entry).
     WHY the ideal lap's check: whether a map reproduces your lap is decided
     once, on your line; an input it refuses there is not served on the
-    optimal line either (the /ideal-lap block's own rule). Never raises."""
+    optimal line either (the /ideal-lap block's own rule). Never raises:
+    a failure of your side is you None with `you_reason`, of the ideal lap's
+    check refused None with `check_reason` (compare puts both in the note)."""
     got = file_input_maps(path, store)
+    got["you_reason"] = got["check_reason"] = None
     try:
         got["you"] = you_inputs(lap, cor)
-    except Exception:                       # no "you" side; the optimal side stands alone
+    except Exception as exc:                # no "you" side; the optimal side stands alone
         got["you"] = None
+        got["you_reason"] = f"{type(exc).__name__}: {exc}"
     blk = ideal_inputs_block
     if blk is None and got["maps"] is not None:
         try:
             from .ideal_lap import build_ideal_lap
             blk = build_ideal_lap(Path(path), int(lap.lap_number), store).get("inputs")
-        except Exception:
+        except Exception as exc:
             blk = None
+            got["check_reason"] = f"{type(exc).__name__}: {exc}"
     got["refused"] = reproduce_refusals(blk)
     return got
 

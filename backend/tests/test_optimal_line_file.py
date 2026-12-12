@@ -458,6 +458,61 @@ def test_compare_inputs_assembles_maps_you_and_refusals(ring, monkeypatch):
     b2 = OF.compare(st.car, ring["cor"], ring["topo"], ring["res"], lines[1], corners, lap_time_s=lap.lap_time_s,
                     public_key=PUBLIC_KEY, sheet={}, inputs=got2)["inputs"]
     assert b2["reproduce"]["checked"] is False and OL.OPT_UNCHECKED_NOTE.strip() in b2["note"]
+    assert got2["you_reason"] is None and got2["check_reason"] is None
+
+
+def test_compare_inputs_says_why_a_side_is_missing(ring, monkeypatch):
+    """A failure of your side or of the ideal lap's check is recorded with its
+    reason and said in the block's note (not blamed on a missing result)."""
+    from types import SimpleNamespace
+    from app import ideal_inputs as II
+    from app import ideal_lap as IL
+    from test_ideal_inputs_line import fitted_maps
+
+    class RedStore(FakeStore):
+        def _reduction(self, path):
+            return SimpleNamespace(laps=[1, 2, 3, 4, 5, 6, 7, 8], car_class="LMGT3", car_model="Synthetic GT3")
+
+    def boom_you(lap, cor):
+        raise ValueError("no corridor projection")
+
+    def boom_ideal(path, lap_number, store, *a, **k):
+        raise RuntimeError("ideal lap exploded")
+    monkeypatch.setattr(II, "fit_input_maps", lambda own, group, car, car_key=None: fitted_maps())
+    monkeypatch.setattr(OF, "you_inputs", boom_you)
+    monkeypatch.setattr(IL, "build_ideal_lap", boom_ideal)
+    st = RedStore(ring["store"].car)
+    laps, qual = OF.file_laps(ring["path"])
+    lines = OF.lap_lines(ring["path"], qual, ring["cor"])
+    lap = next(l for l in qual if int(l.lap_number) == 1)
+    got = OF.compare_inputs(ring["path"], st, lap, ring["cor"])
+    assert got["maps"] is not None and got["you"] is None and got["refused"] is None
+    assert got["you_reason"] == "ValueError: no corridor projection"
+    assert got["check_reason"] == "RuntimeError: ideal lap exploded"
+    corners = OF.corner_windows("Synthetic Hill Ring", "", ring["res"]["layout_len_m"], ring["cor"], ring["topo"],
+                                lines[1])
+    b = OF.compare(st.car, ring["cor"], ring["topo"], ring["res"], lines[1], corners, lap_time_s=lap.lap_time_s,
+                   public_key=PUBLIC_KEY, sheet={}, inputs=got)["inputs"]
+    assert b["reproduce"]["checked"] is False
+    assert "RuntimeError: ideal lap exploded" in b["note"] and "ValueError: no corridor projection" in b["note"]
+    assert "no reproduce result was given" not in b["note"]
+    # no maps (the reason) plus your side failing: both said
+    b0 = OF.compare(st.car, ring["cor"], ring["topo"], ring["res"], lines[1], [], lap_time_s=lap.lap_time_s,
+                    public_key=PUBLIC_KEY, sheet={},
+                    inputs={"maps": None, "reason": "no maps", "you_reason": "ValueError: x"})["inputs"]
+    assert b0["reason"] == "no maps" and "ValueError: x" in b0["note"]
+
+
+def test_file_input_maps_never_raises_when_the_store_does(ring):
+    class BadStore(FakeStore):
+        def car_for_lap(self, path, lap_number):
+            raise OSError("store is gone")
+    got = OF.file_input_maps(ring["path"], BadStore(ring["store"].car))
+    assert got["maps"] is None and "OSError: store is gone" in got["reason"]
+    laps, qual = OF.file_laps(ring["path"])
+    lap = next(l for l in qual if int(l.lap_number) == 1)
+    got2 = OF.compare_inputs(ring["path"], BadStore(ring["store"].car), lap, ring["cor"])
+    assert got2["maps"] is None and got2["you"] is not None and got2["refused"] is None
 
 
 def test_reproduce_refusals():

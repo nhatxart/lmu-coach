@@ -131,14 +131,32 @@ def OL_gxt(car, ln, v):
     return (np.roll(v, -1) ** 2 - v ** 2) / (2 * G * ln["ds"]) + ln["grade"] + car.drag(v)
 
 
-def test_bank_offsets_are_not_fed_to_the_maps():
+def test_bank_offsets_are_not_fed_to_the_maps(monkeypatch):
     """§11 R1: the maps were fitted on KINEMATIC gy; the bank's gy0 / gz0 on
-    the line must not change any input."""
-    _, ln, _, _, _, _, _ = case()
+    the line must not change any input, and the gy the maps get is ks v^2 / g."""
+    _, ln, sol, _, _, _, _ = case()
     n = len(ln["s"])
     banked = dict(ln, gy0=0.05 * np.sin(np.arange(n) / 40.0), gz0=np.full(n, -0.01))
-    a, b = run(refused={}), run(ln_opt=banked, refused={})
+    a = run(refused={})
+    seen = []
+    modes, thr_abs = I._modes, I._thr_abs
+
+    def spy_modes(maps, car, v, gxt, gy):
+        seen.append(("modes", np.array(gy, float)))
+        return modes(maps, car, v, gxt, gy)
+
+    def spy_thr(tm, car, v, gxt, gy, poff):
+        seen.append(("thr", np.array(gy, float)))
+        return thr_abs(tm, car, v, gxt, gy, poff)
+    monkeypatch.setattr(I, "_modes", spy_modes)
+    monkeypatch.setattr(I, "_thr_abs", spy_thr)
+    b = run(ln_opt=banked, refused={})
     assert a["trace"] == b["trace"] and a["corners"] == b["corners"]
+    v = np.asarray(sol["v"], float)
+    want = np.asarray(ln["ks"], float) * v * v / G
+    assert {k for k, _ in seen} == {"modes", "thr"}
+    for k, gy in seen:
+        assert np.allclose(gy, want, rtol=0, atol=1e-12), k
 
 
 def test_yaw_code_is_a_cornering_point():
@@ -202,6 +220,10 @@ def test_refused_inputs_are_not_served():
     assert all(m in (-1, 0, None) for m in b["trace"]["mode_ideal"])
     b2 = run(refused={"brake": "x", "throttle": "y"})
     assert b2["status"] == "insufficient_data" and b2["trace"]["mode_ideal"] is None
+    # steering refused: no steering served, so no residual block either
+    b4 = run(refused={"steer": "map does not reproduce your lap: steering RMS 9.0"})
+    assert b4["trace"]["steer_ideal"] is None and b4["steer_residual"] is None
+    assert b4["reproduce"]["steer_residual"] is None
     # not checked against your lap: served, and the note says so
     b3 = run()
     assert b3["status"] == "ok" and b3["reproduce"]["checked"] is False and OL.OPT_UNCHECKED_NOTE.strip() in b3["note"]
@@ -237,3 +259,9 @@ def test_failure_is_its_own_insufficient_data():
     b = run(ln_opt=bad, refused={})
     assert b["status"] == "insufficient_data" and b["reason"].startswith("inputs on the optimal line failed")
     assert b["note"] == OL.OPT_INPUTS_NOTE
+
+
+def test_note_says_the_throttle_is_step_shaped():
+    b = run(refused={})
+    assert "step-shaped" in b["note"] and "not an instruction to stab the throttle" in b["note"]
+
