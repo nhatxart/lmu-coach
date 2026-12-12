@@ -8,7 +8,7 @@
 #   .\OPTIMAL_LINE.ps1 --file <recording.duckdb>  one recording's optimal line (~15 min; Le Mans ~37 min)
 #   .\OPTIMAL_LINE.ps1 --all --report             every recording (a day or more; restartable), then the report
 #   .\OPTIMAL_LINE.ps1 --report                   best lap vs the optimal line per cached file, gate V-T5
-#   .\OPTIMAL_LINE.ps1 --stage2-check --file <recording.duckdb> [--laps 1,2]
+#   .\OPTIMAL_LINE.ps1 --stage2-check --file <recording.duckdb> [--laps 1,2] [--track-only] [--n-sigma 0.01]
 #                                                 stage 2: identification, envelopes, V-D1 per qualifying lap
 #   .\OPTIMAL_LINE.ps1 --stage2-corners --file <recording.duckdb> [--windows T5:650:1150,...]
 #                                                 stage 2: free optimum per corner vs stage 1 and the laps

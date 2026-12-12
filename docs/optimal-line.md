@@ -388,9 +388,9 @@ were the builder's, open to overturn.
 | — (rejected) | Threading the adjoint | Slower (0.227 vs 0.112 s, small arrays and the GIL) |
 | — (rejected) | Weak-Wolfe L-BFGS for stalled sectors | No better per solve (0.1785 vs 0.1779 s); new knots on the stalled line do restart progress |
 | U1-U5 (user, stage 2) | Build the identification + V-D1 first, then stop and report; class priors for GT3 mass/Izz/CG height; slip-angle and body-slip envelopes; stage-1 fallback, never mixed; steering RMS reported before any limit | See [Stage 2](#stage-2-dynamic-car-model) |
-| Ruling (stage 2) | V-D1 holds the CG on a soft measured line (sigma 5 cm, ±20 cm band) and smooths model traces like the recorded channels; the gate itself is not loosened | With the CG pinned, windows did not converge even without limits and the yaw rate wandered (0.08-0.15 rad/s RMS); used deviation 2-17 mm RMS; smoothing changes the scores by ≤ 0.003 rad/s, 0.01 g |
+| Ruling (stage 2) | V-D1 holds the CG on a soft measured line (sigma 5 cm, ±20 cm band) and smooths model traces like the recorded channels; the gate itself is not loosened | With the CG pinned, windows did not converge even without limits and the yaw rate wandered (0.08-0.15 rad/s RMS); used deviation 2-17 mm RMS; smoothing changes the scores by ≤ 0.003 rad/s, 0.01 g. The band moves the path's yaw rate by 0.004-0.013 rad/s RMS (review round 1) and a 1 cm band does not lower the yaw error |
 | Ruling (stage 2) | A slide episode (\|alpha\| or \|beta\| > 10°) that touches a contact window is dropped whole from the slip envelopes | Road Atlanta 10/27 L7: a hit then a 3.5 s spin read 24° of rear slip in the 85-115 km/h bins |
-| Ruling (stage 2) | **Stage 2 not integrated**: the app keeps stage 1; stage 2 stays an offline research tool (`--stage2-check`, `--stage2-corners`) | V-D1 fails on every lap of three files (yaw 0.031-0.059 rad/s vs 0.03; Fuji front slip binds 4.5-10.5 %), and on Road Atlanta it increases the gain (T5 1.371 vs 1.050 s) with radii no tighter. Cost if wrong: a better model shelved until the yaw consistency check and the front tyre fit are done |
+| Ruling (stage 2) | **Stage 2 not integrated**: the app keeps stage 1; stage 2 stays an offline research tool (`--stage2-check`, `--stage2-corners`) | V-D1 fails on every lap of three files (yaw 0.031-0.059 rad/s vs 0.03; Fuji front slip binds 4.5-10.5 %), and on Road Atlanta it increases the gain (T5 1.371 vs 1.050 s) with radii no tighter. V-D3 also fails per corner (corner 1 alone +0.79 %; lap and pair within 0.5 %). The recordings are self-consistent in yaw (0.005-0.023 rad/s), so the yaw failure is the model's. Cost if wrong: a better model shelved until its body-slip dynamics and the front tyre fit are done |
 
 ---
 
@@ -827,10 +827,11 @@ the measured edge + kerb allowance.
   optimal. Stage 2 was the attempt on the model side and did not close it: the dynamic car takes
   radii no tighter than stage 1 and a larger gain (T5 1.371 vs 1.050 s), so the next suspects are
   the corridor envelope or laps that are not optimal (see [Stage 2](#stage-2-dynamic-car-model)).
-- **Stage 2 is not integrated** (fails V-D1). Open work before revisiting: a yaw data-consistency
-  check per file (recorded r vs v·kappa + d(beta)/dt), then a per-file front tyre curve (the BMW's
-  front peak at Fuji is only a lower bound), then rerun V-D1 and the Road Atlanta corners. Many
-  stage-2 windows (most on COTA's esses) stop at the 3000-iteration cap and are not certified.
+- **Stage 2 is not integrated** (fails V-D1; an offline research tool). The yaw data-consistency
+  check is done: the recordings are self-consistent, so the yaw failure is the model's body-slip
+  dynamics. Open: that, a per-file front tyre curve (the BMW's front peak at Fuji is only a lower
+  bound), then rerun V-D1 and the Road Atlanta corners. Many stage-2 windows (most on COTA's esses)
+  stop at the 3000-iteration cap and are not certified; V-D3 fails per corner on corner 1 (+0.79 %).
 - **Bank-corrected car fit** (R1 follow-up): refit the car on specific force (kinematic + the
   topography bank at the driven lat). On banked rows the fitted grip is up to about 2-3 % high now,
   which favours banked corners slightly. Not done because it changes every ideal-lap result.
@@ -894,8 +895,9 @@ priors (1330 kg, 0.42 m, Izz = 0.67 m a b).
 | COTA, Porsche 992, 11/9 | 1.369 | 1.084 | 2.452 | 0.329 | 0.996 / 0.998 | 1322 |
 | Fuji, BMW M4, 10/14 | 1.486 | 1.419 | 2.905 | 0.338 | 0.999 / 1.000 | 1879 |
 
-Yaw Rate and Steering Pos are both negative in a left turn on these files (measured against G Force
-Lat). Tyre v3 peak slip: Porsche 4.0 / 3.91° (front / rear, both observed); BMW 5.34° front
+Yaw Rate and Steering Pos are both negative in a left turn on these files, measured on their own
+against G Force Lat (`measure_signs`, no geometry fit: the sign agrees on 98.9 / 99.5 / 99.3 % of
+turning rows for yaw and 96.2 / 98.6 / 97.6 % for steering, Road Atlanta / Fuji / COTA). Tyre v3 peak slip: Porsche 4.0 / 3.91° (front / rear, both observed); BMW 5.34° front
 (`rising_at_edge`, only a lower bound) / 2.28° rear. Mass / Izz / h identification is tested on
 synthetic force laps only.
 
@@ -908,8 +910,12 @@ alpha_f 5.6-6.6°, alpha_r 3.0-5.8°, beta 2.6-4.4° below 215 km/h; 0.5-1.6° a
 drag); one signed longitudinal force plus a brake split (separate drive and brake forces stayed on
 together); a second-difference penalty on r, v_y, delta and F_x against the trapezoid's odd-even
 mode; corner drag is not applied, because the bicycle's Fy sin(alpha) is that loss. V-D3 on the
-synthetic rectangle (Izz × 0.25, DMAX 10, envelopes off): lap +0.055 % vs stage 1, corners 0+1
-+0.23 %, apex heading 49.3 vs 46.9°: pass. With the real inertia the lap is slower (+4.8 ms). On
+synthetic rectangle (Izz smaller, × 0.25 of the prior ratio, not → 0; DMAX 10; envelopes off): **lap
+and pair within 0.5 %, corner 1 alone +0.79 % (FAIL per corner)**. Per corner window (150 m before
+to 250 m after): corner 0 +0.48 %, corner 1 +0.79 %, corner 2 +0.30 %, corner 3 +0.42 %; lap
++0.055 %; corners 0+1 as one window +0.23 % (a separate, weaker check: corners 0 and 1 are 150 m
+apart and their windows overlap). Apex heading 49.3 vs 46.9° (within 3°). The test asserts each
+corner, with corner 1 as a strict xfail. With the real inertia the lap is slower (+4.8 ms). On
 stage 1's own line stage 2 is 0.82 % slower (the cornering drag a point mass does not have).
 
 **V-D1 (gate unchanged).** 600 m windows every 500 m (central 500 m scored, entry at the recorded
@@ -917,13 +923,37 @@ speed): track the recorded speed, then solve free speed on the same line. Two me
 changes: the CG follows a soft measured line (sigma 5 cm, ±20 cm band; with the CG pinned, the
 body slip followed the line's centimetre-scale curvature and windows did not converge; used
 deviation 2-3 mm RMS on Road Atlanta, 8-17 mm on Fuji), and model traces are smoothed in time like
-the recorded channels before scoring (raw numbers differ by ≤ 0.003 rad/s, 0.01 g).
+the recorded channels before scoring (raw numbers differ by ≤ 0.003 rad/s, 0.01 g). The free speed
+on the lap's line is **stitched per window**: each window enters at the recorded speed and only its
+central 500 m is kept, so the lap time is a sum of window times, not one continuous solve. A window
+counts as solved on CasADi's success flag, which also accepts IPOPT's Solved_To_Acceptable_Level;
+the review rerun of the tracking solves (12/12) found 0 acceptable-level tracking windows on all three
+files; the free solves were not rerun, so their acceptable-level count is not known.
 
-| File (laps) | Yaw RMS rad/s (limit 0.03) | Path floor v·kappa | Lat RMS g (limit 0.10) | Limits binding (gate 2 %) | Free speed on the lap's line | Steering RMS rad | Uncertified windows |
+| File (laps) | Yaw RMS rad/s (limit 0.03) | Path floor v·kappa | Lat RMS g (limit 0.10) | Limits binding (gate 2 %) | Free speed on the lap's line | Steering RMS rad | Not certified (window at the 3000-iteration cap or failed) |
 |---|---|---|---|---|---|---|---|
-| Road Atlanta 10/26 (10) | 0.036-0.042, **FAIL all** | 0.031-0.046 | 0.036-0.042, ok | ≤ 1.7 %, ok | 1.55-3.20 s under the lap, ok | 0.016-0.022 | 2 laps: a tracking window at the 3000-iteration cap |
-| Fuji 10/14 (15) | 0.034-0.050, **FAIL all** | 0.024-0.040 | 0.06-0.08, ok | alpha_f 4.5-10.5 % on every lap, **FAIL**; others ≤ 1.5 % (R11 3.3 % on L8) | 6 of 15 laps 0.05-0.50 s slower than recorded (**FAIL**), rest 0.07-2.58 s faster | 0.019-0.025 | 6 laps: windows at the cap |
-| COTA 11/9 (20) | 0.031-0.059, **FAIL all** | 0.035-0.048 | 0.038-0.048 ok on 19/20; L6 0.166 **FAIL** (window unsolved) | ≤ 1.7 %, ok | 0.78-5.52 s under the lap on all 20, but only L1 and L14 have every window solved | 0.021-0.030 | 18 laps: 1-3 free windows at the cap (mostly the esses), one Restoration_Failed, one Infeasible; tracking windows unsolved on 8 laps |
+| Road Atlanta 10/26 (10) | 0.036-0.042, **FAIL all** | 0.031-0.046 | 0.036-0.042, ok | ≤ 1.7 %, ok | 1.55-3.20 s under the lap on the 9 laps whose free windows all solved (L5 not counted) | 0.016-0.022 | **L4 and L5 not certified**: tracking window at the cap (L4 @1950 m, L5 @3450 m); L5 also a free window at the cap |
+| Fuji 10/14 (15) | 0.034-0.050, **FAIL all** | 0.024-0.040 | 0.06-0.08, ok | alpha_f 4.5-10.5 % on every lap, **FAIL**; others ≤ 1.5 % (R11 3.3 % on L8) | 6 of 15 laps 0.05-0.50 s slower than recorded (**FAIL**); 8 laps 0.07-2.58 s faster; L17 (−0.38 s) has a free window at the cap and is **not counted as faster** | 0.019-0.025 | Tracking window at the cap on L3, L5, L10, L11, L15 (two), L17; L17 also a free window at the cap |
+| COTA 11/9 (20) | 0.031-0.059, **FAIL all** | 0.035-0.048 | 0.038-0.048 ok on 19/20; L6 0.166 **FAIL** (window unsolved) | ≤ 1.7 %, ok | 0.78-5.52 s under the lap, but only L1 and L14 have every window solved: the other 18 are not certified | 0.021-0.030 | 18 laps: 1-3 free windows at the cap (mostly the esses), one Restoration_Failed, one Infeasible; tracking windows unsolved on 8 laps |
+
+**Yaw diagnostics (review round 1, 12/12, tracking solves rerun with `--track-only`).** Per lap,
+RMS rad/s over the scored rows: the soft band's effect on the path's yaw rate v·(kappa(model's
+n) − kappa(measured line)); the path floor v·kappa − Yaw Rate on the measured line and on the
+**model's own** n; and the recording's own consistency, Yaw Rate against v·kappa(measured line) −
+d(beta)/dt (beta from Local Vel, + left; the body heading is the course minus beta), on the
+corridor nodes and at 100 Hz from the world positions (no corridor).
+
+| File | Model yaw | Band effect (raw / 0.2 s smoothed) | Floor on measured line | Floor on model's n | Recording: r vs v·kappa − beta' (nodes / 100 Hz) | v·kappa alone (no beta') |
+|---|---|---|---|---|---|---|
+| Road Atlanta (10) | 0.036-0.042 | 0.0055-0.0081 / 0.0037-0.0058 | 0.031-0.046 | 0.032-0.046 | 0.011-0.014 / 0.008-0.010 | 0.034-0.048 |
+| Fuji (15) | 0.034-0.050 | 0.0067-0.0133 / 0.0056-0.0113 | 0.024-0.040 | 0.027-0.042 | 0.009-0.013 / 0.005-0.008 | 0.023-0.040 |
+| COTA (20) | 0.031-0.059 | 0.0055-0.0184 / 0.0036-0.0142 (≤ 0.0088 / 0.0066 without L6, L10, both unsolved) | 0.034-0.048 | 0.035-0.050 | 0.016-0.023 / 0.007-0.010 | 0.035-0.049 |
+
+With + d(beta)/dt instead the recording misses by 0.04-0.11 rad/s, so the sign is measured, not
+assumed. Tighter band (sigma 1 cm, ±4 cm): Fuji L9 0.0371 → 0.0363 (band effect 0.0071 → 0.0024),
+Road Atlanta L1 0.0356 → 0.0376 (0.0061 → 0.0023); Fuji L2 and Road Atlanta L11 then stop at the cap
+(3 and 2 windows). The model's own kinematics close to 0.004-0.009 rad/s on most laps (r against
+v·kappa − beta'; COTA L1 0.019, L19-L20 0.010-0.013, the unsolved COTA L6 / L10 0.032-0.038).
 
 **Road Atlanta corner optimum (the user's question, U1).** Stage-2 windows start at the stage-1
 optimum's speed, reward 200 m at the exit speed, use the R10 corridor, the file's identified car
@@ -941,12 +971,19 @@ and T6-7 and is equal at T10. The slip envelopes bind in the free optimum (T5 al
 11 %) and it still takes the wide line. This confirms the spike on the real file's car.
 
 **Reading.**
-- The yaw failure is a model / data limit, not a convergence one. The recorded data are
-  self-consistent (Yaw Rate = G Lat g / v − beta' to 0.002 rad/s RMS on Road Atlanta L11), but the
-  line's own v·kappa already misses the recorded yaw by 0.024-0.048 rad/s: the body-slip rate
-  beta'. A model passes 0.03 only if its body-slip transients match LMU's. The single-track model
-  lands on that floor and does not move with Izz ±50 % (0.0396-0.0399 on L11) or MF peak slip × 0.7
-  / × 1.4 (0.0437 / 0.0412). Body-slip RMS model vs recorded: 0.5-0.8°.
+- **The yaw failure is a model limit, not a data limit and not the soft band** (revised in review
+  round 1; it was called a "model / data limit" before the diagnostics above). The recording is
+  self-consistent: Yaw Rate = v·kappa(measured line) − beta' to 0.005-0.010 rad/s at 100 Hz and
+  0.009-0.023 on the corridor nodes, well inside 0.03, so the gate is not blocked by the data. The
+  line's v·kappa alone misses the recorded yaw by 0.023-0.049 rad/s: that gap is the body-slip rate
+  beta', and the model's yaw sits on that floor (it does not reproduce LMU's beta'). The soft band
+  moves the path's yaw rate by only 0.004-0.013 rad/s (smoothed 0.004-0.011, COTA's two unsolved laps
+  up to 0.014), the floor on the model's own path is within 0.000-0.004 of the floor on the measured
+  line, and a 1 cm band does not lower the yaw error. Izz ±50 % (0.0396-0.0399 on Road Atlanta L11)
+  and MF peak slip × 0.7 / × 1.4 (0.0437 / 0.0412) do not move it either. Body-slip RMS model vs
+  recorded: 0.5-0.8°. What is left is the model's body-slip dynamics (tyre transient / relaxation,
+  load transfer, the identified geometry or the MF shape); a model that tracked LMU's beta' would
+  meet 0.03 on these recordings.
 - Lateral g and grip pass on Road Atlanta and Fuji; free speed on the driven lines is 1.6-3.2 s
   under the recorded lap on Road Atlanta, so the grip is not too low.
 - Fuji's front slip binding comes from the BMW front tyre peak (5.34°) being only a lower bound
@@ -958,8 +995,8 @@ Atlanta lap, 130 s per Fuji lap.
 
 ### Decision: stage 2 is not integrated
 
-Stage 2 fails its own validation gate (V-D1 yaw on every lap of every file, Fuji's front slip
-binding and slower-than-recorded laps) and, where it was meant to help, it increases Road Atlanta's
+Stage 2 fails its own validation gates (V-D1 yaw on every lap of every file, Fuji's front slip
+binding and slower-than-recorded laps; V-D3 per corner on corner 1) and, where it was meant to help, it increases Road Atlanta's
 gain instead of cutting it. So the app keeps stage 1: the endpoint serves the stage-1 line and Road
 Atlanta stays flagged (V-T5 fail, confidence low). Stage 2 stays an offline research tool,
 `OPTIMAL_LINE.ps1 --stage2-check` / `--stage2-corners` (needs casadi, which the wrapper adds;
@@ -967,8 +1004,9 @@ nothing is cached). Cost if this is wrong: a better model is shelved until the o
 done.
 
 Open work before revisiting:
-1. A yaw data-consistency check per file: recorded r against v·kappa + d(beta)/dt, to show how much
-   of the yaw gate any path-following model can meet on these recordings.
+1. Done (review round 1): the yaw data-consistency check. The recordings are consistent to
+   0.005-0.023 rad/s, so the yaw gate is reachable; the open item is the model's body-slip
+   dynamics (see Reading).
 2. A per-file front tyre curve (fit the MF front curve, or its C, from the data), starting with the
    BMW at Fuji, whose front peak is only a lower bound.
 3. Then rerun V-D1 and the Road Atlanta corners and decide on integration (S2-c).

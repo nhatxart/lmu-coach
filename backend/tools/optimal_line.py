@@ -6,7 +6,7 @@ Optimal line tool (design docs/superpowers/specs/2026-12-04-optimal-line-design.
     python -I backend/tools/optimal_line.py --file <recording>         # one file's optimal line -> cache
     python -I backend/tools/optimal_line.py --all [--track cota]       # every file with a fit and a corridor
     python -I backend/tools/optimal_line.py --report [--file <rec>]    # best lap vs the line, gate V-T5
-    python -I backend/tools/optimal_line.py --stage2-check --file <rec> [--laps 1,2]   # stage 2: V-D1 (casadi)
+    python -I backend/tools/optimal_line.py --stage2-check --file <rec> [--laps 1,2] [--track-only] [--n-sigma 0.01]   # stage 2: V-D1 (casadi)
     python -I backend/tools/optimal_line.py --stage2-corners --file <rec> [--windows n:s0:s1,...]  # stage 2 corners
 
 --stage2-check / --stage2-corners (stage-2 spec 2026-12-11, U1): identification
