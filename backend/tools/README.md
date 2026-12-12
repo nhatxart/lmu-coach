@@ -10,13 +10,14 @@ The first run downloads the packages, and later runs use uv's cache.
 | `VALIDATE_TIRE_MODEL.ps1` | nothing | Checks how accurate one car's tyre model is and prints a scorecard row |
 | `LIST_LAPS.ps1` | nothing | Shows each file's laps as the backend sees them |
 | `DETECT_TRACK_CORNERS.ps1` | corner maps (only with `--save`) | Finds each track's corners from curvature and compares them with the official turn count |
-| `BUILD_TRACK_REFERENCE.ps1` | `data/track_reference/*.json`, `*.topography.json` | Builds each track's reference (corners, complexes, names) from OpenStreetMap + LMU names + your laps; `--fetch` downloads OSM once for a new track. Also builds the track's topography (height, banking, kerb/grass/gravel paint for the 3D chase view) from the recordings; `--topography-only` does just that, `--no-topography` skips it. Height needs recordings made with the recorder from 10/25/2026 on (pose channels); older ones give paint only. Kept laps in `--reference` (default `data/reference_laps`; `--reference=` turns it off) feed the topography too, once: a kept lap whose original is still in `--sessions` is skipped. Other files in that folder and the corner build are not affected |
+| `BUILD_TRACK_REFERENCE.ps1` | `data/track_reference/*.json`, `*.topography.json` | Builds each track's reference (corners, complexes, names) from OpenStreetMap + LMU names + your laps; `--fetch` downloads OSM once for a new track. Also builds the track's topography (height, banking, kerb/grass/gravel paint for the 3D chase view) from the recordings; `--topography-only` does just that, `--no-topography` skips it. Height needs recordings made with the recorder from 10/25/2026 on (pose channels); older ones give paint only. Kept laps in `--reference` (default `data/reference_laps`; `--reference=` turns it off) feed the topography too, once: a kept lap whose original is still in `--sessions` is skipped. Other files in that folder and the corner build are not affected. Also builds the optimal line's track corridor (`*.corridor.json`; `--corridor-only` does just that, `--no-corridor` skips it) and lists survey laps (`--survey FILE[:n,n]`, see OPTIMAL_LINE.ps1 below) |
 | `CHECK_TIRE_FORCES.ps1` | nothing | Checks whether a recording has usable tyre-force channels |
 | `COMPARE_LOAD_SOURCES.ps1` | nothing | Pilot: does Susp Force give the same grip numbers as the game's Tire Load? (needs a car that has both) |
 | `MF_EXPERIMENT.ps1` | nothing | Tyre model v3 experiment: which state factors (load, temp, pressure, wear, camber) improve held-out prediction of the game's true mu? |
 | `CLASS_COLLAPSE.ps1` | nothing | Tyre model v3 experiment: how much should a car lean on the pooled curve of the other cars of its class (works for LMGT3, which has no tyre forces)? |
 | `IDEAL_LAP_REPORT.ps1` | nothing (JSON only with `--json`) | Validation of the ideal lap (V1-V15 per pair); with `--inputs` also the ideal inputs rows I1-I8 of the file |
 | `IDEAL_INPUTS_RUN_ALL.ps1` | `%TEMP%\ideal_inputs_report.txt`, JSON per file | Runs `--inputs` on every file of the ideal-inputs validation list and saves the output |
+| `OPTIMAL_LINE.ps1` | optimal-line caches in `data/grip_profiles/optimal_line/` (`--file` / `--all`) | The minimum-time line per recording and its comparison with your laps (`--file`, `--all` overnight, `--report` with the public-lap-time gate V-T5), the geometry gates (`--validate`) and the stage-2 checks. Corridor first: `BUILD_TRACK_REFERENCE.ps1 --corridor-only`; survey laps with `--survey FILE[:n,n]` |
 | `EXPORT_CAR_MODELS.ps1` | `docs/car_models/*.stl` | Writes the chase view's GT3, Hypercar, LMP2 and LMP3 models as STL files (1:1 and 1:43, millimetres) to check in a 3D-printer slicer. Needs Node.js, not uv |
 
 None of these tools ever modify `data/sessions/*.duckdb` or the kept laps in `data/reference_laps`. They open them read-only.
@@ -188,6 +189,51 @@ cd backend\tools
 - A file with fewer than 3 qualifying laps is reported as excluded. A whole run takes about 5 minutes.
 
 `IDEAL_INPUTS_RUN_ALL.ps1` reads `data\sessions` and `data\track_reference` of the main checkout. It finds that checkout with git at run time (the folder that holds the shared `.git`), so a run from a git worktree reads the real recordings. Pass `-SessionsDir` / `-TrackReferenceDir` to read other folders, or when the script is not in a git checkout. It writes the text report to `-Out` and one JSON per file to `-JsonDir`, both under `%TEMP%`. Every line the tool prints is kept in the report, warnings included. A file with fewer than 2 test (odd) laps has no pair for I5, so I5 is excluded there, not gated.
+
+---
+
+## OPTIMAL_LINE.ps1 - the optimal line per recording
+
+The minimum-time line for a recording's car on the track's corridor, its comparison with your laps, and the geometry gates. Method, decisions and results: [`docs/optimal-line.md`](../../docs/optimal-line.md). The app's `/optimal-line` endpoint only reads what this tool writes. First build the track's topography and corridor (`BUILD_TRACK_REFERENCE.ps1 --topography-only`, then `--corridor-only`).
+
+```powershell
+cd backend\tools
+.\OPTIMAL_LINE.ps1 --validate                    # V-C1 / V-G geometry gates, every track with recordings (~40 s)
+.\OPTIMAL_LINE.ps1 --validate --track fuji       # one track (catalog slug)
+.\OPTIMAL_LINE.ps1 --file "<recording>.duckdb"   # one recording's optimal line -> cache (~15 min; Le Mans ~37 min)
+.\OPTIMAL_LINE.ps1 --file "<recording>.duckdb" --report --inputs   # run, then the report with corner inputs
+.\OPTIMAL_LINE.ps1 --all --report                # every recording with a car fit and a corridor: overnight
+.\OPTIMAL_LINE.ps1 --report                      # best lap vs the optimal line per cached file, gate V-T5
+```
+
+- `--file <recording>`: a name in `--sessions` (default `data\sessions`) or a path. One optimal line per file, with the file's own car fit. It writes `<profiles>\optimal_line\<stem>_<fit>_v<N>.json`. A fresh cache is skipped unless `--force`. When the app says `not_computed`, it shows this exact command.
+- `--all`: every recording with a car fit and a corridor (`--track <slug>` limits it). Each file takes up to its budget plus a short extra pass: about 15 minutes per file up to 5.5 km and about 37 minutes on Le Mans, so about 60 recordings take a day or more. Run it overnight. Fresh caches are skipped, so it can be stopped and restarted.
+- `--report`: per cached file, the best qualifying lap's model time T_d, the optimal T_opt, the line gain and its range over the converged starts, T_est = lap time - gain, the public reference (car best, else class), % and band, the R11 / R12 envelopes and binding shares, the driven-line edits, and the share of the line on unknown or unstable edges. V-T5 fails when any T_est is below the reference x 0.995. It needs `data\track_reference\public_laptimes.json` (`IMPORT_PUBLIC_LAPTIMES.ps1`); without it the results are marked not grounded.
+- `--inputs` (with `--report`): the brake point, throttle on and full throttle per corner on the optimal line next to yours (places in corridor s).
+- `--budget <s>`: seconds per file. The default is `max(900, 162 per km of layout)` (spec R9). A run the budget stops returns its best line with `converged: false` and no range.
+- `--workers <n>`: worker processes. The default is all cores but two, at most 14.
+- `--profiles-dir <dir>`: where the ideal-lap fits and the optimal-line caches go. The default is the repo's `data\grip_profiles`, the folder Docker mounts as `GRIP_PROFILES_PATH`.
+- `--track <slug>`, `--sessions <dir>`, `--reference <dir>` (kept laps; `--reference=` off), `--force`.
+- Stage 2 (in progress, needs casadi, which the wrapper adds; nothing is cached): `--stage2-check --file <rec> [--laps 1,2]` runs the car identification, the slip / body-slip / R11 / R12 envelopes and V-D1 per qualifying lap. `--stage2-corners --file <rec> [--windows T5:650:1150,...]` gives the stage-2 free optimum per corner window against the stage-1 cache and the laps.
+
+Recordings are opened read-only. casadi is a host-tool dependency of stage 2 only. It is not in `backend\requirements.txt` and not in the Docker image.
+
+### Survey laps (track width and banking across it)
+
+Until a survey lap exists, the optimal line may use only the driven width + 0.5 m (spec R10). To survey a track:
+
+1. Record with the current recorder (heights need the pose channels, recorder from 10/25/2026 on).
+2. Drive one complete, slow, steady lap hugging the **left** edge: left wheels on the edge, on kerbs where a racing car would use them, never on grass, gravel or run-off. Then one lap hugging the **right** edge. No pit stop on these laps. Ideally record them in their own session; otherwise note the lap numbers.
+3. Register the laps and rebuild that track's reference, check the geometry, then recompute its optimal lines:
+
+```powershell
+cd backend\tools
+.\BUILD_TRACK_REFERENCE.ps1 --track road_atlanta --survey "<recording>.duckdb:3,4"   # no :n,n = every lap of the file
+.\OPTIMAL_LINE.ps1 --validate --track road_atlanta
+.\OPTIMAL_LINE.ps1 --all --track road_atlanta --report
+```
+
+`--survey` adds the entry to `data\track_reference\survey_laps.json` and then builds. You can also edit that file by hand and run `--topography-only`, then `--corridor-only`. Survey laps measure the edges, the reach and the banking across the width (`camber2`). They are never used as race laps: not in the car fits, the input maps, the driven extent or the grip envelopes. The survey list is part of the optimal-line cache identity, so the affected caches go stale by themselves.
 
 ---
 

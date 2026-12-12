@@ -65,6 +65,12 @@ Everything runs on your machine. There is no cloud service, no account, and your
 - A **per-corner table** shows the time available in each corner, where in the corner it is (entry, mid or exit), what limits the ideal there (front grip, rear grip, brakes, traction or power), the grip you used on each axle, and each tyre's share of the load.
 - The ideal lap is drawn as an extra ghost on the map, in the traces and in the chase view.
 
+### Optimal line
+- **"Which line is fastest for this car on this track, and where does mine differ?"** The app builds the track's usable corridor from your recordings, then searches for the minimum-time line for your car on the 3D track (height, grade, banking) under the ideal lap's car model.
+- Your lap and the optimal line are timed by the same model, so the line gain is like for like. It is shown as a range, flagged when it is within the method's uncertainty, and checked against public lap times; nothing is clamped silently.
+- A **per-corner table** gives turn-in, apex and exit positions ("1.2 m wider"), minimum speeds, brake and throttle points and the time each corner's line is worth. The corridor edges show on the map, and dashed edges mark where a survey lap is needed.
+- The line is computed offline by `backend/tools/OPTIMAL_LINE.ps1` (minutes per recording), and the app only reads the result. Write-up: [`docs/optimal-line.md`](docs/optimal-line.md).
+
 ### AI coach
 - **Analyze** builds a compact report of the lap: grip use per axle, ABS/TC events, lockups and wheel slip, understeer/oversteer signatures, tyre temperatures and pressures, and input features per corner (brake point, release, throttle pick-up, steering). It sends that report, not raw telemetry, to a **local LLM** through any OpenAI-compatible server (llama.cpp's `llama-server`, LM Studio or Ollama).
 - The coach follows a written **race-engineer method** (`backend/app/coach_skill/`):
@@ -261,6 +267,7 @@ cd recorder; uv run python -m unittest test_recorder
 
 - `docs/superpowers/specs/` and `docs/superpowers/plans/` hold the design notes and implementation plans of each feature.
 - `docs/HANDOFF.md` is the technical handover: decisions and their reasons, channel meanings, known quirks.
+- [`docs/optimal-line.md`](docs/optimal-line.md) is the optimal-line write-up: methodology, decisions, architecture, validation results and open work.
 - `DevNotes.md` is the dated development log.
 - `DESIGN.md` describes the UI's design tokens and accessibility rules.
 - UI changes stay inside `backend/app/static/index.html`. There is no framework and no build.
