@@ -159,7 +159,7 @@ def scored_mask(geo: dict, rec: dict, wrap_m: float) -> np.ndarray:
 
 WIN_M = 600.0                # V-D1 windows (brief: ~500-800 m with overlap)
 WIN_STEP_M = 500.0           # 100 m overlap: each window scores its central 500 m
-WIN_MAX_ITER = 1500
+WIN_MAX_ITER = 3000          # PREVIOUSLY 1500: RA L4 / L5 had one window each stop at the cap
 # WHY a soft line (n within +-4 sigma of the measured line, penalised by
 # ((n - line) / sigma)^2) and not the measured line exactly: with the CG held
 # on the measured path, the body slip is left to the path-following zero
