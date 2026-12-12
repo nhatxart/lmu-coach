@@ -214,7 +214,7 @@ cd backend\tools
 - `--workers <n>`: worker processes. The default is all cores but two, at most 14.
 - `--profiles-dir <dir>`: where the ideal-lap fits and the optimal-line caches go. The default is the repo's `data\grip_profiles`, the folder Docker mounts as `GRIP_PROFILES_PATH`.
 - `--track <slug>`, `--sessions <dir>`, `--reference <dir>` (kept laps; `--reference=` off), `--force`.
-- Stage 2 (in progress, needs casadi, which the wrapper adds; nothing is cached): `--stage2-check --file <rec> [--laps 1,2]` runs the car identification, the slip / body-slip / R11 / R12 envelopes and V-D1 per qualifying lap. `--stage2-corners --file <rec> [--windows T5:650:1150,...]` gives the stage-2 free optimum per corner window against the stage-1 cache and the laps.
+- Stage 2 (offline research tool, not integrated: it fails V-D1, see `docs/optimal-line.md`; needs casadi, which the wrapper adds; nothing is cached): `--stage2-check --file <rec> [--laps 1,2]` runs the car identification, the slip / body-slip / R11 / R12 envelopes and V-D1 per qualifying lap. `--stage2-corners --file <rec> [--windows T5:650:1150,...]` gives the stage-2 free optimum per corner window against the stage-1 cache and the laps.
 
 Recordings are opened read-only. casadi is a host-tool dependency of stage 2 only. It is not in `backend\requirements.txt` and not in the Docker image.
 
