@@ -22,8 +22,9 @@ uv run --no-project --with pytest --with fastapi --with duckdb --with numpy `
 # first browser run: uv run --no-project --with playwright python -m playwright install chromium
 ```
 
-Latest full backend run recorded: **923 passed, 27 skipped, 0 failed** (DevNotes 12/12/2026,
-about 26 minutes; the optimal-line optimiser tests dominate). Recorder: 72 tests (11/26/2026).
+Latest full backend run recorded: **937 passed, 27 skipped** (DevNotes 12/12/2026, after the
+coach solved-laps work; the run before it, 923 passed / 27 skipped, took about 26 minutes, dominated
+by the optimal-line optimiser tests). Recorder: 72 tests (11/26/2026).
 Slow tests (e.g. the nine-seed perfect-driver test) run with `--runslow`.
 
 ### Synthetic fixtures (known ground truth)

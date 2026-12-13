@@ -74,6 +74,11 @@ throttle as where full power becomes possible, never as "stab the throttle"; use
 for **why** and solved laps for **where and how much**.
 
 A failure in either part never stops the coaching: `/analyze` logs it and coaches without them.
+Follow-up questions carry the same summary.
+
+Measured on Fuji WRT 10/14 L11 (DevNotes 12/12/2026): the summary adds about 3.2 k characters
+(~800 tokens) to the user prompt, the system prompt about 1.6 k (~390 tokens) and the few-shot
+example about 0.6 k (~150 tokens); gathering takes about 14 s on a warm cache.
 
 ## 4. How it is tested
 
@@ -94,3 +99,8 @@ A failure in either part never stops the coaching: `/analyze` logs it and coache
 - The prompt with the few-shot pair is about 10k tokens; a model with a tight context needs the
   few-shot off.
 - Corner features use lateral-G corner segmentation, not the track reference windows.
+- The solved laps name corners by the map's short labels (`T9/T10 A`), not the corner-analysis
+  labels; the lap distance (`at_m`) lets the model match them.
+- The optimal line's per-corner gains (2.0 s in total on Fuji) dwarf the ideal lap's (0.16 s). The
+  prompt says they answer different questions; whether the coach over-weights line advice is still
+  being watched.
