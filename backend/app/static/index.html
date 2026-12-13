@@ -3121,9 +3121,12 @@ async function analyze(){
   try{
     const llm=await ensureLlm(say);
     if(!llm.ok)throw new Error(llm.error);
-    say('Running analysis + LLM coaching… (reasoning models can take a few minutes)');
     const body={file:S.file,source:S.source,...llmOverrides()};if(S.lap!=null)body.lap_number=S.lap;
     body.include_solved=document.getElementById('coach-solved')?.checked!==false;
+    // one request: the ideal lap (when not cached yet) is computed before the LLM call
+    say(body.include_solved
+      ?'Running analysis, computing the ideal lap if it is not cached yet (first time, up to ~90 s), then LLM coaching… (reasoning models can take a few minutes)'
+      :'Running analysis + LLM coaching… (reasoning models can take a few minutes)');
     const r=await fetch('/analyze',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
     if(!r.ok)throw new Error(await errText(r));
     const d=await r.json();S.sessionId=d.session_id;

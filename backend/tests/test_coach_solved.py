@@ -131,6 +131,62 @@ def test_warnings_passed_through():
     assert s["optimal_line"]["confidence"] == "low" and "warning" in s["optimal_line"]
 
 
+def test_line_words_wrap_across_start_finish():
+    c = _opt_corner(1, 0.3, turn_in={"you": {"s": 995.0, "n": 2.0}, "opt": {"s": 5.0, "n": 2.0}},
+                    apex={"you": {"s": 50.0, "n": 4.0}, "opt": {"s": 50.0, "n": 4.0}})
+    o = cs.summarise_solved({"optimal": _optimal([c], corridor={"length_m": 1000.0})})
+    assert o["corners"][0]["optimal_line"]["line"] == "turn-in 10 m later"
+    assert cs._wrap(-990.0, 1000.0) == 10.0 and cs._wrap(990.0, 1000.0) == -10.0 and cs._wrap(7.0, None) == 7.0
+
+
+def test_far_turn_in_exit_moves_dropped_apex_uses_apex_shift():
+    # window 80 m -> moves over 40 m are another bend's point
+    c = _opt_corner(1, 0.3, exit={"you": {"s": 90.0, "n": -3.0}, "opt": {"s": 215.0, "n": 0.0}},
+                    turn_in={"you": {"s": 10.0, "n": 2.0}, "opt": {"s": 30.0, "n": 2.0}}, apex_shift_m=12.4)
+    line = cs.summarise_solved({"optimal": _optimal([c])})["corners"][0]["optimal_line"]["line"]
+    assert line == "turn-in 20 m later; apex 12 m later, 2.0 m wider"
+    assert "exit" not in line
+
+
+def test_unconverged_optimal_line_flags_no_range_and_keeps_the_note():
+    opt = _optimal([_opt_corner(1, 0.3, gain_range_s=None), _opt_corner(2, 0.2)],
+                   notes=["a", "b", "c", "the run did not converge: gains are upper bounds"])
+    opt["optimal"].update(converged=False, line_gain_range_s=None)
+    s = cs.summarise_solved({"optimal": opt})
+    assert s["optimal_line"]["converged"] is False and "line_gain_range_s" not in s["optimal_line"]
+    assert "converge" in s["optimal_line"]["notes"][0]
+    rows = s["corners"]
+    assert [r["n"] for r in rows] == [2, 1]                 # 0.3 halved ranks below a firm 0.2
+    assert rows[1]["optimal_line"]["flags"] == ["no_range"] and "range_s" not in rows[1]["optimal_line"]
+    # a small range-less gain is dropped like a small uncertain one
+    s = cs.summarise_solved({"optimal": _optimal([_opt_corner(1, 0.1, gain_range_s=None)])})
+    assert s["corners"] == []
+
+
+def test_rows_carry_the_coach_corner_label_and_lap_distance():
+    index = [[60, "Hairpin (1)"], [140, "Coca-Cola Corner (2)"], [175, "Esses (3, 4)"], [330, "Turn 4"]]
+    ideal = _ideal([_ideal_corner(1, 0.08)])                # window 100-180, middle 140
+    opt = _optimal([_opt_corner(3, 0.3, s0=330.0, s1=418.0,
+                                apex={"you": {"s": 363.0, "n": 4.0}, "opt": {"s": 363.0, "n": 4.0}})],
+                   lap_dist_scale=1.1)
+    s = cs.summarise_solved({"ideal": ideal, "optimal": opt}, corner_index=index)
+    by_n = {r["n"]: r for r in s["corners"]}
+    assert by_n[1]["corner"] == "Coca-Cola Corner (2)" and by_n[1]["map_label"] == "T1"
+    # optimal-only row: corridor s / lap_dist_scale -> lap distance 300-380, your apex at 330
+    assert by_n[3]["at_m"] == [300, 380] and by_n[3]["corner"] == "Turn 4"
+    # no index: the map's name stays, no map_label
+    s = cs.summarise_solved({"ideal": ideal})
+    assert s["corners"][0]["corner"] == "T1" and "map_label" not in s["corners"][0]
+
+
+def test_low_confidence_flag_on_each_part():
+    il = _ideal([_ideal_corner(1, 0.08)])
+    il["fit"]["confidence"] = "low"
+    s = cs.summarise_solved({"ideal": il, "optimal": _optimal([_opt_corner(1, 0.3)], confidence="low")})
+    row = s["corners"][0]
+    assert "low_confidence" in row["ideal"]["flags"] and "low_confidence" in row["optimal_line"]["flags"]
+
+
 def test_summary_is_compact():
     ideal = [_ideal_corner(n, 0.1) for n in range(1, 15)]
     opt = [_opt_corner(n, 0.2) for n in range(1, 15)]
@@ -145,15 +201,74 @@ def test_solved_laps_for_never_raises_and_time_bounds(tmp_path):
         raise RuntimeError("store exploded")
 
     def slow(*a):
-        time.sleep(2)
+        time.sleep(0.6)
         return {"status": "ok"}
 
     t = time.time()
     r = cs.solved_laps_for(tmp_path / "x.duckdb", "sessions", 3, ideal_fn=boom, optimal_fn=slow,
                            optimal_timeout_s=0.2)
-    assert time.time() - t < 1.5
+    assert time.time() - t < 0.5
     assert r["ideal"]["status"] == "error" and "store exploded" in r["ideal"]["reason"]
     assert r["optimal"]["status"] == "timeout"
+    time.sleep(0.6)                                 # let the shared worker drain for the next tests
+
+
+def test_ideal_first_then_optimal_with_its_own_timeout(tmp_path):
+    log_ = []
+
+    def ideal(*a):
+        log_.append("ideal start")
+        time.sleep(0.4)
+        log_.append("ideal end")
+        return {"status": "ok"}
+
+    def optimal(*a):
+        log_.append("optimal start")
+        return {"status": "ok"}
+
+    # the optimal timeout (0.3 s) is shorter than the ideal lap: it counts from the ideal lap's end
+    r = cs.solved_laps_for(tmp_path / "y.duckdb", "sessions", 1, ideal_fn=ideal, optimal_fn=optimal,
+                           optimal_timeout_s=0.3)
+    assert log_ == ["ideal start", "ideal end", "optimal start"]
+    assert r["ideal"]["status"] == "ok" and r["optimal"]["status"] == "ok"
+
+
+def test_ideal_timeout_does_not_wait_for_the_optimal_line(tmp_path):
+    def ideal(*a):
+        time.sleep(0.5)
+        return {"status": "ok"}
+
+    t = time.time()
+    r = cs.solved_laps_for(tmp_path / "z.duckdb", "sessions", 1, ideal_fn=ideal,
+                           optimal_fn=lambda *a: {"status": "ok"}, ideal_timeout_s=0.1)
+    assert time.time() - t < 0.4
+    assert r["ideal"]["status"] == "timeout" and "waiting for the ideal lap" in r["optimal"]["reason"]
+    time.sleep(0.6)
+
+
+def test_repeated_calls_join_the_build_in_flight(tmp_path):
+    import threading
+    calls = []
+
+    def ideal(*a):
+        calls.append(a)
+        time.sleep(0.4)
+        return {"status": "ok"}
+
+    def optimal(*a):
+        return {"status": "ok"}
+
+    res = []
+    th = [threading.Thread(target=lambda: res.append(cs.solved_laps_for(
+        tmp_path / "w.duckdb", "sessions", 2, ideal_fn=ideal, optimal_fn=optimal))) for _ in range(3)]
+    for t in th:
+        t.start()
+    for t in th:
+        t.join()
+    assert len(calls) == 1 and len(res) == 3 and all(r["ideal"]["status"] == "ok" for r in res)
+    # once done, a new call builds again (the caches below decide whether that is cheap)
+    cs.solved_laps_for(tmp_path / "w.duckdb", "sessions", 2, ideal_fn=ideal, optimal_fn=optimal)
+    assert len(calls) == 2
 
 
 def test_solved_laps_for_passes_file_name_and_lap(tmp_path):
@@ -231,7 +346,38 @@ def test_analyze_flag_off_skips_solved_laps(client, monkeypatch):
     assert calls == [] and "solved_laps" not in r.json()["grip_report"]
 
 
+def test_analyze_builds_the_ideal_lap_once_on_a_cold_cache(client, monkeypatch):
+    """The real route functions; build_ideal_lap is a slow fake with a cache, and the
+    optimal line builds the ideal lap itself as optimal_line_api does: run at the same
+    time, both would miss the cache and build it twice."""
+    from app import ideal_lap, optimal_line_api
+    builds, cache = [], {}
+
+    def fake_build(path, lap_number, store=None, points=None, source=None):
+        k = (str(path), lap_number)
+        if k not in cache:
+            builds.append(k)
+            time.sleep(0.3)
+            cache[k] = {"status": "insufficient_data", "reason": "fake"}
+        return cache[k]
+
+    def fake_optimal(path, lap_number, store, tm, source=None, ideal_points=None):
+        ideal_lap.build_ideal_lap(path, lap_number, store=store, points=ideal_points, source=source)
+        return {"status": "not_computed", "reason": None}
+
+    monkeypatch.setattr(ideal_lap, "build_ideal_lap", fake_build)
+    monkeypatch.setattr(optimal_line_api, "build_optimal_line", fake_optimal)
+    monkeypatch.setattr(main, "_ideal_store", lambda: None)
+    r = _post(client, lap=1)
+    assert r.status_code == 200, r.text
+    assert len(builds) == 1
+    sl = r.json()["grip_report"]["solved_laps"]
+    assert sl["ideal_lap"]["status"] == "insufficient_data" and sl["optimal_line"]["status"] == "not_computed"
+
+
 def test_system_prompt_explains_solved_laps():
     p = coach.SYSTEM_PROMPT
     assert "On solved_laps" in p and "step-shaped" in p and "never firm advice" in p
     assert "solved_laps gain for that corner" in p
+    assert "no_range" in p and "converged is false" in p
+    assert "When there is no solved_laps field at all" in p

@@ -7,40 +7,51 @@ line (cache only, like /optimal-line: the optimiser never runs here). Each part
 may be missing; that is recorded with a status and a reason, never raised, and
 each part is time-bounded.
 
+PREVIOUSLY the two parts ran at the same time, and on a cold cache the optimal
+line (optimal_line_api.build_optimal_line builds the ideal lap itself) built the
+ideal lap a second time alongside the first and then timed out; each Analyze also
+started its own threads, so repeated clicks stacked builds. Fix: one module-level
+worker runs the ideal lap, then the optimal line (on the now warm cache), and a
+(file, lap) already in flight is joined, not started again.
+
 `summarise_solved` turns the two responses into a small dict for the prompt:
 a local LLM has a limited context, so only the headline numbers, the corners
-with material gain (merged by corner number) and the caveats go in. Numbers are
-rounded; within-uncertainty and low-confidence items are marked, never dropped
-silently when they are big.
+with material gain (merged by corner number, named with the coach's own corner
+labels when a corner index is given) and the caveats go in. Numbers are rounded;
+within-uncertainty, range-less and low-confidence items are marked, never
+dropped silently when they are big.
 """
 from __future__ import annotations
 
 import concurrent.futures as cf
 import logging
+import threading
 from pathlib import Path
 from typing import Callable
 
 log = logging.getLogger(__name__)
 
 IDEAL_TIMEOUT_S = 90.0        # the ideal lap may be computed on a cold cache (~10 s typical)
-OPTIMAL_TIMEOUT_S = 30.0      # cache read + /trackmap (~5 s typical)
+OPTIMAL_TIMEOUT_S = 30.0      # cache read + /trackmap (~5 s typical), counted after the ideal lap
 MAX_CORNERS = 6
 MIN_GAIN_S = 0.03             # a corner part below this is not material
 NOTABLE_UNCERTAIN_S = 0.15    # a within-uncertainty optimal-line gain this big is still shown, marked
 LATERAL_MIN_M = 0.5           # line placement changes below this are "same"
 ALONG_MIN_M = 3.0
+ALONG_MAX_M = 40.0            # turn-in / exit moves beyond min(this, half the window) are not shown
 BRAKE_MIN_M = 3.0
 THROTTLE_MIN_S = 0.1
+LABEL_MARGIN_M = 15.0         # a corner_index point this far outside a row's window still names it
 
 CAVEATS = [
     "Ideal lap = YOUR line driven at the grip limit of a model of this car fitted from these recordings; "
     "where you were already at the limit it keeps your speed. Its gains are about braking, throttle and "
-    "minimum speed, not line.",
+    "minimum speed, not line. Its per-corner range runs from a lower bound to the estimate.",
     "Optimal line = a quasi-steady point-mass model inside the measured track corridor: an estimate. Its "
     "per-corner gains compare the model on your line with the model on the optimal line, so they are about "
     "line placement.",
-    "Items marked uncertain are within the model's uncertainty (the range includes no gain): possibilities "
-    "to try, not firm advice.",
+    "Items flagged uncertain (the range includes no gain), no_range (an unconverged optimal line: the gain "
+    "is an upper bound) or low_confidence are possibilities to try, not firm advice.",
     "The optimal line's throttle is step-shaped in the model (throttle on = full throttle): it shows where "
     "full power becomes possible, not an instruction to stab the throttle.",
 ]
@@ -58,31 +69,70 @@ def _default_optimal(source: str, file: str, lap_number: int | None) -> dict:
     return main.get_optimal_line(source, file, lap_number)   # cache only (optimal_line_api)
 
 
+# One worker for every Analyze: the ideal lap of a cold cache is CPU-heavy, and a
+# second build of the same lap at the same time is pure waste.
+_EXECUTOR = cf.ThreadPoolExecutor(max_workers=1, thread_name_prefix="solved")
+_INFLIGHT: dict = {}
+_LOCK = threading.Lock()
+
+
+def _call(fn, source, file, lap_number) -> dict:
+    res = fn(source, file, lap_number)
+    return res if isinstance(res, dict) else {"status": "error", "reason": "no response"}
+
+
+def _jobs(key, ideal_fn, optimal_fn, source, file, lap_number):
+    """The (ideal, optimal) futures for key: the ones in flight, or two new ones."""
+    with _LOCK:
+        pair = _INFLIGHT.get(key)
+        if pair is not None and not pair[1].done():
+            return pair, True
+        fi = _EXECUTOR.submit(_call, ideal_fn, source, file, lap_number)
+        fo = _EXECUTOR.submit(_call, optimal_fn, source, file, lap_number)   # after fi: one worker
+        pair = (fi, fo)
+        _INFLIGHT[key] = pair
+
+    def done(_f, key=key, pair=pair):
+        with _LOCK:
+            if _INFLIGHT.get(key) is pair:
+                del _INFLIGHT[key]
+    fo.add_done_callback(done)
+    return pair, False
+
+
+def _wait(fut, what, timeout, file, lap_number) -> dict:
+    try:
+        return fut.result(timeout=timeout)
+    except cf.TimeoutError:
+        log.warning("solved laps: %s for %s lap %s took over %.0f s, left out", what, file, lap_number, timeout)
+        return {"status": "timeout", "reason": f"not ready within {timeout:.0f} s (still computing)"}
+    except Exception as e:      # an HTTPException from the route, a data problem, a bug
+        log.warning("solved laps: %s failed for %s lap %s: %s: %s", what, file, lap_number, type(e).__name__, e)
+        return {"status": "error", "reason": f"{type(e).__name__}: {getattr(e, 'detail', e)}"}
+
+
 def solved_laps_for(path: Path, source: str, lap_number: int | None, *,
                     ideal_fn: Callable | None = None, optimal_fn: Callable | None = None,
                     ideal_timeout_s: float = IDEAL_TIMEOUT_S,
                     optimal_timeout_s: float = OPTIMAL_TIMEOUT_S) -> dict:
-    """{"ideal": response | {"status", "reason"}, "optimal": ...}; never raises."""
+    """{"ideal": response | {"status", "reason"}, "optimal": ...}; never raises.
+
+    The ideal lap first, then the optimal line; the optimal line's timeout starts
+    when the ideal lap is done. A timed-out part keeps computing on the worker
+    (its result lands in the caches), and the next Analyze of the same lap joins it."""
     file = Path(path).name
-    jobs = {"ideal": (ideal_fn or _default_ideal, ideal_timeout_s),
-            "optimal": (optimal_fn or _default_optimal, optimal_timeout_s)}
-    out: dict = {}
-    ex = cf.ThreadPoolExecutor(max_workers=2, thread_name_prefix="solved")
-    try:
-        futs = {k: ex.submit(fn, source, file, lap_number) for k, (fn, _) in jobs.items()}
-        for k, fut in futs.items():
-            try:
-                res = fut.result(timeout=jobs[k][1])
-                out[k] = res if isinstance(res, dict) else {"status": "error", "reason": "no response"}
-            except cf.TimeoutError:
-                log.warning("solved laps: %s for %s lap %s took over %.0f s, left out", k, file, lap_number, jobs[k][1])
-                out[k] = {"status": "timeout", "reason": f"not ready within {jobs[k][1]:.0f} s"}
-            except Exception as e:      # an HTTPException from the route, a data problem, a bug
-                log.warning("solved laps: %s failed for %s lap %s: %s: %s", k, file, lap_number, type(e).__name__, e)
-                out[k] = {"status": "error", "reason": f"{type(e).__name__}: {getattr(e, 'detail', e)}"}
-    finally:
-        ex.shutdown(wait=False, cancel_futures=True)   # a timed-out job finishes in the background
-    return out
+    ideal_fn, optimal_fn = ideal_fn or _default_ideal, optimal_fn or _default_optimal
+    key = (source, file, lap_number, ideal_fn, optimal_fn)
+    (fi, fo), joined = _jobs(key, ideal_fn, optimal_fn, source, file, lap_number)
+    if joined:
+        log.info("solved laps: joining the build in flight for %s lap %s", file, lap_number)
+    ideal = _wait(fi, "ideal lap", ideal_timeout_s, file, lap_number)
+    if ideal.get("status") == "timeout":
+        # the optimal line builds the same ideal lap: it cannot start before that one ends
+        optimal = {"status": "timeout", "reason": "waiting for the ideal lap, which is still computing"}
+    else:
+        optimal = _wait(fo, "optimal line", optimal_timeout_s, file, lap_number)
+    return {"ideal": ideal, "optimal": optimal}
 
 
 # ── summarising ────────────────────────────────────────────────────────────
@@ -103,11 +153,24 @@ def _rng(lo, hi, nd=2):
     return [min(lo, hi), max(lo, hi)]
 
 
+def _range_of(v):
+    if isinstance(v, (list, tuple)) and len(v) == 2:
+        return _rng(v[0], v[1])
+    return None
+
+
 def _num(v) -> float:
     try:
         return float(v)
     except (TypeError, ValueError):
         return 0.0
+
+
+def _wrap(d: float, L: float | None) -> float:
+    """A distance along the lap across start/finish: into [-L/2, L/2)."""
+    if not L or L <= 0:
+        return d
+    return (d + L / 2) % L - L / 2
 
 
 def _unavailable(part: dict | None, what: str) -> dict:
@@ -135,14 +198,28 @@ def _lateral(turn, you, opt):
     return f"{abs(wider):.1f} m {'wider' if wider > 0 else 'tighter'}"
 
 
-def _line_words(c: dict) -> str:
+def _line_words(c: dict, L: float | None = None) -> str:
+    """Turn-in, apex and exit of the optimal line against yours, in words.
+
+    The apex move along the lap is the compare table's apex_shift_m. Turn-in and
+    exit points can land on different bends of a long or multi-bend window (an
+    "exit 125 m later" that is really the next bend), so a move along the lap
+    longer than min(ALONG_MAX_M, half the window) is not shown for them."""
+    window = abs(_num(c.get("s1")) - _num(c.get("s0")))
+    max_along = min(ALONG_MAX_M, 0.5 * window) if window > 0 else ALONG_MAX_M
     parts = []
     for key, label in (("turn_in", "turn-in"), ("apex", "apex"), ("exit", "exit")):
         p = c.get(key) or {}
         you, opt = p.get("you") or {}, p.get("opt") or {}
         if not you or not opt:
             continue
-        bits = [b for b in (_along(_num(opt.get("s")) - _num(you.get("s"))), _lateral(c.get("turn"), you, opt)) if b]
+        if key == "apex" and c.get("apex_shift_m") is not None:
+            ds = _num(c.get("apex_shift_m"))
+        else:
+            ds = _wrap(_num(opt.get("s")) - _num(you.get("s")), L)
+            if key != "apex" and abs(ds) > max_along:
+                continue                              # another bend's point, not a move
+        bits = [b for b in (_along(ds), _lateral(c.get("turn"), you, opt)) if b]
         if bits:
             parts.append(f"{label} {', '.join(bits)}")
     return "; ".join(parts) or "about the same line"
@@ -196,11 +273,10 @@ def _ideal_headline(il: dict) -> dict:
 
 def _optimal_headline(ol: dict) -> dict:
     o = ol.get("optimal") or {}
-    rng = o.get("line_gain_range_s") or [None, None]
     h = {
         "status": "ok",
         "line_gain_s": _r(o.get("line_gain_s")),
-        "line_gain_range_s": _rng(rng[0], rng[1]) if len(rng) == 2 else None,
+        "line_gain_range_s": _range_of(o.get("line_gain_range_s")),
         "converged": o.get("converged"),
         "estimated_lap_s_on_optimal_line": _r(ol.get("t_est_s")),
         "confidence": ol.get("confidence"),
@@ -212,15 +288,38 @@ def _optimal_headline(ol: dict) -> dict:
         h["vs_public_best"] = {"pct_estimate": _r(pub.get("pct_estimate"), 1), "band": pub.get("band_estimate")}
     if ol.get("public_check") not in (None, "ok"):
         h["warning"] = f"public lap-time check: {ol.get('public_check')} (treat the estimate as doubtful)"
-    # t_est_ideal_s is not passed on, so its note is not either
-    notes = [n for n in (ol.get("notes") or []) if n and not str(n).startswith("t_est_ideal_s")]
+    # t_est_ideal_s is not passed on, so its note is not either; a note on
+    # convergence is the one that changes how the gains read: it goes first
+    notes = [str(n) for n in (ol.get("notes") or []) if n and not str(n).startswith("t_est_ideal_s")]
+    notes.sort(key=lambda n: "converg" not in n.lower())
     if notes:
         h["notes"] = notes[:3]
     return h
 
 
-def summarise_solved(solved: dict | None) -> dict:
-    """A compact, LLM-friendly summary of solved_laps_for's result."""
+def _corner_label(dist_m: float | None, s0: float | None, s1: float | None, corner_index) -> str | None:
+    """The coach's own corner label (grip_report corner_index, [[m, name], ...]) for a row:
+    the index point nearest dist_m among those inside the row's window (+- LABEL_MARGIN_M)."""
+    if not corner_index or dist_m is None:
+        return None
+    lo = min(_num(s0), _num(s1)) - LABEL_MARGIN_M if s0 is not None and s1 is not None else dist_m - 50
+    hi = max(_num(s0), _num(s1)) + LABEL_MARGIN_M if s0 is not None and s1 is not None else dist_m + 50
+    pts = []
+    for p in corner_index:
+        try:
+            m, name = float(p[0]), str(p[1])
+        except (TypeError, ValueError, IndexError):
+            continue
+        if lo <= m <= hi and name:
+            pts.append((abs(m - dist_m), name))
+    return min(pts)[1] if pts else None
+
+
+def summarise_solved(solved: dict | None, corner_index=None) -> dict:
+    """A compact, LLM-friendly summary of solved_laps_for's result.
+
+    corner_index: the grip report's [[lap dist m, label], ...]; when given, each
+    corner row is named with that label (the map's short name kept as map_label)."""
     solved = solved or {}
     il, ol = solved.get("ideal") or {}, solved.get("optimal") or {}
     il_ok, ol_ok = il.get("status") == "ok", ol.get("status") == "ok"
@@ -228,6 +327,11 @@ def summarise_solved(solved: dict | None) -> dict:
         "ideal_lap": _ideal_headline(il) if il_ok else _unavailable(il, "ideal lap"),
         "optimal_line": _optimal_headline(ol) if ol_ok else _unavailable(ol, "optimal line"),
     }
+    il_low = il_ok and out["ideal_lap"].get("confidence") == "low"
+    ol_low = ol_ok and out["optimal_line"].get("confidence") == "low"
+    # the optimal line's places are corridor s; lap distance = s / lap_dist_scale
+    scale = _num(ol.get("lap_dist_scale")) or 1.0
+    L = _num((ol.get("corridor") or {}).get("length_m")) or None
 
     merged: dict = {}
 
@@ -253,36 +357,52 @@ def summarise_solved(solved: dict | None) -> dict:
             lines = (inputs.get(_key(c.get("n"), c.get("name"))) or {}).get("lines") or []
             if lines:
                 part["change"] = lines[:3]
-            if c.get("extrapolated"):
-                part["flags"] = ["extrapolated"]
+            flags = [f for f, on in (("extrapolated", c.get("extrapolated")), ("low_confidence", il_low)) if on]
+            if flags:
+                part["flags"] = flags
             slot(c.get("n"), c.get("name"), c.get("s0"), c.get("s1"))["ideal"] = part
 
+    apex_ld: dict = {}
     if ol_ok:
         inputs = {_key(r.get("n"), r.get("name")): r for r in ((ol.get("inputs") or {}).get("corners") or [])}
         for c in ol.get("corners") or []:
             g = _num(c.get("gain_s"))
+            rng = _range_of(c.get("gain_range_s"))
             unc = bool(c.get("within_uncertainty"))
-            if g < MIN_GAIN_S or (unc and g < NOTABLE_UNCERTAIN_S):
+            weak = unc or rng is None
+            if g < MIN_GAIN_S or (weak and g < NOTABLE_UNCERTAIN_S):
                 continue
-            rng = c.get("gain_range_s") or [None, None]
-            part = {"gain_s": _r(g), "range_s": _rng(rng[0], rng[1]) if len(rng) == 2 else None,
-                    "line": _line_words(c),
+            part = {"gain_s": _r(g), "range_s": rng, "line": _line_words(c, L),
                     "min_speed_kmh": {"you": _r(c.get("vmin_you_kmh"), 0), "optimal": _r(c.get("vmin_opt_kmh"), 0)}}
             iw = _input_words(inputs.get(_key(c.get("n"), c.get("name"))))
             if iw:
                 part["inputs"] = iw
-            flags = [f for f in ("edge_limited", "extrapolated") if c.get(f)]
-            if unc:
-                flags.insert(0, "uncertain")
+            flags = (["uncertain"] if unc else []) + (["no_range"] if rng is None else []) + \
+                [f for f in ("edge_limited", "extrapolated") if c.get(f)] + (["low_confidence"] if ol_low else [])
             if flags:
                 part["flags"] = flags
-            slot(c.get("n"), c.get("name"), c.get("s0"), c.get("s1"))["optimal_line"] = part
+            s0 = c.get("s0") / scale if c.get("s0") is not None else None
+            s1 = c.get("s1") / scale if c.get("s1") is not None else None
+            k = _key(c.get("n"), c.get("name"))
+            slot(c.get("n"), c.get("name"), s0, s1)["optimal_line"] = part
+            you_apex = ((c.get("apex") or {}).get("you") or {}).get("s")
+            if you_apex is not None:
+                apex_ld[k] = _num(you_apex) / scale
 
     def rank(row):
         i = _num((row.get("ideal") or {}).get("gain_s"))
         o = row.get("optimal_line") or {}
-        og = _num(o.get("gain_s")) * (0.5 if "uncertain" in (o.get("flags") or []) else 1.0)
-        return i + og
+        weak = {"uncertain", "no_range"} & set(o.get("flags") or [])
+        return i + _num(o.get("gain_s")) * (0.5 if weak else 1.0)
+
+    # the coach's label at the row's Lap Dist: your apex when the optimal line gives
+    # it, else the middle of the window
+    for k, row in merged.items():
+        at = row.get("at_m")
+        dist = apex_ld.get(k, (at[0] + at[1]) / 2 if at else None)
+        label = _corner_label(dist, at[0] if at else None, at[1] if at else None, corner_index)
+        if label and label != row["corner"]:
+            row["map_label"], row["corner"] = row["corner"], label
 
     rows = sorted(merged.values(), key=rank, reverse=True)
     # a firm ideal-lap gain (time available on the driver's own line) is the most

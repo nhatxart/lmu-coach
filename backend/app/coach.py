@@ -162,14 +162,20 @@ corridor from a simpler point-mass model, so its gains are about line placement 
 where turn-in, apex and exit move: later/earlier along the lap, wider/tighter across it; \
 "inputs" are its brake point and throttle events next to the driver's). Each has a status: when \
 it is not "ok", the reason says why; mention it in one line under Confidence only if it matters. \
-"corners" holds only the corners with material gain, merged by corner, at lap distance at_m. \
+"corners" holds only the corners with material gain, merged by corner, at lap distance at_m; \
+"corner" is the same label as elsewhere in the report when one was found (map_label is the \
+model's short name: do not quote it then). When optimal_line.converged is false its gains are \
+upper bounds with no range (flag "no_range"): treat them like uncertain items. \
 Use them to say WHERE the time is and WHAT to change: compare the driver's braking, throttle and \
 minimum speed with the ideal lap, and the driver's line with the optimal line. Quote gains with \
 their range ("about 0.3 s, 0.29-0.46"). Prefer the larger, firmer opportunities. A part flagged \
-"uncertain", "extrapolated" or "edge_limited", or a "low" confidence or a "warning", is a \
+"uncertain", "no_range", "extrapolated", "edge_limited" or "low_confidence", or a "low" \
+confidence or a "warning", is a \
 possibility to try, never firm advice: say so. The optimal line's throttle is step-shaped in its \
 model: never tell the driver to stab the throttle; read it as where full power becomes possible. \
-Combine with corner_analysis: solved laps say where and how much, corner_analysis says why.
+Combine with corner_analysis: solved laps say where and how much, corner_analysis says why. \
+When there is no solved_laps field at all, do not mention solved laps, an ideal lap or an \
+optimal line anywhere (the worked example's references to them do not apply then).
 
 TRUST AND WORDING RULES (these override the method's example phrasing)
 - A diagnosis stated as fact must be supported by a field you were given. If it is only \

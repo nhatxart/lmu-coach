@@ -617,7 +617,7 @@ async def analyze(ref: LapRef):
     if ref.include_solved:
         try:
             solved = await asyncio.to_thread(solved_laps_for, path, ref.source, lap.lap_number)
-            grip_report["solved_laps"] = summarise_solved(solved)
+            grip_report["solved_laps"] = summarise_solved(solved, corner_index=grip_report.get("corner_index"))
         except Exception:
             log.exception("solved laps failed on %s lap %s; coaching without them", path.name, lap.lap_number)
 
