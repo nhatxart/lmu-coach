@@ -74,6 +74,9 @@ def _default_optimal(source: str, file: str, lap_number: int | None) -> dict:
 _EXECUTOR = cf.ThreadPoolExecutor(max_workers=1, thread_name_prefix="solved")
 _INFLIGHT: dict = {}
 _LOCK = threading.Lock()
+# 12/12/2026 final review: at most this many laps queued or computing; a further
+# lap reports "busy" rather than piling more cold builds on the one worker
+MAX_INFLIGHT = 2
 
 
 def _call(fn, source, file, lap_number) -> dict:
@@ -82,22 +85,38 @@ def _call(fn, source, file, lap_number) -> dict:
 
 
 def _jobs(key, ideal_fn, optimal_fn, source, file, lap_number):
-    """The (ideal, optimal) futures for key: the ones in flight, or two new ones."""
+    """The (ideal, optimal) futures for key: the ones in flight, or two new ones;
+    (None, False) when MAX_INFLIGHT other laps are in flight."""
+    def done(_f, key=key):
+        with _LOCK:
+            p = _INFLIGHT.get(key)
+            if p is not None and p[0].done() and p[1].done():
+                del _INFLIGHT[key]
+
     with _LOCK:
         pair = _INFLIGHT.get(key)
-        if pair is not None and not pair[1].done():
-            return pair, True
-        fi = _EXECUTOR.submit(_call, ideal_fn, source, file, lap_number)
-        fo = _EXECUTOR.submit(_call, optimal_fn, source, file, lap_number)   # after fi: one worker
-        pair = (fi, fo)
-        _INFLIGHT[key] = pair
-
-    def done(_f, key=key, pair=pair):
-        with _LOCK:
-            if _INFLIGHT.get(key) is pair:
-                del _INFLIGHT[key]
-    fo.add_done_callback(done)
-    return pair, False
+        if pair is not None and not (pair[0].done() and pair[1].done()):
+            if pair[1].cancelled():
+                # an earlier call timed out on the ideal lap and dropped the
+                # optimal job: queue it again behind the ideal lap in flight
+                fo = _EXECUTOR.submit(_call, optimal_fn, source, file, lap_number)
+                pair = (pair[0], fo)
+                _INFLIGHT[key] = pair
+            else:
+                return pair, True
+            new = False
+        else:
+            if len(_INFLIGHT) >= MAX_INFLIGHT:
+                return None, False
+            fi = _EXECUTOR.submit(_call, ideal_fn, source, file, lap_number)
+            fo = _EXECUTOR.submit(_call, optimal_fn, source, file, lap_number)   # after fi: one worker
+            pair = (fi, fo)
+            _INFLIGHT[key] = pair
+            new = True
+    if new:
+        pair[0].add_done_callback(done)
+    pair[1].add_done_callback(done)
+    return pair, not new
 
 
 def _wait(fut, what, timeout, file, lap_number) -> dict:
@@ -123,12 +142,20 @@ def solved_laps_for(path: Path, source: str, lap_number: int | None, *,
     file = Path(path).name
     ideal_fn, optimal_fn = ideal_fn or _default_ideal, optimal_fn or _default_optimal
     key = (source, file, lap_number, ideal_fn, optimal_fn)
-    (fi, fo), joined = _jobs(key, ideal_fn, optimal_fn, source, file, lap_number)
+    pair, joined = _jobs(key, ideal_fn, optimal_fn, source, file, lap_number)
+    if pair is None:
+        log.warning("solved laps: %d laps already computing, %s lap %s left out", MAX_INFLIGHT, file, lap_number)
+        busy = {"status": "busy", "reason": f"{MAX_INFLIGHT} other laps are still computing; try again shortly"}
+        return {"ideal": dict(busy), "optimal": dict(busy)}
+    fi, fo = pair
     if joined:
         log.info("solved laps: joining the build in flight for %s lap %s", file, lap_number)
     ideal = _wait(fi, "ideal lap", ideal_timeout_s, file, lap_number)
     if ideal.get("status") == "timeout":
-        # the optimal line builds the same ideal lap: it cannot start before that one ends
+        # the optimal line builds the same ideal lap: it cannot start before that one ends.
+        # Its queued job is dropped (12/12/2026 final review); the ideal lap keeps
+        # computing into its cache, and the next Analyze queues the optimal line again
+        fo.cancel()
         optimal = {"status": "timeout", "reason": "waiting for the ideal lap, which is still computing"}
     else:
         optimal = _wait(fo, "optimal line", optimal_timeout_s, file, lap_number)
@@ -378,7 +405,8 @@ def summarise_solved(solved: dict | None, corner_index=None) -> dict:
             if iw:
                 part["inputs"] = iw
             flags = (["uncertain"] if unc else []) + (["no_range"] if rng is None else []) + \
-                [f for f in ("edge_limited", "extrapolated") if c.get(f)] + (["low_confidence"] if ol_low else [])
+                [f for f in ("edge_limited", "extrapolated", "repaired") if c.get(f)] + \
+                (["low_confidence"] if ol_low else [])
             if flags:
                 part["flags"] = flags
             s0 = c.get("s0") / scale if c.get("s0") is not None else None

@@ -76,6 +76,7 @@ PUSH_LEN_M = 20.0
 REVERSE_TOL_M = 1.0                # behind the lap's running maximum s by more: driven twice
 JUMP_STEP_M = 2.0                  # one 100 Hz sample going back more than this: a projection jump
 REPAIR_MARGIN_M = 10.0             # bridge margin either side of a repaired span
+T_EST_MIN_SHARE = 0.8              # recorded time below this x the driven model time: no t_est
 REPAIR_ROUNDS = 4                  # kink-driven bridging: the margin doubles each round
 
 
@@ -1115,6 +1116,14 @@ def compare(car, cor: dict, topo, cached: dict, lap_lat, corners: list, *, lap_t
         # costs seconds the line gain knows nothing of): no estimate
         t_est = None
         notes.append("no estimate of your lap on the optimal line: your recorded time includes the bridged span")
+    elif t_est is not None and (t_est <= 0 or float(lap_time_s) < T_EST_MIN_SHARE * T_d):
+        # 12/12/2026 final review: a recorded time far below the driven line's
+        # model time is not a whole lap (a recording that ends during it):
+        # the difference is no lap time
+        t_est = None
+        notes.append(f"no estimate of your lap on the optimal line: its recorded time ({float(lap_time_s):.1f} s) "
+                     f"is far below your line's model time ({T_d:.1f} s), so it is not a whole lap")
+        conf = "low"
     pk = public_key if public_key is not None else cached.get("public_key")
     pub, check = public_check(pk, lap_time_s, t_est, sheet)
     if pub is None and edit["repaired"]:

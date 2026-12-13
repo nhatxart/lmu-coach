@@ -26,6 +26,8 @@ Sans and Fira Code are bundled. Design tokens and accessibility rules: [`DESIGN.
   - **Record**: start / stop the recorder, live log (needs the [host agent](recorder.md#4-host-agent-recorder_controlpy-port-8420));
   - **Compare**: ghosts, ideal lap, optimal line, traces ([compare](compare-and-keep-laps.md),
     [ideal lap](ideal-lap.md), [ideal inputs](ideal-inputs.md), [optimal line](optimal-line.md)).
+    When the optimal-line answer takes longer than 2.5 s, its card says "Computing the comparison
+    for Ln… 10-20 s" instead of "Loading", then shows the result or the reason it was refused.
 - **Settings** (gear icon): host agent, LLM URL / model / timeouts, LLM auto-start launcher,
   recorder output, stack paths (generates the `docker-compose` path lines), JSON import / export.
   Cached in `localStorage['lmu-coach.config.v1']`.

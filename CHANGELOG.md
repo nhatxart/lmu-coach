@@ -32,6 +32,15 @@ is in [`docs/`](docs/README.md).
   construction for both.
 - A time tie in the optimiser's result now goes to the converged run (COTA showed "not converged").
 - V-D3 checked per corner; signs measured on their own; class priors sourced.
+- Optimal line: a lap with a spin, a big off or a pit lane was refused whole ("line kinked"). The
+  span is now bridged and the lap compared at low confidence, with no estimate and the corners over
+  the span flagged `repaired` (the coach is told). 55/55 laps of the three cached files return ok
+  (was 48). ([§6.13](docs/optimal-line.md#613-spins-offs-and-pit-lanes-bridged-not-refused-12122026))
+- Optimal line: an incomplete lap (the recording ends during it) is refused as the ideal lap
+  refuses it. It no longer gets a negative estimate (COTA L22: -8.2 s).
+- Optimal-line card: a slow answer shows "Computing the comparison… 10-20 s" instead of "Loading".
+- Coach solved laps: when the ideal lap times out, its queued optimal-line job is dropped, and at
+  most 2 laps are queued at once (a third reports "busy").
 
 ### Changed
 - Track topographies rebuilt: Barcelona and Sarthe gain real heights, COTA / Road Atlanta heights

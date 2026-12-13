@@ -64,8 +64,12 @@ been:
 `summarise_solved` keeps the headline numbers, up to 6 corners with material gain (≥ 0.03 s,
 merged by corner number), the line and input differences (turn-in / apex / exit "wider" or
 "tighter", brake point, throttle), and the caveats. **Both are marked as model estimates** with
-their ranges and confidence; within-uncertainty, extrapolated, edge-limited or low-confidence items
-are flagged, never silently dropped when large. A missing part carries its status and reason.
+their ranges and confidence; within-uncertainty, range-less (`no_range`), extrapolated,
+edge-limited, `repaired` (the driver's line bridged over a spin or an off there) or low-confidence
+items are flagged, never silently dropped when large. A missing part carries its status and reason
+(`busy` when two other laps are still computing). Each corner row carries the coach's own
+corner_index label at that lap distance; the map's short name is kept as `map_label` when it
+differs.
 
 The data notes tell the model: the ideal lap's gains are about braking, throttle and minimum speed
 on your line; the optimal line's gains are about placement; quote gains with their range; treat
@@ -76,9 +80,10 @@ for **why** and solved laps for **where and how much**.
 A failure in either part never stops the coaching: `/analyze` logs it and coaches without them.
 Follow-up questions carry the same summary.
 
-Measured on Fuji WRT 10/14 L11 (DevNotes 12/12/2026): the summary adds about 3.2 k characters
-(~800 tokens) to the user prompt, the system prompt about 1.6 k (~390 tokens) and the few-shot
-example about 0.6 k (~150 tokens); gathering takes about 14 s on a warm cache.
+Measured on Fuji WRT 10/14 L11 (DevNotes 12/12/2026, after review fix round 1): the lap's summary
+adds about 3.5 k characters (~870 tokens) to the user prompt, the system prompt about 2.0 k (~505
+tokens) and the few-shot example about 0.6 k (~150 tokens); gathering takes about 10 s on a warm
+cache.
 
 ## 4. How it is tested
 
@@ -99,8 +104,6 @@ example about 0.6 k (~150 tokens); gathering takes about 14 s on a warm cache.
 - The prompt with the few-shot pair is about 10k tokens; a model with a tight context needs the
   few-shot off.
 - Corner features use lateral-G corner segmentation, not the track reference windows.
-- The solved laps name corners by the map's short labels (`T9/T10 A`), not the corner-analysis
-  labels; the lap distance (`at_m`) lets the model match them.
 - The optimal line's per-corner gains (2.0 s in total on Fuji) dwarf the ideal lap's (0.16 s). The
   prompt says they answer different questions; whether the coach over-weights line advice is still
   being watched.

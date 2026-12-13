@@ -445,6 +445,60 @@ def test_clean_laps_are_not_repaired(ring):
     assert all(e["repaired"] == [] for e in r["laps_edit"].values())
 
 
+def test_a_bridged_qualifying_lap_is_neither_checked_nor_a_start(ring, tmp_path, monkeypatch):
+    """12/12/2026 final review: run_file with one qualifying lap glitched (its
+    line zigzags over a revisited span) lists it in v_t1.repaired, never in
+    the violations and never as an R4 start, although the first pass's line
+    (the slowest lap's, as in the R4 test) is slower than it."""
+    laps, qual = OF.file_laps(ring["path"])
+    clean = OF.lap_lines(ring["path"], qual, ring["cor"])
+    times, _, _ = OF._lap_model_times(ring["store"].car, ring["cor"], ring["topo"], clean)
+    slow = max(times, key=times.get)
+    best = int(min(qual, key=lambda l: l.lap_time_s).lap_number)
+    k = min((x for x in times if x not in (slow, best)), key=times.get)
+    real_lines, cs = OF.lap_lines, OL._rows_s(ring["cor"])
+
+    def glitched_lines(path, lps, cor, spans=None):
+        out = real_lines(path, lps, cor, spans=spans)
+        if k in out:
+            m = (cs >= 600.0) & (cs <= 650.0)
+            g = np.asarray(out[k], float).copy()
+            g[m] += np.where(np.arange(m.sum()) % 2 == 0, 2.0, -2.0)
+            out[k] = g
+            if spans is not None:
+                spans[k] = [{"kind": "reversed", "s0": 600.0, "s1": 650.0}]
+        return out
+
+    n_slow = OF.driven_line(ring["cor"], clean[slow])[0]
+
+    def fake(car, cor, topo, starts, **kw):           # both passes: the slowest lap's line
+        return dict(n=n_slow, time_s=times[slow], converged_times_s={}, converged_lines={}, converged=False,
+                    deterministic=True, start="B", via="start", stopped={}, starts={"B": times[slow]})
+
+    monkeypatch.setattr(OF, "lap_lines", glitched_lines)
+    monkeypatch.setattr(OL, "optimise", fake)
+    r = OF.run_file(ring["path"], ring["store"], log=lambda *a: None, layouts=ring["layouts"],
+                    profiles_dir=tmp_path, **RUN_KW)
+    assert r["laps"][str(k)] < r["time_s"]             # it would be a violation and a start
+    assert r["v_t1"]["repaired"] == [k]
+    assert str(k) not in r["v_t1"]["violations"] and k not in r["v_t1"]["violations"]
+    assert k not in r["extra_starts"]
+    assert r["laps_edit"][str(k)]["repaired"]
+
+
+def test_compare_gives_no_estimate_for_a_short_recorded_time(ring):
+    """12/12/2026 final review (COTA L22): a recorded time far below the driven
+    line's model time (a lap the recording ends during) gives no t_est."""
+    n1, lt = _lap_line(ring, 1)
+    kw = dict(public_key=PUBLIC_KEY, sheet={})
+    ok = OF.compare(ring["store"].car, ring["cor"], ring["topo"], ring["res"], n1, [], lap_time_s=lt[1], **kw)
+    assert ok["t_est_s"] is not None
+    short = 0.5 * ok["driven"]["time_model_s"]
+    c = OF.compare(ring["store"].car, ring["cor"], ring["topo"], ring["res"], n1, [], lap_time_s=short, **kw)
+    assert c["t_est_s"] is None and c["confidence"] == "low"
+    assert any("not a whole lap" in s for s in c["notes"])
+
+
 def test_survey_entries_are_part_of_the_cache_identity(ring, tmp_path):
     """Review fix round 1: listing (or unlisting) a lap of the file as a survey
     lap makes the cache stale; the run leaves that lap out."""

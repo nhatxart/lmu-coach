@@ -294,6 +294,26 @@ def test_unknown_lap_is_said_as_such(app_env):
     assert "lap 99 has no Lap row in this recording" in j["reason"], j["reason"]
 
 
+def test_incomplete_lap_is_refused_as_the_ideal_lap_does(app_env, monkeypatch):
+    """12/12/2026 final review (COTA L22, 12 s of a lap the recording ends
+    during): an incomplete lap is insufficient_data, never a t_est."""
+    import dataclasses
+    _run(app_env)
+    tm = _get(NAME, "trackmap")
+    real = OF.file_laps
+
+    def laps_with_1_incomplete(path, survey=None):
+        laps, qual = real(path, survey)
+        return [dataclasses.replace(l, is_complete=False) if int(l.lap_number) == 1 else l for l in laps], qual
+
+    monkeypatch.setattr(OF, "file_laps", laps_with_1_incomplete)
+    OA._CACHE.clear()
+    j = OA.build_optimal_line(app_env["path"], 1, app_env["store"], tm)
+    assert j["status"] == "insufficient_data"
+    assert "lap 1 is not a complete lap (the recording ends during it)" in j["reason"]
+    assert j.get("t_est_s") is None
+
+
 def test_command_for_refuses_unquotable_names():
     assert OA.command_for("a b.duckdb") == 'backend\\tools\\OPTIMAL_LINE.ps1 --file "a b.duckdb"'
     for bad in ('a".duckdb', "a`b.duckdb", "a$b.duckdb", "a\nb.duckdb"):

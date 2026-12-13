@@ -169,9 +169,10 @@ upper bounds with no range (flag "no_range"): treat them like uncertain items. \
 Use them to say WHERE the time is and WHAT to change: compare the driver's braking, throttle and \
 minimum speed with the ideal lap, and the driver's line with the optimal line. Quote gains with \
 their range ("about 0.3 s, 0.29-0.46"). Prefer the larger, firmer opportunities. A part flagged \
-"uncertain", "no_range", "extrapolated", "edge_limited" or "low_confidence", or a "low" \
-confidence or a "warning", is a \
-possibility to try, never firm advice: say so. The optimal line's throttle is step-shaped in its \
+"uncertain", "no_range", "extrapolated", "edge_limited", "repaired" or "low_confidence", or a \
+"low" confidence or a "warning", is a \
+possibility to try, never firm advice: say so ("repaired": the driver's line was bridged there \
+over a spin, an off or a glitch, so that corner is not their driving). The optimal line's throttle is step-shaped in its \
 model: never tell the driver to stab the throttle; read it as where full power becomes possible. \
 Combine with corner_analysis: solved laps say where and how much, corner_analysis says why. \
 When there is no solved_laps field at all, do not mention solved laps, an ideal lap or an \

@@ -113,6 +113,14 @@ def test_small_at_limit_and_uncertain_items_dropped_notable_ones_flagged():
     assert by_n[3]["ideal"]["where"] == "mid"
 
 
+def test_repaired_corner_flagged():
+    s = cs.summarise_solved({"optimal": _optimal([_opt_corner(4, 0.3, repaired=True), _opt_corner(5, 0.3)])})
+    by_n = {r["n"]: r for r in s["corners"]}
+    assert by_n[4]["optimal_line"]["flags"] == ["repaired"]
+    assert "flags" not in by_n[5]["optimal_line"]
+    assert '"repaired"' in coach.SYSTEM_PROMPT
+
+
 def test_missing_parts_keep_status_and_reason():
     s = cs.summarise_solved({"ideal": {"status": "insufficient_data", "reason": "no fit for this car"},
                              "optimal": {"status": "not_computed", "reason": None, "command": "..."}})
@@ -269,6 +277,64 @@ def test_repeated_calls_join_the_build_in_flight(tmp_path):
     # once done, a new call builds again (the caches below decide whether that is cheap)
     cs.solved_laps_for(tmp_path / "w.duckdb", "sessions", 2, ideal_fn=ideal, optimal_fn=optimal)
     assert len(calls) == 2
+
+
+def test_ideal_timeout_cancels_the_queued_optimal_job_and_rejoin_requeues_it(tmp_path):
+    import threading
+    gate, opt_calls = threading.Event(), []
+
+    def ideal(*a):
+        gate.wait(2.0)
+        return {"status": "ok"}
+
+    def optimal(*a):
+        opt_calls.append(a)
+        return {"status": "ok"}
+
+    r = cs.solved_laps_for(tmp_path / "c.duckdb", "sessions", 1, ideal_fn=ideal, optimal_fn=optimal,
+                           ideal_timeout_s=0.1)
+    assert r["ideal"]["status"] == "timeout"
+    key = ("sessions", "c.duckdb", 1, ideal, optimal)
+    assert cs._INFLIGHT[key][1].cancelled()           # dropped, the ideal lap still runs
+    # the next Analyze joins the ideal lap and queues the optimal line again
+    th = threading.Thread(target=lambda: res.append(cs.solved_laps_for(
+        tmp_path / "c.duckdb", "sessions", 1, ideal_fn=ideal, optimal_fn=optimal)))
+    res = []
+    th.start()
+    time.sleep(0.1)
+    gate.set()
+    th.join(3.0)
+    assert res and res[0]["ideal"]["status"] == "ok" and res[0]["optimal"]["status"] == "ok"
+    assert len(opt_calls) == 1
+    time.sleep(0.05)
+    assert key not in cs._INFLIGHT
+
+
+def test_more_than_max_inflight_laps_report_busy(tmp_path):
+    import threading
+    gate = threading.Event()
+
+    def ideal(*a):
+        gate.wait(2.0)
+        return {"status": "ok"}
+
+    def optimal(*a):
+        return {"status": "ok"}
+
+    try:
+        for lap in range(cs.MAX_INFLIGHT):
+            r = cs.solved_laps_for(tmp_path / "b.duckdb", "sessions", lap, ideal_fn=ideal, optimal_fn=optimal,
+                                   ideal_timeout_s=0.05)
+            assert r["ideal"]["status"] == "timeout"
+        r = cs.solved_laps_for(tmp_path / "b.duckdb", "sessions", 99, ideal_fn=ideal, optimal_fn=optimal)
+        assert r["ideal"]["status"] == "busy" and r["optimal"]["status"] == "busy"
+        assert "computing" in r["ideal"]["reason"]
+    finally:
+        gate.set()
+    time.sleep(0.2)
+    assert not cs._INFLIGHT                          # drained: a new lap is accepted again
+    r = cs.solved_laps_for(tmp_path / "b.duckdb", "sessions", 99, ideal_fn=ideal, optimal_fn=optimal)
+    assert r["ideal"]["status"] == "ok"
 
 
 def test_solved_laps_for_passes_file_name_and_lap(tmp_path):

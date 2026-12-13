@@ -16,7 +16,7 @@ text says so.
 3. [Decisions and their measured reasons](#3-decisions-and-their-measured-reasons)
 4. [Architecture and system design](#4-architecture-and-system-design)
 5. [Validation results](#5-validation-results)
-6. [The juicy details](#6-the-juicy-details) (incl. 6.12, the tool's tyre peaks)
+6. [The juicy details](#6-the-juicy-details) (incl. 6.12, the tool's tyre peaks; 6.13, bridged laps)
 7. [Survey laps: how to record and register one](#7-survey-laps-how-to-record-and-register-one)
 8. [Limits and open work](#8-limits-and-open-work)
 9. [Stage 2: dynamic car model](#stage-2-dynamic-car-model)
@@ -832,6 +832,31 @@ with the host's. The fix is one construction for both,
 `ideal_store.store_for(sessions, reference, profiles)`, which reads the peaks from the same
 profiles folder, plus a regression test. With the corrected fit, Road Atlanta's gain fell from 4.372
 to 4.131 s, and it passes V-T5 (§5.4).
+
+### 6.13 Spins, offs and pit lanes: bridged, not refused (12/12/2026)
+
+COTA 11/09 L12 was refused whole ("line kinked: a row turns 101.3 deg"). It spun near corridor s
+2645 m, went back to 2614 m and drove through again, and both passes went into one interpolation, so
+n zigzagged row by row. Seven laps of the three cached files were refused this way (spins, big offs,
+pit lanes).
+
+- `revisit_spans` finds the corridor s a lap passes twice: `reversed` (the car went back) or `jump`
+  (one sample going back more than 2 m).
+- Each span is bridged ±10 m with a cubic Hermite. After the lap is closed and pushed inside the
+  bounds, any row that still turns more than `KINK_PEN_DEG` (15 deg) is bridged as well: as `off`
+  (the run of rows outside the bounds around it) or as `kink` (the kinked rows themselves). This
+  takes up to 4 rounds, and the margin doubles each round.
+- A bridged lap is compared at low confidence, with a note that names the span and the reason. It
+  gets no `t_est` (its recorded time includes the spin). Corners over the span are flagged
+  `repaired`, and the coach is told about them. It is neither an R4 start nor V-T1 checked; such laps
+  are listed in `v_t1.repaired`.
+- No qualifying lap of the three files was bridged, so V-T1 on 45 qualifying laps stands. 55/55 laps
+  of the three files now return ok (before: 48).
+
+An incomplete lap (the last lap of a recording that ends during it, `is_complete` false) is refused
+as the ideal lap refuses it: "lap N is not a complete lap (the recording ends during it)". COTA L22,
+12.3 s, had shown a t_est of -8.2 s. As a second guard, `compare` gives no t_est when it would be
+≤ 0 or the recorded time is below 0.8 × the driven line's model time.
 
 ---
 

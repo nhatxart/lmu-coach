@@ -254,6 +254,11 @@ def _build(path: Path, lap_number, store, frame: dict, source: str, ideal_points
     lap = next((l for l in laps if lap_number is not None and int(l.lap_number) == int(lap_number)), None)
     if lap is None:
         return _empty("insufficient_data", f"lap {lap_number} not found in this recording", **base)
+    if not getattr(lap, "is_complete", True):
+        # as the ideal lap: the last lap of a recording that ends during it has
+        # no lap time to compare (12/12/2026 final review: COTA L22, 12 s)
+        return _empty("insufficient_data",
+                      f"lap {lap.lap_number} is not a complete lap (the recording ends during it)", **base)
     base.update(lap_time_s=round(float(lap.lap_time_s), 3) if lap.lap_time_s else None, track=lap.track_name)
     lap_len = OF._lap_len(qual or [lap])
     cor, cor_id, topo, topo_id = OF.default_layouts(lap.track_name, lap_len)

@@ -300,7 +300,8 @@ uv run --no-project --with pytest --with fastapi --with duckdb --with numpy `
 cd recorder; uv run python -m unittest test_recorder
 ```
 
-Latest full backend run: 937 passed, 27 skipped (12/12/2026). What each suite covers, the synthetic
+Latest full backend run (12/12/2026): 1103 passed, 20 skipped with the browser tests (Playwright +
+Chromium); without them the 147 browser tests skip. What each suite covers, the synthetic
 fixtures with known answers and the validation runs on real recordings are in
 [docs/testing.md](docs/testing.md).
 
