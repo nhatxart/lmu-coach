@@ -14,6 +14,7 @@ tool, not a multi-tenant service, so there's no need for a real DB here yet.
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import errno
 import logging
@@ -41,6 +42,7 @@ from pydantic import BaseModel
 
 from . import lap_cut, session_index, track_reference, trackmap_elevation
 from .coach import LLMError, ask_followup, get_coaching_analysis
+from .coach_solved import solved_laps_for, summarise_solved
 from .track_db import find_track_in_registry, find_layout_in_track, annotate_report_with_corners
 from .grip_analysis import build_grip_report
 from .grip_profile import file_tyre_context, load_profile_for_lap, save_profile, tire_file_key
@@ -208,6 +210,8 @@ class LapRef(BaseModel):
     llm_base_url: str | None = None
     llm_model: str | None = None
     llm_timeout_s: float | None = None
+    # give the coach the solved laps (ideal lap on this line, cached optimal line)
+    include_solved: bool = True
 
 
 class FollowupRequest(BaseModel):
@@ -606,6 +610,16 @@ async def analyze(ref: LapRef):
              profile.deflection_calibration, profile.car_class) = snapshot
     if grip_baselines is None:
         grip_baselines = profile.compute_baselines(tire_unavailable=tire_error)
+
+    # The solved laps (coach_solved.py): the ideal lap on this lap's line (computed
+    # like /ideal-lap when not cached) and the optimal line (cache only). Each
+    # part is time-bounded and reports its own status; /analyze never fails here.
+    if ref.include_solved:
+        try:
+            solved = await asyncio.to_thread(solved_laps_for, path, ref.source, lap.lap_number)
+            grip_report["solved_laps"] = summarise_solved(solved)
+        except Exception:
+            log.exception("solved laps failed on %s lap %s; coaching without them", path.name, lap.lap_number)
 
     try:
         analysis_text = await get_coaching_analysis(
