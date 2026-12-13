@@ -592,7 +592,7 @@ The builder is right twice: T6 put the noise on the wrong signal, and the bias i
   gy is kinematic and exact (`G Force Lat` = −0.98·v·yaw rate), and it builds the line. Noise on
   gy bends the line, which no recording does.
 - Real anyway: at a saturated sample in pure cornering `v_M / v_ref = √(A / |gy|)`, which is
-  F3's residual itself. So wherever the driver is at the limit, the model beats him at about
+  F3's residual itself. So wherever the driver is at the limit, the model beats the driver at about
   half of the points, and the envelope keeps exactly those.
 
 Measured on real laps (`fable_p5.py`, design fit order, envelope gain at level 0.98 / 1.00 / 1.02):
@@ -1230,7 +1230,7 @@ Measured over the seeds ("in" capacity; plain = plain model vs true mean car, + 
   - both axles `observed`: per seed ±1.2 %, mean ±0.6 % (B: −0.38..+0.73, mean +0.16).
   - an axle `lower_bound`: per seed within [−1.8 %, +0.5 %], mean within [−1.0 %, +0.3 %]. It is
     conservative by construction (A: −1.17..+0.13, mean −0.63).
-- Phantom `gain` (clamped, level 1) ≤ 0.5 % of the lap per seed (the §11 trigger; max 0.14 %).
+- Spurious `gain` (clamped, level 1) ≤ 0.5 % of the lap per seed (the §11 trigger; max 0.14 %).
   `gain_min ≤ gain ≤ gain_max`.
 - Braking capacity ±4 % and traction capacity −12 % / +4 % as in §15 V6 (unchanged; at v 40, gy 0,
   which lies inside both cars' `v_sat`).

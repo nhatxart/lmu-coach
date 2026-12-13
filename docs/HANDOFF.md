@@ -3,11 +3,19 @@
 Snapshot date: 2026-10-12. Last shipped zip in the chat: `lmu-coach-bodyslip-v1.zip`.
 This repo snapshot already contains every change made in the chat (layered in order, see §9).
 
+> **How to read this file (updated 12/12/2026).** This is the technical handover written when the
+> project moved from a chat prototype to this repo. Sections 2 (architecture, endpoints), 4 (domain
+> knowledge, channels, schema), 8 and 9 (files) have been kept up to date since. Sections 5, 6 and 7
+> describe the state **at the handoff (10/12/2026)** and are kept as history: most of their open items
+> were done later (tests exist, the lap-time keying was fixed on 10/14, the recorder was merged on
+> 10/19). For the current documentation start at [`docs/README.md`](README.md); for what changed
+> when, see [`CHANGELOG.md`](../CHANGELOG.md) and `DevNotes.md`.
+
 ---
 
 ## 1. Goal and what the app does
 
-lmu-coach is a **local** Le Mans Ultimate (LMU) telemetry-coaching stack for one sim racer (Thomas, Windows 11, Ryzen 9800X3D, RX 7900 XTX).
+lmu-coach is a **local** Le Mans Ultimate (LMU) telemetry-coaching stack for one sim racer (Windows 11, Ryzen 9800X3D, RX 7900 XTX).
 
 1. A **recorder** on the Windows host reads LMU shared memory at ~100 Hz and writes one `.duckdb` file per session, schema-compatible with LMU's own native export.
 2. A **FastAPI backend** (Docker) reads those files and serves: a session/lap list, a trackmap + driven-line + per-sample channel payload, and an `/analyze` endpoint that builds a compact grip report and asks a local LLM (llama.cpp) for coaching text.
@@ -44,7 +52,7 @@ Host-agent security (`GuardMiddleware`): Host header must be localhost/127.0.0.1
 
 Config file: `lmu-coach.config.json` (path from env `LMU_COACH_CONFIG`, default `<recorder>/../lmu-coach.config.json`). Sections: `host_agent`, `llm` (auto_start, launcher_path, health_url, backend_base_url, model, timeouts, show_window), `recorder.output_dir`, `stack_paths`. Import/export from the Settings bubble; UI also caches in `localStorage['lmu-coach.config.v1']`.
 
-Analyze flow: UI "Analyze" → (if auto_start) host agent `/llm/ensure` → polls `health_url`, runs launcher `C:\llm\ai-infra\launchers\profiles\lmu-coach.ps1` if no server → UI POST `/analyze` `{file, source, lap_number, llm_*}` → `telemetry.load_telemetry_file` → `grip_analysis.build_grip_report` + `tire_model` + `vehicle_dynamics` summary → `grip_profile.update_profile_with_lap` → `coach.get_coaching_analysis` (system prompt + compact JSON, **not** raw telemetry) → text back.
+Analyze flow: UI "Analyze" → (if auto_start) host agent `/llm/ensure` → polls `health_url`, runs the configured launcher (`llm.launcher_path`) if no server → UI POST `/analyze` `{file, source, lap_number, llm_*}` → `telemetry.load_telemetry_file` → `grip_analysis.build_grip_report` + `tire_model` + `vehicle_dynamics` summary → `grip_profile.update_profile_with_lap` → `coach.get_coaching_analysis` (system prompt + compact JSON, **not** raw telemetry) → text back.
 
 ---
 
@@ -146,7 +154,11 @@ Derived per track (not in the session files): `data/track_reference/<slug>.topog
 
 ---
 
-## 5. Current state
+## 5. State at the handoff (10/12/2026; historical)
+
+> Kept as it was written. What is current: tests cover the backend (900+ tests) and the recorder;
+> the β chevron, lap-time keying (10/14) and recorder merge (10/19) are done; see the per-area docs
+> in [`docs/README.md`](README.md).
 
 ### Works (verified by the user or by tests in chat)
 - Recorder v4 → full-session DuckDB; readable by backend and the external viewer; saving works after the CSV/COPY + stop-file fix (**user: "IT WORKS NOW!"**, after remembering to `docker compose down` between versions).
@@ -175,7 +187,10 @@ Derived per track (not in the session files): `data/track_reference/<slug>.topog
 
 ---
 
-## 6. Prioritized next steps and open questions
+## 6. Next steps and open questions at the handoff (historical)
+
+> Items 2 (test suite) and 3 (lap-time keying) are done. Current open work is listed per area in the
+> docs under [`docs/`](README.md) and in `DevNotes.md`.
 
 1. **Have the user rebuild and eyeball the β chevron** on real laps in-game data (esp. a lap with sustained oversteer). Tune `SD_THRESH=0.12°`, colour scale `/1.7°`, default gain ×5 if needed.
 2. **Add a real test suite** (pytest for `compute_body_slip_deg` synthetic car + refusal cases, `_lowpass_filter`, projection/heading, lap slicing; Playwright/jsdom smoke test + axe for the UI). Synthetic-car recipe: 100 Hz, 55 m/s, left arc/right arc with β up to ±6°, 10 Hz position, test both yaw sign conventions.
@@ -193,11 +208,11 @@ Open questions: canonical llama-server port; whether Qwen3.8 model path in `lmu-
 ## 7. User preferences and corrections
 
 - Windows 11 + PowerShell; **PowerShell has no `&&`** (use `;`/separate lines). Uses `uv` for the recorder venv. Runs Docker Compose himself ("the user does their own docker compose rebuilds"). Reminder worth giving after backend changes: `docker compose down` then `up -d --build` (stale container once made a new version look broken).
-- Wants **zipped deliverables of only changed files, laid out to unzip over the project**, with a short explanation of *what* changed and *where*. For small fixes he sometimes says "I can do it myself" — then just show where/how to edit.
+- Wants **zipped deliverables of only changed files, laid out to unzip over the project**, with a short explanation of *what* changed and *where*. For small fixes they sometimes say "I can do it myself" — then just show where/how to edit.
 - Wants honesty about verification: say what was tested vs assumed, and flag estimated vs measured quantities.
 - Retain information/readouts/graphs/functions during visual redesigns; only layout/visuals change.
 - Don't rewrite things that work: "The original implementation of recorder.py … worked just fine" — extend, don't replace.
-- Corrections he made: the **"mobile + dockable frame" = telemetry panel (ground speed, yaw, balance, stats)**, while the **"50 % bigger" frame = brake/throttle/steering HUD**; fonts for readouts 20 % bigger; zoom +/- buttons were too far from the bar; chevron must persist when paused; map mirrored/Road Atlanta direction; lap times rounded to 0.1 s; OS/US readout was 100 % OS on a file where it shouldn't be (he asked where US/Neu/OS values come from — they come from the front-minus-rear mean slip-angle delta); "Just respond got it" for FYI messages (keep replies minimal when told).
+- Corrections they made: the **"mobile + dockable frame" = telemetry panel (ground speed, yaw, balance, stats)**, while the **"50 % bigger" frame = brake/throttle/steering HUD**; fonts for readouts 20 % bigger; zoom +/- buttons were too far from the bar; chevron must persist when paused; map mirrored/Road Atlanta direction; lap times rounded to 0.1 s; OS/US readout was 100 % OS on a file where it shouldn't be (they asked where US/Neu/OS values come from — they come from the front-minus-rear mean slip-angle delta); "Just respond got it" for FYI messages (keep replies minimal when told).
 - Likes step-by-step guides for infra work (Ollama→llama.cpp style).
 - Commit trailers (when committing): `Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>` and `Claude-Session: https://claude.ai/code/session_019PwkBbwnBPirt9qzDWznVm`.
 - Style seen in code: heavily commented "BUG FIX / PREVIOUSLY … Fix:" blocks explaining *why*; keep that habit for non-obvious changes.
@@ -233,6 +248,7 @@ Backend (`backend/`)
 - `app/grip_profile.py` — per-car JSON profile accumulation incl. tyre model.
 - `app/grip_analysis.py` — ABS/TC events, wheel slip, combined G, understeer signatures, report builder.
 - `app/coach.py` — LLM client (OpenAI-compatible; llama.cpp), system prompt, follow-up messages, `LLMError/LLMUnavailable`.
+- `app/coach_solved.py` (12/12/2026) — the solved laps for the coach: `solved_laps_for` gathers the ideal lap on the analysed lap's line (computed if not cached, 90 s bound) and the cached optimal line (cache only, 30 s bound) through the same route functions as `/ideal-lap` and `/optimal-line`; `summarise_solved` turns them into a compact `solved_laps` block of the grip report (headline numbers, up to 6 corners with material gain, caveats; model estimates with ranges and confidence). `/analyze` takes `include_solved` (default true; the Coach tab's "Include ideal lap and optimal line").
 - `app/track_db.py` — track/layout registry + corner reference points.
 - `app/static/index.html` — whole UI (redesigned): map, HUD, traction circle, graphs, Coach/Record/Settings, lap chips, β chevron, slip-gain selector; since 10/25/2026 also the Top-down/Chase view switch and the chase view (inline `<script type="module">`, `window.Chase`); since 11/4/2026 the telemetry panel's Size row and docked/floating resizing (`window.PanelSize`, scale separate from size); since 11/6/2026 the Compare tab (`window.CMP`: up to 4 ghost laps of the same track, class, layout and coordinate system, from this or other files; live time delta, Same time / Same distance, ghost lines and markers on the map, "Time vs ghost 1" overlay, six overlaid traces over your lap distance with synced zoom, ghost cars and lines in the chase view); since 11/21/2026 Keep laps (`window.KEEP`): "Keep laps…" at the end of the lap bar (chips become toggles with `aria-pressed`; disabled with the reason in its title for LMU exports and kept files), a `<dialog id="keep-dlg">` naming each kept file, per-lap results, and only when `all_checked` a separate "Delete recording…" whose warning (Cancel is the default) sends `confirm` = the file name via "Delete permanently"; afterwards the kept lap opens. Session group "Reference laps" renamed "Kept laps" (tag "kept"); chips of laps kept from the open file show KEPT. Since 12/4/2026 the ideal inputs in the Compare tab (`idealInputsOnLine`, `inputNotes`, `inputHover`): the ideal's throttle / brake / steering reference dashed in `--ghost-ideal` on the Throttle / Brake / Steering graphs (steering labelled "reference"), ABS ticks and TC band, a note per input not shown, the corner input lines in the ideal table's detail rows with a hover / focus marker on the graphs; tests read `CMP._plotted(id).marks` / `.dash` and `CMP._idealInputs()`. No HUD marker yet.
 - `app/session_index.py` (11/2026) — `/sessions/index`: one entry per file (metadata, lap tables and Lap Dist only; `layout_len_m` = median over complete laps of the largest raw Lap Dist), cached per file while mtime and size are unchanged.
