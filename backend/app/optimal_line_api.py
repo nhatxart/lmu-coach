@@ -280,14 +280,19 @@ def _build(path: Path, lap_number, store, frame: dict, source: str, ideal_points
                      "fingerprint": cached.get("fingerprint")}
     base["v_t1"] = cached.get("v_t1")
     # 4. the analysed lap on the corridor
-    lines = OF.lap_lines(path, [lap], cor)
+    spans: dict = {}
+    lines = OF.lap_lines(path, [lap], cor, spans=spans)
     if int(lap.lap_number) not in lines:
         return _empty("insufficient_data", f"lap {lap.lap_number} has no positions to place on the corridor",
                       **base)
     n_lap = lines[int(lap.lap_number)]
+    lap_spans = spans.get(int(lap.lap_number)) or []
     from . import ideal_lap as IL
     layout_len = cached.get("layout_len_m") or lap_len
-    corners = OF.corner_windows(lap.track_name, IL._layout_name(path), layout_len, cor, topo, n_lap)
+    # the corner windows from the lap's line with its revisited spans bridged
+    # (12/12/2026: a spin's two passes zigzag n, and its curvature with it)
+    corners = OF.corner_windows(lap.track_name, IL._layout_name(path), layout_len, cor, topo,
+                                OF.bridge_spans(cor, n_lap, lap_spans))
     # 5. the ideal lap of the same lap (t_est_ideal_s, and its inputs check)
     notes_pre, ideal, nocache, ideal_err = [], None, False, None
     try:
@@ -308,7 +313,8 @@ def _build(path: Path, lap_number, store, frame: dict, source: str, ideal_points
         nocache = True
     cmp = OF.compare(car, cor, topo, cached, n_lap, corners,
                      lap_time_s=float(lap.lap_time_s) if lap.lap_time_s else None,
-                     fit_confidence=info.get("confidence"), inputs=inputs, keep_solve=True)
+                     fit_confidence=info.get("confidence"), inputs=inputs, keep_solve=True,
+                     lap_spans=lap_spans)
     # 6. the optimal line itself: compare's solve (the same capped car, the
     # same clipped cached n), not solved a second time
     env, ya = cached.get("grip_envelope"), cached.get("yaw_envelope")

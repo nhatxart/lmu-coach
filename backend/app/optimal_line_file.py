@@ -70,6 +70,13 @@ CLOSE_FIT_M = 8.0                  # close_line: the end / start values from str
 # laps that leave the corridor (review fix round 1): 6 m -> |dT_edit| up to
 # 1.96 s, 10 m 0.97 s, 20 m 0.29 s, with kinks <= 7.6 deg
 PUSH_LEN_M = 20.0
+# Measured-lap repair (12/12/2026): a lap whose positions pass the same corridor
+# s more than once (a spin, reversing, a projection jump off the track) or that
+# leaves the track by so much that the push kinks it is bridged over that span.
+REVERSE_TOL_M = 1.0                # behind the lap's running maximum s by more: driven twice
+JUMP_STEP_M = 2.0                  # one 100 Hz sample going back more than this: a projection jump
+REPAIR_MARGIN_M = 10.0             # bridge margin either side of a repaired span
+REPAIR_ROUNDS = 4                  # kink-driven bridging: the margin doubles each round
 
 
 class FileRefused(Exception):
@@ -196,14 +203,15 @@ def load_cached(path, store, layouts=None, profiles_dir=None, survey: dict | Non
 
 # ── the laps' lines on the corridor ──────────────────────────────────────────
 
-def lap_lines(path, laps: list, cor: dict) -> dict:
+def lap_lines(path, laps: list, cor: dict, spans: dict | None = None) -> dict:
     """{lap number: n per corridor row} from each lap's 100 Hz positions:
     the scoring channels retimed against the corridor
     (track_corridor.retime_laps_to_corridor), the positions projected on it
     (project_on_corridor) and put on the rows (line_validate.lap_line_offsets,
     POS_SMOOTH_S), as V-G's gate does. NOT clipped. Laps without positions are
     left out. The laps must be loaded at track_corridor.CORRIDOR_GRID_HZ; they
-    are retimed in place."""
+    are retimed in place. `spans` (a dict) receives {lap: revisit_spans(...)}
+    for every lap placed (an empty list for a clean lap)."""
     tcor.retime_laps_to_corridor(path, laps, cor)
     out = {}
     for lap in laps:
@@ -212,7 +220,104 @@ def lap_lines(path, laps: list, cor: dict) -> dict:
             continue
         s, n = tcor.project_on_corridor(cor, lap.lap_dist_raw, ch["Pos X"], ch["Pos Z"])
         out[int(lap.lap_number)] = lv.lap_line_offsets(cor, lap.time_s, s, n, lv.POS_SMOOTH_S)
+        if spans is not None:
+            spans[int(lap.lap_number)] = revisit_spans(cor, s)
     return out
+
+
+def revisit_spans(cor: dict, s) -> list:
+    """[{kind, s0, s1}] (corridor s, s0 < s1 within [0, L]) where a lap's
+    projected positions s come back over corridor s they already passed:
+    kind 'reversed' (the car went back along the track: a spin, reversing)
+    or 'jump' (one sample went back more than JUMP_STEP_M: the projection
+    jumped, e.g. far off the track or in the pit lane).
+    WHY (12/12/2026, COTA 11/09 L12, 143.8 s): the car spun at s ~ 2645,
+    went back to s ~ 2614 and drove through again. lap_line_offsets keeps
+    every sample whose s rose since the previous one, so both passes went
+    into its interpolation and n zigzagged between them row by row (a row
+    turning 101 deg): lap_time refused the line and the whole comparison of
+    the lap was refused. The positions are real; only one line per s can be
+    compared, so that span is bridged (bridge_spans) and said."""
+    from .ideal_solver import unwrap_lap_dist
+    L = float(cor["length_m"])
+    s = np.asarray(s, float)
+    s = s[np.isfinite(s)]
+    if len(s) < 2:
+        return []
+    u = unwrap_lap_dist(s, L)
+    m = np.maximum.accumulate(u)
+    behind = u < m - REVERSE_TOL_M
+    out = []
+    if not behind.any():
+        return out
+    d = np.diff(behind.astype(int))
+    starts = list(np.flatnonzero(d == 1) + 1) + ([0] if behind[0] else [])
+    ends = list(np.flatnonzero(d == -1) + 1) + ([len(u)] if behind[-1] else [])
+    for a, b in zip(sorted(starts), sorted(ends)):
+        top = float(m[a])
+        low = float(u[a:b].min())
+        back = -np.diff(u[max(a - 1, 0):b])
+        kind = "jump" if back.size and float(back.max()) > JUMP_STEP_M else "reversed"
+        s0, s1 = max(low, 0.0), min(top, L)
+        if s1 > s0:
+            out.append({"kind": kind, "s0": s0, "s1": s1})
+    # merge overlaps (a jump inside a spin: the span is one)
+    out.sort(key=lambda x: x["s0"])
+    merged = []
+    for sp in out:
+        if merged and sp["s0"] <= merged[-1]["s1"]:
+            merged[-1]["s1"] = max(merged[-1]["s1"], sp["s1"])
+            if sp["kind"] == "jump":
+                merged[-1]["kind"] = "jump"
+        else:
+            merged.append(dict(sp))
+    return merged
+
+
+def _span_rows(cor: dict, s0: float, s1: float, margin: float) -> np.ndarray:
+    L = float(cor["length_m"])
+    return _in_window(OL._rows_s(cor), s0 - margin, s1 + margin, L)
+
+
+def bridge_rows(n, mask) -> np.ndarray:
+    """n with each contiguous run of masked rows (periodic) replaced by a
+    cubic Hermite between the unmasked rows either side (their values, and
+    slopes from the next unmasked row out). Every row masked: unchanged."""
+    n = np.asarray(n, float).copy()
+    mask = np.asarray(mask, bool)
+    N = len(n)
+    if not mask.any() or mask.all():
+        return n
+    r0 = int(np.flatnonzero(~mask)[0])           # roll so that row 0 is unmasked
+    nr, mr = np.roll(n, -r0), np.roll(mask, -r0)
+    i = 0
+    while i < N:
+        if not mr[i]:
+            i += 1
+            continue
+        j = i
+        while j < N and mr[j]:
+            j += 1
+        a, b = i - 1, j % N                      # unmasked rows either side
+        h = (j - i) + 1
+        ya, yb = nr[a], nr[b]
+        ma = ya - nr[a - 1] if not mr[a - 1] else 0.0
+        mb = nr[(b + 1) % N] - yb if not mr[(b + 1) % N] else 0.0
+        t = np.arange(1, h) / h
+        nr[i:j] = ((2 * t ** 3 - 3 * t ** 2 + 1) * ya + (t ** 3 - 2 * t ** 2 + t) * ma * h
+                   + (-2 * t ** 3 + 3 * t ** 2) * yb + (t ** 3 - t ** 2) * mb * h)
+        i = j
+    return np.roll(nr, r0)
+
+
+def bridge_spans(cor: dict, n, spans: list | None, margin: float = REPAIR_MARGIN_M) -> np.ndarray:
+    """n bridged (bridge_rows) over each span (revisit_spans) +- margin."""
+    if not spans:
+        return np.asarray(n, float).copy()
+    mask = np.zeros(len(np.asarray(n)), bool)
+    for sp in spans:
+        mask |= _span_rows(cor, float(sp["s0"]), float(sp["s1"]), margin)
+    return bridge_rows(n, mask)
 
 
 def _smootherstep(t):
@@ -277,7 +382,7 @@ def close_line(cor: dict, n, blend_m: float = WRAP_BLEND_M, info: dict | None = 
     return n, b
 
 
-def driven_line(cor: dict, n) -> tuple[np.ndarray, float]:
+def driven_line(cor: dict, n, spans: list | None = None) -> tuple[np.ndarray, float]:
     """(the drivable clipped line, clipped_share) of a lap's n (§11 R3).
     clipped_share is optimal_line.clip_to_bounds' (rows moved > 0.1 m by the
     plain clip). The line: closed (close_line), then pushed inside the bounds
@@ -298,8 +403,9 @@ def driven_line(cor: dict, n) -> tuple[np.ndarray, float]:
     bounds (0.1 m per m): on COTA every lap came out kinked (18-29 deg),
     because real lines cross the corridor centre at up to 0.65 m per m and the
     envelope bent lines that were INSIDE the bounds. Fix: only the rows the
-    plain clip moves are corrected."""
-    e = driven_line_edit(cor, n)
+    plain clip moves are corrected.
+    `spans`: the lap's revisit_spans (bridged first, see driven_line_edit)."""
+    e = driven_line_edit(cor, n, spans)
     return e["n"], e["clipped_share"]
 
 
@@ -323,24 +429,125 @@ def _push_qp(cor: dict, nc0: np.ndarray, length_m: float) -> np.ndarray:
     return nc0 + d
 
 
-def driven_line_edit(cor: dict, n) -> dict:
+def _kink_rows(cor: dict, n) -> np.ndarray:
+    """Rows turning more than optimal_line.KINK_PEN_DEG (15 deg; the refusal
+    is at KINK_MAX_DEG, 25). WHY the penalty threshold: driven laps turn at
+    most 12.0 deg per row (COTA L20) and the push of a lap 8 m outside 7.6;
+    Road Atlanta 10/26 L7 / L12 (an off 30 m left, the pit entry) bridged at
+    25 kept rows of 19.6 / 20.9 deg that slow the model car where the driver
+    was not even on the track."""
+    px, pz = tcor.world_at(cor, OL._rows_s(cor), np.asarray(n, float))
+    return np.degrees(np.abs(OL._row_turns(px, pz))) > OL.KINK_PEN_DEG
+
+
+def _runs(mask: np.ndarray) -> list:
+    """[(i, j)] periodic runs of True rows (j exclusive, may exceed N)."""
+    N = len(mask)
+    if not mask.any():
+        return []
+    if mask.all():
+        return [(0, N)]
+    r0 = int(np.flatnonzero(~mask)[0])
+    m = np.roll(mask, -r0)
+    out, i = [], 0
+    while i < N:
+        if m[i]:
+            j = i
+            while j < N and m[j]:
+                j += 1
+            out.append(((i + r0) % N, (i + r0) % N + (j - i)))
+            i = j
+        else:
+            i += 1
+    return out
+
+
+def driven_line_edit(cor: dict, n, spans: list | None = None) -> dict:
     """driven_line with what it changed (review fix round 1, 12/10/2026):
-    {n (the final line), closed (close_line only), clipped_share,
-     close_step_m (J at the start/finish), close_blend_m, push_max_m (the
-     largest |final - closed| over all rows), push_inside_max_m (the same over
-     rows the closed line already had inside the bounds: the spread of a
-     nearby correction)}. The time effect is edit_dT_s."""
-    ci: dict = {}
-    nc0 = close_line(cor, n, info=ci)[0]
+    {n (the final line), closed (bridged and closed, before the push),
+     clipped_share, close_step_m (J at the start/finish), close_blend_m,
+     push_max_m (the largest |final - closed| over all rows),
+     push_inside_max_m (the same over rows the closed line already had inside
+     the bounds: the spread of a nearby correction), repaired ([{kind, s0, s1,
+     len_m}]: the spans bridged), repaired_m (their total length)}. The time
+    effect of the push is edit_dT_s.
+    Repair (12/12/2026): first the lap's revisit_spans (`spans`) are bridged
+    +- REPAIR_MARGIN_M (one line per s); then, if the pushed line still turns
+    more than optimal_line.KINK_PEN_DEG at a row (_kink_rows), the run of rows the closed
+    line has outside the bounds around each kinked row (kind 'off': the lap
+    left the corridor, e.g. the pit lane, where the projection is ill-posed
+    and a push of tens of metres folds the line) or the kinked rows
+    themselves (kind 'kink') are bridged, the margin doubling for up to
+    REPAIR_ROUNDS rounds. A line still kinked after that is returned as is
+    (lap_time refuses it, with its reason). WHY: check_kinks protects the
+    optimiser from lines no car can drive; a measured lap was driven, so a
+    kink in it is a measurement / projection artefact or a span off the
+    track, never a reason to refuse the lap's whole comparison."""
+    L = float(cor["length_m"])
+    rows_s = OL._rows_s(cor)
+    step = float(cor.get("row_step_m") or (L / max(len(rows_s), 1)))
     share = OL.clip_to_bounds(cor, n)[1]
     lo, hi = OL._row_bounds(cor)
-    inside = (nc0 >= lo - 1e-9) & (nc0 <= hi + 1e-9)
+    spans = [{"kind": sp["kind"], "s0": float(sp["s0"]), "s1": float(sp["s1"])} for sp in (spans or [])]
+    n0 = bridge_spans(cor, n, spans)
+    # reported: the rows replaced (the span and its margins)
+    repaired = [dict(sp, s0=sp["s0"] - REPAIR_MARGIN_M, s1=sp["s1"] + REPAIR_MARGIN_M) for sp in spans]
+    ci: dict = {}
+    nc0 = close_line(cor, n0, info=ci)[0]
     nf = OL.clip_to_bounds(cor, _push_qp(cor, nc0, PUSH_LEN_M))[0]
+    margin = REPAIR_MARGIN_M
+    for _ in range(REPAIR_ROUNDS):
+        kr = _kink_rows(cor, nf)
+        if not kr.any():
+            break
+        out_b = (nc0 < lo - 1e-9) | (nc0 > hi + 1e-9)
+        mask = np.zeros(len(nc0), bool)
+        N = len(nc0)
+        k = max(1, int(math.ceil(margin / step)))
+        mg = k * step
+        for i, j in _runs(out_b):
+            idx = np.arange(i, j) % N
+            if kr[idx].any() or kr[(i - 1) % N] or kr[j % N]:
+                mask[idx] = True
+                repaired.append({"kind": "off", "s0": float(rows_s[i % N]) - mg, "s1": float(rows_s[(j - 1) % N]) + mg})
+        for i in np.flatnonzero(kr & ~mask):
+            mask[i] = True
+            repaired.append({"kind": "kink", "s0": float(rows_s[i]) - mg, "s1": float(rows_s[i]) + mg})
+        grown = mask.copy()
+        for sh in range(1, k + 1):
+            grown |= np.roll(mask, sh) | np.roll(mask, -sh)
+        nc0 = bridge_rows(nc0, grown)
+        nf = OL.clip_to_bounds(cor, _push_qp(cor, nc0, PUSH_LEN_M))[0]
+        margin *= 2.0
+    inside = (nc0 >= lo - 1e-9) & (nc0 <= hi + 1e-9)
     mv = np.abs(nf - nc0)
+    rep = _merge_spans(repaired, L)
     return {"n": nf, "closed": nc0, "clipped_share": share,
             "close_step_m": float(ci.get("step_m", 0.0)), "close_blend_m": float(ci.get("blend_m", 0.0)),
             "push_max_m": float(mv.max()) if len(mv) else 0.0,
-            "push_inside_max_m": float(mv[inside].max()) if inside.any() else 0.0}
+            "push_inside_max_m": float(mv[inside].max()) if inside.any() else 0.0,
+            "repaired": rep, "repaired_m": float(sum(r["len_m"] for r in rep))}
+
+
+def _merge_spans(spans: list, L: float) -> list:
+    """Spans (s0 <= s1, or s0 > s1 across the start/finish) merged where they
+    overlap, each with len_m; kinds joined ('reversed+off', ...)."""
+    segs = []
+    for sp in spans:
+        s0, s1 = float(sp["s0"]) % L, float(sp["s1"]) % L
+        if s1 < s0:                                         # across the line
+            segs += [(s0, L, sp["kind"]), (0.0, s1, sp["kind"])]
+        else:
+            segs.append((s0, s1, sp["kind"]))
+    segs.sort()
+    out = []
+    for s0, s1, k in segs:
+        if out and s0 <= out[-1][1] + 1e-6:
+            a, b, ks = out[-1]
+            out[-1] = (a, max(b, s1), ks if k in ks.split("+") else ks + "+" + k)
+        else:
+            out.append((s0, s1, k))
+    return [{"kind": k, "s0": round(a, 1), "s1": round(b, 1), "len_m": round(b - a, 1)} for a, b, k in out]
 
 
 def edit_dT_s(car, cor: dict, topo, edit: dict, T_final: float | None = None) -> float | None:
@@ -362,7 +569,8 @@ def _edit_row(car, cor, topo, edit: dict, T_final: float | None) -> dict:
     dT = edit_dT_s(car, cor, topo, edit, T_final)
     return {"close_step_m": round(edit["close_step_m"], 3), "close_blend_m": round(edit["close_blend_m"], 1),
             "push_max_m": round(edit["push_max_m"], 3), "push_inside_max_m": round(edit["push_inside_max_m"], 3),
-            "dT_edit_s": None if dT is None else round(dT, 4)}
+            "dT_edit_s": None if dT is None else round(dT, 4),
+            "repaired": list(edit.get("repaired") or []), "repaired_m": round(float(edit.get("repaired_m") or 0.0), 1)}
 
 def _load_laps(path: Path):
     from .telemetry import load_telemetry_file
@@ -433,12 +641,14 @@ def _lap_len(laps: list) -> float | None:
     return float(np.median(ls)) if ls else None
 
 
-def _lap_model_times(car, cor, topo, lines: dict, edits: dict | None = None) -> tuple[dict, dict, dict]:
+def _lap_model_times(car, cor, topo, lines: dict, edits: dict | None = None,
+                     spans: dict | None = None) -> tuple[dict, dict, dict]:
     """({lap: model time on its clipped line}, {lap: clipped share}, {lap: reason});
-    `edits` (a dict) receives {lap: _edit_row} (what driven_line changed)."""
+    `edits` (a dict) receives {lap: _edit_row} (what driven_line changed);
+    `spans`: {lap: revisit_spans} from lap_lines."""
     times, clipped, bad = {}, {}, {}
     for k, n in lines.items():
-        ed = driven_line_edit(cor, n)
+        ed = driven_line_edit(cor, n, (spans or {}).get(k))
         clipped[k] = ed["clipped_share"]
         try:
             times[k] = OL.lap_time(car, cor, topo, ed["n"])
@@ -540,7 +750,8 @@ def run_file(path, store, log=print, *, layouts=None, profiles_dir=None, budget_
     if cor is None:
         raise FileRefused(f"no corridor for {track} ({lap_len} m): run BUILD_TRACK_REFERENCE.ps1 --corridor-only")
     cor_a, topo_a = OL._arrays(cor), OL._arrays(topo)
-    lines = lap_lines(path, qual, cor)
+    sp: dict = {}
+    lines = lap_lines(path, qual, cor, spans=sp)
     if not lines:
         raise FileRefused("no qualifying lap with positions")
     best = min((l for l in qual if int(l.lap_number) in lines), key=lambda l: l.lap_time_s)
@@ -550,7 +761,7 @@ def run_file(path, store, log=print, *, layouts=None, profiles_dir=None, budget_
               apex_probes=apex_probes)
     log(f"[optimal-line] {path.name}: {len(qual)} qualifying laps, best L{bk} {best.lap_time_s:.3f} s, "
         f"budget {budget:.0f} s, fit {info.get('fingerprint')}")
-    starts = {"A": OL.min_curvature(cor_a), "B": driven_line(cor_a, lines[bk])[0]}
+    starts = {"A": OL.min_curvature(cor_a), "B": driven_line(cor_a, lines[bk], sp.get(bk))[0]}
     res = OL.optimise(car, cor_a, topo_a, starts, budget_s=budget, **kw)
     conv_t = {k: float(v) for k, v in res["converged_times_s"].items()}
     conv_n = {k: np.asarray(v, float) for k, v in res["converged_lines"].items()}
@@ -560,14 +771,18 @@ def run_file(path, store, log=print, *, layouts=None, profiles_dir=None, budget_
 
     # R4: every qualifying lap on its own clipped line; faster ones are extra starts
     edits: dict = {}
-    times, clipped, bad = _lap_model_times(car, cor_a, topo_a, lines, edits)
-    faster = sorted((T, k) for k, T in times.items() if T < T_opt and k != bk)
+    times, clipped, bad = _lap_model_times(car, cor_a, topo_a, lines, edits, sp)
+    # 12/12/2026: a lap with a bridged span is partly not the driven line: its
+    # model time is kept (and said in laps_edit) but it is neither an R4
+    # start nor checked by V-T1 (listed in v_t1.repaired)
+    repaired = {k for k, e in edits.items() if e.get("repaired")}
+    faster = sorted((T, k) for k, T in times.items() if T < T_opt and k != bk and k not in repaired)
     extra = [k for _, k in faster[:R4_EXTRA_MAX]]
     if extra:
         log(f"[optimal-line] R4: laps {extra} beat the line ({T_opt:.4f} s): extra starts")
         rest = max(budget - (_time.time() - t0), R4_MIN_BUDGET_S)
         st2 = {"P1": n_opt}
-        st2.update({f"L{k}": driven_line(cor_a, lines[k])[0] for k in extra})
+        st2.update({f"L{k}": driven_line(cor_a, lines[k], sp.get(k))[0] for k in extra})
         res2 = OL.optimise(car, cor_a, topo_a, st2, budget_s=rest, **kw)
         for k, v in res2["converged_times_s"].items():
             conv_t[f"r4:{k}"] = float(v)
@@ -581,7 +796,10 @@ def run_file(path, store, log=print, *, layouts=None, profiles_dir=None, budget_
     # the cached time is the public lap_time of the (clipped) result
     T_opt = OL.lap_time(car, cor_a, topo_a, n_opt)
     # V-T1 (R4): every qualifying lap is at least as slow as the line
-    viol = {k: round(T_opt - T, 6) for k, T in times.items() if T < T_opt - 1e-6}
+    viol = {k: round(T_opt - T, 6) for k, T in times.items() if T < T_opt - 1e-6 and k not in repaired}
+    if repaired:
+        log(f"[optimal-line] laps {sorted(repaired)} bridged over spans (spin / off / projection): "
+            f"not V-T1 checked, no R4 start")
     if viol:
         log(f"[optimal-line] V-T1 FAILED on laps {sorted(viol)} (by {viol} s): investigate")
     # PREVIOUSLY a lap lap_time refused (kinked line) was simply not compared,
@@ -624,7 +842,7 @@ def run_file(path, store, log=print, *, layouts=None, profiles_dir=None, budget_
         "lap_times_s": {str(int(l.lap_number)): float(l.lap_time_s) for l in qual},
         "best_lap": bk,
         "v_t1": {"ok": not viol and not bad, "violations": {str(k): v for k, v in viol.items()},
-                 "unchecked": sorted(int(k) for k in bad)},
+                 "unchecked": sorted(int(k) for k in bad), "repaired": sorted(int(k) for k in repaired)},
         "grip_envelope": env, "cap_binding_share": None if cap_share is None else round(cap_share, 4),
         "yaw_envelope": ya, "yaw_binding_share": None if yaw_share is None else round(yaw_share, 4),
         "budget_s": budget, "elapsed_s": round(_time.time() - t0, 1),
@@ -729,7 +947,8 @@ def public_check(public_key: dict | None, lap_time_s: float | None, t_est_s: flo
 
 def compare(car, cor: dict, topo, cached: dict, lap_lat, corners: list, *, lap_time_s: float | None = None,
             public_key: dict | None = None, sheet: dict | None = None,
-            fit_confidence: str | None = None, inputs: dict | None = None, keep_solve: bool = False) -> dict:
+            fit_confidence: str | None = None, inputs: dict | None = None, keep_solve: bool = False,
+            lap_spans: list | None = None) -> dict:
     """The analysed lap's line (lap_lat: n per corridor row, unclipped, from
     lap_lines) against the cached optimal line, under the same plain model
     (§6). `corners`: [(n, name, s0, s1)] in corridor s (corner_windows).
@@ -760,12 +979,25 @@ def compare(car, cor: dict, topo, cached: dict, lap_lat, corners: list, *, lap_t
         notes.append("grip not capped at the car's shown lateral envelope (no envelope)")
     if not ya:
         notes.append("no yaw-acceleration limit (no envelope)")
-    ed = driven_line_edit(cor, lap_lat)
+    ed = driven_line_edit(cor, lap_lat, lap_spans)
     n_d, clipped = ed["n"], ed["clipped_share"]
     n_o = OL.clip_to_bounds(cor, cached["n"])[0]
     you = _solved(car, cor, topo, n_d)
     # review fix round 1: what driven_line changed on this lap, and its time effect
     edit = _edit_row(car, cor, topo, ed, you["time"])
+    # 12/12/2026: spans of the lap bridged (spin / reversing, off the track,
+    # projection jumps): the comparison stands, said and at low confidence
+    if edit["repaired"]:
+        kinds = {"reversed": "you went back along the track (a spin or reversing)",
+                 "jump": "your positions jump on the track map (off the track or in the pit lane)",
+                 "off": "your lap leaves the track (pit lane or a big off)",
+                 "kink": "your positions kink (a measurement glitch)"}
+        why = sorted({kinds.get(k, k) for r in edit["repaired"] for k in r["kind"].split("+")})
+        where = ", ".join(f"{r['s0']:.0f}-{r['s1']:.0f} m" for r in edit["repaired"])
+        notes.append(f"your line is bridged over {edit['repaired_m']:.0f} m ({where} along the track) where "
+                     f"{'; '.join(why)}: only one line per place can be compared, so the comparison there "
+                     "is not your driving")
+        conf = "low"
     if edit["dT_edit_s"] is not None and abs(edit["dT_edit_s"]) > EDIT_DT_MATERIAL_S:
         notes.append(f"the corrections to your line (closing the lap, pushing it inside the corridor) "
                      f"change its model time by {edit['dT_edit_s']:+.3f} s")
@@ -820,6 +1052,9 @@ def compare(car, cor: dict, topo, cached: dict, lap_lat, corners: list, *, lap_t
                      "unstable: a survey lap there would firm it up")
         conf = _cap(conf, "medium")
     rows_s = OL._rows_s(cor)
+    rep_rows = np.zeros(len(rows_s), bool)
+    for r in edit["repaired"]:
+        rep_rows |= _in_window(rows_s, r["s0"], r["s1"], L)
 
     out_c = []
     for (k, name, s0, s1) in corners:
@@ -845,6 +1080,7 @@ def compare(car, cor: dict, topo, cached: dict, lap_lat, corners: list, *, lap_t
             "apex_shift_m": round(float((po["apex"]["s"] - py["apex"]["s"] + L / 2) % L - L / 2), 2),
             "edge_limited": bool(edge_rows[rmask].any()),
             "extrapolated": bool(extrap_rows[rmask].any()),
+            "repaired": bool(rep_rows[rmask].any()),
         })
 
     # Task 8 (design §7): the file's input maps on the optimal line, from the
@@ -874,9 +1110,16 @@ def compare(car, cor: dict, topo, cached: dict, lap_lat, corners: list, *, lap_t
         inp["note"] = note
 
     t_est = None if lap_time_s is None else float(lap_time_s) - gain
+    if edit["repaired"] and t_est is not None:
+        # the recorded time includes what happened on the bridged span (a spin
+        # costs seconds the line gain knows nothing of): no estimate
+        t_est = None
+        notes.append("no estimate of your lap on the optimal line: your recorded time includes the bridged span")
     pk = public_key if public_key is not None else cached.get("public_key")
     pub, check = public_check(pk, lap_time_s, t_est, sheet)
-    if pub is None:
+    if pub is None and edit["repaired"]:
+        pass                                    # said above: no estimate to ground
+    elif pub is None:
         notes.append("no public reference for this car and layout: the result is not grounded")
         conf = _cap(conf, "medium")
     elif check == "faster_than_public_best":

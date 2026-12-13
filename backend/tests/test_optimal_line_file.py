@@ -341,6 +341,110 @@ def test_driven_line_edit_is_measured(ring):
     assert inside["push_max_m"] == 0.0 and OF.edit_dT_s(car, cor, None, inside) == 0.0
 
 
+def test_revisit_spans_find_a_spin_and_a_projection_jump():
+    """12/12/2026: positions that come back over corridor s already passed.
+    A spin (s 2645 -> 2614 at walking pace, then on again) is 'reversed'
+    over [2614, 2645]; a sample jumping 30 m back is 'jump'; a clean lap
+    (and a lap starting on the previous lap's end) has none."""
+    cor = {"length_m": 5500.0}
+    fwd = np.arange(0.0, 5500.0, 0.6)
+    assert OF.revisit_spans(cor, np.concatenate([[5499.5], fwd])) == []
+    a = np.arange(0.0, 2645.0, 0.6)
+    back = np.linspace(2645.0, 2614.0, 400)                  # 4 s backwards
+    b = np.arange(2614.0, 5500.0, 0.6)
+    sp = OF.revisit_spans(cor, np.concatenate([a, back, b]))
+    assert len(sp) == 1 and sp[0]["kind"] == "reversed"
+    assert sp[0]["s0"] == pytest.approx(2614.0, abs=0.7) and sp[0]["s1"] == pytest.approx(2645.0, abs=0.7)
+    j = np.concatenate([np.arange(0.0, 1000.0, 0.6), np.arange(970.0, 5500.0, 0.6)])
+    sp = OF.revisit_spans(cor, j)
+    assert len(sp) == 1 and sp[0]["kind"] == "jump" and sp[0]["s1"] - sp[0]["s0"] == pytest.approx(30.0, abs=1.0)
+
+
+def _glitched(ring, s0=600.0, s1=650.0):
+    """Lap 1's line with rows in [s0, s1] zigzagging between two passes 4 m
+    apart (as lap_line_offsets interleaves a spin's passes: COTA L12)."""
+    n1, lt = _lap_line(ring, 1)
+    cs = OL._rows_s(ring["cor"])
+    m = (cs >= s0) & (cs <= s1)
+    g = n1.copy()
+    g[m] = n1[m] + np.where(np.arange(m.sum()) % 2 == 0, 2.0, -2.0)
+    return n1, g, lt, [{"kind": "reversed", "s0": s0, "s1": s1}]
+
+
+def test_a_projection_glitch_is_bridged_and_the_lap_compared(ring):
+    """12/12/2026 (COTA 11/09 L12): a lap whose n zigzags over a span its
+    positions passed twice was refused whole (check_kinks, 'line kinked').
+    With the lap's revisit spans the span is bridged: the line is drivable,
+    the rows outside the span are the lap's own, the repaired span is in the
+    edit metrics, and compare returns the comparison at low confidence with
+    the note, no estimate, and the corner over the span flagged."""
+    cor = ring["cor"]
+    n1, g, lt, spans = _glitched(ring)
+    with pytest.raises(ValueError, match="kinked"):
+        OL.check_kinks(cor, OF.close_line(cor, g)[0])        # the bug: refused as is
+    e = OF.driven_line_edit(cor, g, spans)
+    OL.check_kinks(cor, e["n"])
+    assert len(e["repaired"]) == 1 and e["repaired"][0]["kind"] == "reversed"
+    assert e["repaired"][0]["s0"] == pytest.approx(590.0, abs=0.1)
+    assert e["repaired"][0]["s1"] == pytest.approx(660.0, abs=0.1)
+    assert e["repaired_m"] == pytest.approx(70.0, abs=0.2)
+    clean = OF.driven_line_edit(cor, n1)
+    cs = OL._rows_s(cor)
+    # far = beyond the bridge and 2 x PUSH_LEN_M (lap 1 rides the bound there,
+    # so the push next to the span changes with it); 1 cm: the push's QP is
+    # global, its fourth-order ring reaches ~100 m at a few mm
+    far = (cs < 590.0 - 2 * OF.PUSH_LEN_M) | (cs > 660.0 + 2 * OF.PUSH_LEN_M)
+    assert np.allclose(e["n"][far], clean["n"][far], atol=1e-2)
+    assert clean["repaired"] == [] and clean["repaired_m"] == 0.0
+    corners = [(1, "T1", 560.0, 700.0), (2, "T2", 50.0, 200.0)]
+    c = OF.compare(ring["store"].car, cor, ring["topo"], ring["res"], g, corners, lap_time_s=lt[1],
+                   public_key=PUBLIC_KEY, sheet={}, lap_spans=spans)
+    assert c["confidence"] == "low" and c["t_est_s"] is None
+    assert any("bridged over 70 m" in s and "spin" in s for s in c["notes"])
+    assert any("no estimate" in s for s in c["notes"])
+    assert c["edit"]["repaired"] == e["repaired"] and c["edit"]["repaired_m"] == pytest.approx(70.0, abs=0.2)
+    by = {r["name"]: r for r in c["corners"]}
+    assert by["T1"]["repaired"] is True and by["T2"]["repaired"] is False
+    # the bridged line's time is near the clean lap's: within 1 % (measured
+    # -0.17 s of 28.6: 70 m of a 1.2 km ring bridged by a smooth cubic, which
+    # is why a bridged lap is neither V-T1 checked nor an R4 start)
+    assert c["driven"]["time_model_s"] == pytest.approx(ring["res"]["laps"]["1"], rel=0.01)
+
+
+def test_a_kink_without_spans_is_bridged_not_refused(ring):
+    """Without the lap's spans (a kink the positions do not explain, or a lap
+    off the track where the push folds the line) the kinked rows are bridged
+    and said (kind 'kink' / 'off'), never a refusal of the whole lap."""
+    cor = ring["cor"]
+    n1, g, lt, _ = _glitched(ring)
+    e = OF.driven_line_edit(cor, g)
+    OL.check_kinks(cor, e["n"])
+    assert e["repaired"] and all(set(r["kind"].split("+")) <= {"kink", "off"} for r in e["repaired"])
+    c = OF.compare(ring["store"].car, cor, ring["topo"], ring["res"], g, [], lap_time_s=lt[1],
+                   public_key=PUBLIC_KEY, sheet={})
+    assert c["confidence"] == "low" and any("bridged" in s for s in c["notes"])
+    # a pit-lane-like excursion 25 m outside over 150 m: bridged as 'off'
+    cs = OL._rows_s(cor)
+    p = n1.copy()
+    m = (cs > 300.0) & (cs < 450.0)
+    p[m] = np.asarray(cor["b_right"], float)[m] + 25.0
+    e = OF.driven_line_edit(cor, p)
+    OL.check_kinks(cor, e["n"])
+    assert any("off" in r["kind"] for r in e["repaired"])
+
+
+def test_clean_laps_are_not_repaired(ring):
+    """The ring's laps have no revisit spans and no kinks: nothing bridged,
+    V-T1 lists no repaired lap (the cached times keep their meaning)."""
+    laps, qual = OF.file_laps(ring["path"])
+    sp = {}
+    OF.lap_lines(ring["path"], qual, ring["cor"], spans=sp)
+    assert sp and all(v == [] for v in sp.values())
+    r = ring["res"]
+    assert r["v_t1"]["repaired"] == []
+    assert all(e["repaired"] == [] for e in r["laps_edit"].values())
+
+
 def test_survey_entries_are_part_of_the_cache_identity(ring, tmp_path):
     """Review fix round 1: listing (or unlisting) a lap of the file as a survey
     lap makes the cache stale; the run leaves that lap out."""

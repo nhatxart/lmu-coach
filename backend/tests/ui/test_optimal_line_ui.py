@@ -36,6 +36,11 @@ HAS_OPT = "() => CMP.ghosts.some(g => g.optimal)"
 CMD = 'backend\\tools\\OPTIMAL_LINE.ps1 --file "' + CMP_A + '"'
 STEP_NOTE = ("Inputs on the optimal line: ... The throttle here is step-shaped (the absolute map, no delta form: "
              "there is no driven lap on this line), not an instruction to stab the throttle.")
+BRIDGED_NOTE = ("your line is bridged over 51 m (2604-2655 m along the track) where you went back along the "
+                "track (a spin or reversing): only one line per place can be compared, so the comparison there "
+                "is not your driving")
+KINK_REASON = ("optimal line failed: ValueError: line kinked: a row turns 101.3 deg (> 25.0 deg; the three-point "
+               "curvature cannot represent it)")
 _TM = {}
 
 
@@ -222,6 +227,15 @@ def payload(tm, kind="ok"):
     if kind == "uncertain":
         o = copy.deepcopy(ok)
         o["optimal"].update(line_gain_s=0.12, line_gain_range_s=[0.05, 0.2], within_uncertainty=True)
+        return o
+    if kind == "bridged":
+        # a lap with a spin: its line bridged over the span (12/12/2026), low
+        # confidence, no estimate, the corner over the span flagged
+        o = copy.deepcopy(ok)
+        o["corners"][0]["repaired"] = True
+        o["confidence"], o["t_est_s"], o["t_est_ideal_s"] = "low", None, None
+        o["notes"] += [BRIDGED_NOTE,
+                       "no estimate of your lap on the optimal line: your recorded time includes the bridged span"]
         return o
     if kind == "negative":
         # your line faster under the same model (the backend: the optimiser
@@ -494,6 +508,46 @@ def test_insufficient_data_shows_the_reason(page, server):
     msg = page.inner_text("#opt-msg")
     assert "run BUILD_TRACK_REFERENCE.ps1 --corridor-only" in msg
     assert page.evaluate(HAS_OPT) is False and not page.evaluate("CMP._optimal().corridor")
+    assert page.errors == []
+
+
+def test_a_slow_answer_says_computing_then_the_refusal_reason(page, server):
+    """12/12/2026 (COTA L12): the request for a lap's first comparison takes
+    10-20 s; the card says it is computing (not an empty card), and an
+    insufficient_data answer then shows its reason in the card."""
+    tm = _trackmap(server)
+    held = []
+    page.route("**/optimal-line?*", lambda route: held.append(route))
+    _open(page, server)
+    page.locator("#cmp-opt-btn").click()
+    assert page.locator("#cmp-optimal").is_visible()
+    assert "Loading the optimal line" in page.inner_text("#opt-msg")
+    page.wait_for_selector("#opt-computing", timeout=10000)
+    assert "Computing the comparison for L1" in page.inner_text("#opt-msg")
+    assert page.evaluate("CMP._optimal().state") == "loading" and len(held) == 1
+    body = dict(payload(tm, "insufficient"), reason=KINK_REASON)
+    held[0].fulfill(status=200, content_type="application/json", body=json.dumps(body))
+    page.wait_for_function("() => CMP._optimal().state === 'insufficient_data'")
+    msg = page.inner_text("#opt-msg")
+    assert msg.startswith("No optimal line for L1:") and "line kinked: a row turns 101.3 deg" in msg
+    assert page.locator("#opt-computing").count() == 0
+    assert page.errors == []
+
+
+def test_a_bridged_lap_is_shown_with_its_note_and_flag(page, server):
+    """A lap with a spin: compared (not refused), the bridge said as a
+    warning, the corner over it flagged, low confidence, no estimate."""
+    tm = _trackmap(server)
+    _serve(page, tm, "bridged")
+    _open(page, server)
+    _add(page)
+    warn = [w.inner_text() for w in page.locator("#cmp-optimal .ideal-notes li.warn").all()]
+    assert any("bridged over 51 m" in w and "spin" in w for w in warn)
+    assert page.locator("#opt-conf").get_attribute("data-conf") == "low"
+    flags = page.locator("#opt-table .opt-flag.warn", has_text="bridged")
+    assert flags.count() == 1
+    assert "bridged" in page.inner_text("#cmp-optimal .ideal-legend")
+    assert "on the optimal line (estimate)" not in page.inner_text("#cmp-optimal")
     assert page.errors == []
 
 

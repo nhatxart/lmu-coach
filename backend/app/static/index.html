@@ -4337,20 +4337,25 @@ function zoomTo(s0,s1){if(!live())return;setView(+s0-30,+s1+30);}
 
 // ── the optimal line (design 2026-12-04-optimal-line-design.md §9, R7, R8 D3, R10) ──
 // GET /sessions/{src}/{file}/optimal-line?lap_number=N only READS the cache of
-// the offline tool (backend/tools/OPTIMAL_LINE.ps1), so it answers in about a
-// second: ok (the line, the comparison), not_computed (the command to run) or
+// the offline tool (backend/tools/OPTIMAL_LINE.ps1); it answers in seconds
+// (10-20 s for a lap's first request: its ideal lap and both lines are
+// solved; the card says "Computing…" after OPT_SLOW_MS):
+// ok (the line, the comparison), not_computed (the command to run) or
 // insufficient_data (the reason). The corridor comes whenever the track and
 // the frame are known, also without a car fit, so the map's "Track edges"
 // toggle can show where survey laps are needed. One response per lap
 // (st.opt, keyed by st.gen) serves both the button and the toggle.
 // force (the button): a new request unless one is in flight, so pressing it
 // again after running the tool picks up the new cache; the toggle reuses one.
+const OPT_SLOW_MS=2500;
 function fetchOpt(force){
   const cur=optCur();
   if(cur&&(cur.state==='loading'||(!force&&cur.state!=='error')))return cur.promise;
-  const o={gen:st.gen,lap:S.lap,state:'loading',res:null,msg:null,ctrl:new AbortController(),promise:null};
+  const o={gen:st.gen,lap:S.lap,state:'loading',res:null,msg:null,ctrl:new AbortController(),promise:null,slow:false};
   const src=S.source,file=S.file,lap=S.lap;
   st.opt=o;
+  // still loading after OPT_SLOW_MS: the card says it is computing
+  setTimeout(()=>{if(st.opt===o&&o.state==='loading'){o.slow=true;renderOptimal();edgesMsg();}},OPT_SLOW_MS);
   o.promise=(async()=>{
     try{
       const r=await fetch(`/sessions/${src}/${encodeURIComponent(file)}/optimal-line?lap_number=${lap}`,{signal:o.ctrl.signal});
@@ -4454,7 +4459,7 @@ function optInputLines(row,k){
   put('Full throttle',ft.you_m,ft.ideal_m);
   return out;
 }
-const OPT_WARN=/public best|not grounded|leaves the corridor|faster than the optimal|unknown or unstable|did not converge|failed|unavailable/;
+const OPT_WARN=/public best|not grounded|leaves the corridor|faster than the optimal|unknown or unstable|did not converge|failed|unavailable|bridged/;
 // The card: the button state, the message, and for ok the headline (the
 // range, or "did not converge; no range"), the estimate against the public
 // reference, the model, confidence and notes, and the corner table.
@@ -4469,7 +4474,12 @@ function renderOptimal(){
   msg.className='ideal-msg';
   if(!st.optOn){msg.textContent='';body.innerHTML='';return;}
   if(!o||o.state==='loading'){
-    msg.innerHTML=`<span class="spinner" aria-hidden="true"></span> Loading the optimal line for L${S.lap}…`;body.innerHTML='';return;
+    // a slow answer (the lap's first request builds its ideal lap and solves
+    // both lines, 10-20 s): said, so the card never just sits there
+    msg.innerHTML=o&&o.slow
+      ?`<span class="spinner" aria-hidden="true"></span> <span id="opt-computing">Computing the comparison for L${S.lap}… the first request for a lap can take 10-20 s</span>`
+      :`<span class="spinner" aria-hidden="true"></span> Loading the optimal line for L${S.lap}…`;
+    body.innerHTML='';return;
   }
   const r=o.res||{},hasCor=!!(r.corridor&&Array.isArray(r.corridor.left));
   const corNote=hasCor?'<div class="ideal-note">The track edges are on the map: solid where measured, dashed where not (a survey lap there would help), dotted where limited to the width driven.</div>':'';
@@ -4545,6 +4555,7 @@ function renderOptimal(){
     if(c.within_uncertainty)flags.push(['','within uncertainty','The gain is smaller than this corner\'s spread over the optimiser\'s starts']);
     if(c.edge_limited)flags.push(['warn','edge-limited','The optimal line sits on an edge that is not measured or unstable here: a survey lap would firm it up']);
     if(c.extrapolated)flags.push(['warn','extrapolated','The optimal line runs where no lap drove: the grip and the topography there are extrapolated']);
+    if(c.repaired)flags.push(['warn','bridged','Your line is bridged here (a spin, an off or the pit lane): this corner is not your driving']);
     const gr=Array.isArray(c.gain_range_s)?`<div class="sub"><span class="nw">${sg(c.gain_range_s[0])}</span> to <span class="nw">${sg(c.gain_range_s[1])}</span></div>`:c.spread_s==null?'<div class="sub">no range</div>':'';
     // + = the optimal line gains here; a negative value: your line is faster here
     const cg=+c.gain_s;
@@ -4566,7 +4577,7 @@ function renderOptimal(){
     `<thead><tr><th scope="col">Corner</th><th scope="col">Gain <span>s · range</span></th><th scope="col">Optimal line vs yours</th></tr></thead>`+
     `<tbody>${rows}</tbody></table></div>`+
     `<p class="ideal-legend"><b>Wider / tighter</b>: the optimal line further to the outside / inside of the corner than yours; <b>later / earlier</b>: along the lap. ` +
-    `<b>within uncertainty</b>: smaller than the spread over the optimiser's starts; <b>edge-limited</b>: on an edge no survey confirmed; <b>extrapolated</b>: where no lap drove.</p>`;
+    `<b>within uncertainty</b>: smaller than the spread over the optimiser's starts; <b>edge-limited</b>: on an edge no survey confirmed; <b>extrapolated</b>: where no lap drove${(r.corners||[]).some(c=>c.repaired)?'; <b>bridged</b>: your line replaced where you spun, went off or were in the pit lane':''}.</p>`;
   body.innerHTML=h;
 }
 function onTab(){fillFiles(true);renderList();drawTraces();renderIdeal(true);renderOptimal();}
